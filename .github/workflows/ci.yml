@@ -1,0 +1,26 @@
+name: UniOHOS Recovery Hygiene & Sanitizer Gate
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Install Clang Toolchain
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends clang
+      - name: Run Hygiene Gate
+        run: python3 scripts/check_hygiene.py
+      - name: Build & Run Core Tests (Normal + ASan/UBSan + TSan, FORTIFY_SOURCE=3)
+        run: |
+          make CC=clang verify
+          make clean

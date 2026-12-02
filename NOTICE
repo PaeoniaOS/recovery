@@ -1,0 +1,12 @@
+UniOHOS/recovery
+Copyright 2026 UniOHOS Contributors
+
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+Third-Party Components & Attributions:
+1. LVGL v9.2.2 (third_party/lvgl/)
+   License: MIT License (see third_party/lvgl/LICENCE.txt and LICENSE-MIT).
+2. Noto Sans Medium (precomputed SDF metrics in core/include/rec_intro_wordmark_data.h)
+   License: SIL Open Font License 1.1 (no binary font tables included; reproducible via scripts/gen_wordmark_header.py).
+3. Upstream f2fs-tools 1.17.0 (NOT included in this repository)
+   License: GPL-2.0-only; fetched externally at image-build time via scripts/fetch_f2fs_tools.sh as standalone binaries.
