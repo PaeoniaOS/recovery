@@ -18,6 +18,10 @@
 #include <sys/types.h>
 #include <unistd.h>
 
+#ifndef BLKZEROOUT
+#define BLKZEROOUT _IO(0x12, 127)
+#endif
+
 static uint16_t rd_le16(const uint8_t p[2]) {
     return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
 }
@@ -53,6 +57,100 @@ static int pwrite_all(int fd, const uint8_t *buf, size_t len, off_t off) {
         sent += (size_t)w;
     }
     return 0;
+}
+
+static int pread_all_off(int fd, uint8_t *buf, size_t len, uint64_t off) {
+    size_t got = 0U;
+    while (got < len) {
+        ssize_t r = pread(fd, buf + got, len - got, (off_t)(off + got));
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (r == 0) return -1;
+        got += (size_t)r;
+    }
+    return 0;
+}
+
+static uint8_t *alloc_sparse_io_buf(uint32_t blk_sz, size_t *out_cap) {
+    size_t want = 2U * 1024U * 1024U;
+    if (blk_sz > want) want = blk_sz;
+    want = (want / 4U) * 4U;
+    uint8_t *buf = (uint8_t *)malloc(want);
+    if (!buf && want > 256U * 1024U) {
+        want = (blk_sz > 256U * 1024U) ? blk_sz : (256U * 1024U);
+        want = (want / 4U) * 4U;
+        buf = (uint8_t *)malloc(want);
+    }
+    if (!buf) {
+        want = blk_sz >= 4U ? blk_sz : 4096U;
+        buf = (uint8_t *)malloc(want);
+    }
+    if (out_cap) *out_cap = buf ? want : 0U;
+    return buf;
+}
+
+static int write_sparse_fill_range(int target_fd, int is_blk,
+                                   uint64_t out_off, uint64_t span_bytes,
+                                   const uint8_t pat[4],
+                                   uint8_t *io_buf, size_t io_cap,
+                                   int need_crc, uint32_t *io_crc) {
+    if (span_bytes == 0ULL) return 0;
+    int is_zero = (pat[0] == 0U && pat[1] == 0U && pat[2] == 0U && pat[3] == 0U);
+    size_t prep = (span_bytes < (uint64_t)io_cap) ? (size_t)span_bytes : io_cap;
+    prep = (prep / 4U) * 4U;
+    if (prep == 0U) return -1;
+
+    if (is_zero) {
+        memset(io_buf, 0, prep);
+    } else {
+        memcpy(io_buf, pat, 4U);
+        size_t filled = 4U;
+        while (filled < prep) {
+            size_t copy = (prep - filled < filled) ? (prep - filled) : filled;
+            memcpy(io_buf + filled, io_buf, copy);
+            filled += copy;
+        }
+    }
+
+    int zeroed_by_ioctl = 0;
+    if (is_zero && is_blk && span_bytes >= 4096ULL &&
+        (out_off % 4096ULL) == 0ULL && (span_bytes % 4096ULL) == 0ULL) {
+        uint64_t range[2] = { out_off, span_bytes };
+        if (ioctl(target_fd, BLKZEROOUT, range) == 0) {
+            zeroed_by_ioctl = 1;
+        }
+    }
+
+    uint64_t rem = span_bytes;
+    uint64_t cur = out_off;
+    while (rem > 0ULL) {
+        size_t step = (rem < (uint64_t)prep) ? (size_t)rem : prep;
+        if (!zeroed_by_ioctl) {
+            if (pwrite_all(target_fd, io_buf, step, (off_t)cur) != 0) {
+                return -1;
+            }
+        }
+        if (need_crc && io_crc) {
+            *io_crc = rec_crc32_update(*io_crc, io_buf, step);
+        }
+        cur += (uint64_t)step;
+        rem -= (uint64_t)step;
+    }
+    return 0;
+}
+
+static void update_crc_zeros(uint64_t span_bytes, uint8_t *io_buf, size_t io_cap, uint32_t *io_crc) {
+    if (span_bytes == 0ULL || !io_buf || io_cap == 0U || !io_crc) return;
+    size_t prep = (span_bytes < (uint64_t)io_cap) ? (size_t)span_bytes : io_cap;
+    memset(io_buf, 0, prep);
+    uint64_t rem = span_bytes;
+    while (rem > 0ULL) {
+        size_t step = (rem < (uint64_t)prep) ? (size_t)rem : prep;
+        *io_crc = rec_crc32_update(*io_crc, io_buf, step);
+        rem -= (uint64_t)step;
+    }
 }
 
 static void push_info(rec_fastbootd_ctx_t *ctx, const char *fmt, ...)
@@ -181,6 +279,34 @@ int rec_fastbootd_is_flash_allowed(const rec_fastbootd_ctx_t *ctx,
     return 0;
 }
 
+static int has_slot_suffix(const char *name) {
+    if (!name) return 0;
+    size_t n = strlen(name);
+    return (n >= 2U && name[n - 2U] == '_' &&
+            (name[n - 1U] == 'a' || name[n - 1U] == 'b')) ? 1 : 0;
+}
+
+static int is_unslotted_physical(const char *name) {
+    if (!name || !name[0]) return 1;
+    static const char *const kNoSlot[] = {
+        "super", "userdata", "metadata", "misc",
+        "persist", "nvdata", "logfs", "frp", "fsc", "fsg"
+    };
+    for (size_t i = 0; i < sizeof(kNoSlot) / sizeof(kNoSlot[0]); ++i) {
+        if (strcmp(name, kNoSlot[i]) == 0) return 1;
+    }
+    return 0;
+}
+
+static int build_slotted_name(const rec_fastbootd_ctx_t *ctx, const char *base,
+                              char *out, size_t out_cap) {
+    if (!ctx || !base || !base[0] || !out || out_cap < 4U) return -1;
+    if (has_slot_suffix(base) || is_unslotted_physical(base)) return -1;
+    const char *slot = ctx->current_slot[0] ? ctx->current_slot : "b";
+    int n = snprintf(out, out_cap, "%s_%s", base, slot);
+    return (n > 0 && (size_t)n < out_cap) ? 0 : -1;
+}
+
 static int query_block_or_file_size(const char *path, uint64_t *out_bytes) {
     int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return -1;
@@ -202,7 +328,7 @@ static int query_block_or_file_size(const char *path, uint64_t *out_bytes) {
     return rc;
 }
 
-static int get_partition_size_bytes(const rec_fastbootd_ctx_t *ctx,
+static int get_partition_size_exact(const rec_fastbootd_ctx_t *ctx,
                                     const char *part_name, uint64_t *out_sz) {
     if (!ctx || !part_name || !out_sz) return -1;
     if (ctx->has_lp_meta) {
@@ -220,12 +346,23 @@ static int get_partition_size_bytes(const rec_fastbootd_ctx_t *ctx,
     return -1;
 }
 
+static int get_partition_size_bytes(const rec_fastbootd_ctx_t *ctx,
+                                    const char *part_name, uint64_t *out_sz) {
+    if (get_partition_size_exact(ctx, part_name, out_sz) == 0) return 0;
+    char slotted[96];
+    if (build_slotted_name(ctx, part_name, slotted, sizeof(slotted)) == 0) {
+        return get_partition_size_exact(ctx, slotted, out_sz);
+    }
+    return -1;
+}
+
 static const char *get_partition_fs_type(const char *part_name) {
     if (!part_name) return "raw";
     if (strcmp(part_name, "userdata") == 0 || strcmp(part_name, "metadata") == 0) {
         return "f2fs";
     }
-    if (strncmp(part_name, "system", 6) == 0 || strncmp(part_name, "vendor_", 7) == 0 ||
+    if (strncmp(part_name, "system", 6) == 0 || strcmp(part_name, "vendor") == 0 ||
+        strncmp(part_name, "vendor_", 7) == 0 ||
         strncmp(part_name, "sys_prod", 8) == 0 || strncmp(part_name, "chip_prod", 9) == 0 ||
         strncmp(part_name, "odm", 3) == 0 || strncmp(part_name, "product", 7) == 0) {
         if (strstr(part_name, "boot") == NULL && strstr(part_name, "vbmeta") == NULL) {
@@ -293,12 +430,16 @@ int rec_fastbootd_write_image_fd(int target_fd, uint64_t base_offset_bytes,
     uint32_t seen_blks = 0;
     uint32_t running_crc = 0U;
 
-    uint8_t *fill_buf = (uint8_t *)malloc(blk_sz);
-    if (!fill_buf) return -4;
+    struct stat dst_st;
+    int is_blk = (fstat(target_fd, &dst_st) == 0 && S_ISBLK(dst_st.st_mode)) ? 1 : 0;
+
+    size_t io_cap = 0U;
+    uint8_t *io_buf = alloc_sparse_io_buf(blk_sz, &io_cap);
+    if (!io_buf) return -4;
 
     for (uint32_t c = 0; c < total_chunks; ++c) {
         if (pos + chunk_hdr_sz > img_len) {
-            free(fill_buf);
+            free(io_buf);
             if (err_buf && err_cap > 0) snprintf(err_buf, err_cap, "truncated sparse chunk header");
             return -5;
         }
@@ -308,7 +449,7 @@ int rec_fastbootd_write_image_fd(int target_fd, uint64_t base_offset_bytes,
         uint32_t total_sz = rd_le32(ch + 8);
 
         if (total_sz < chunk_hdr_sz || total_sz > img_len - pos) {
-            free(fill_buf);
+            free(io_buf);
             if (err_buf && err_cap > 0) snprintf(err_buf, err_cap, "sparse chunk size out of bounds");
             return -6;
         }
@@ -318,12 +459,12 @@ int rec_fastbootd_write_image_fd(int target_fd, uint64_t base_offset_bytes,
 
         if (ctype == FB_CHUNK_TYPE_RAW) {
             if (payload_sz != span_bytes) {
-                free(fill_buf);
+                free(io_buf);
                 if (err_buf && err_cap > 0) snprintf(err_buf, err_cap, "RAW chunk payload mismatch");
                 return -7;
             }
             if (span_bytes > 0 && pwrite_all(target_fd, payload, (size_t)span_bytes, (off_t)out_off) != 0) {
-                free(fill_buf);
+                free(io_buf);
                 if (err_buf && err_cap > 0) snprintf(err_buf, err_cap, "RAW chunk write failed");
                 return -8;
             }
@@ -335,55 +476,224 @@ int rec_fastbootd_write_image_fd(int target_fd, uint64_t base_offset_bytes,
             seen_blks += cblks;
         } else if (ctype == FB_CHUNK_TYPE_FILL) {
             if (payload_sz != 4U) {
-                free(fill_buf);
+                free(io_buf);
                 if (err_buf && err_cap > 0) snprintf(err_buf, err_cap, "FILL chunk payload != 4");
                 return -9;
             }
-            for (uint32_t off = 0; off < blk_sz; off += 4U) {
-                memcpy(fill_buf + off, payload, 4U);
+            if (write_sparse_fill_range(target_fd, is_blk, out_off, span_bytes,
+                                        payload, io_buf, io_cap, need_crc, &running_crc) != 0) {
+                free(io_buf);
+                if (err_buf && err_cap > 0) snprintf(err_buf, err_cap, "FILL chunk write failed");
+                return -10;
             }
-            for (uint32_t b = 0; b < cblks; ++b) {
-                if (pwrite_all(target_fd, fill_buf, blk_sz, (off_t)out_off) != 0) {
-                    free(fill_buf);
-                    if (err_buf && err_cap > 0) snprintf(err_buf, err_cap, "FILL chunk write failed");
-                    return -10;
-                }
-                if (need_crc) {
-                    running_crc = rec_crc32_update(running_crc, fill_buf, blk_sz);
-                }
-                out_off += blk_sz;
-                written += blk_sz;
-            }
+            out_off += span_bytes;
+            written += span_bytes;
             seen_blks += cblks;
         } else if (ctype == FB_CHUNK_TYPE_DONT_CARE) {
-            if (need_crc && cblks > 0) {
-                memset(fill_buf, 0, blk_sz);
-                for (uint32_t b = 0; b < cblks; ++b) {
-                    running_crc = rec_crc32_update(running_crc, fill_buf, blk_sz);
-                }
+            if (need_crc && span_bytes > 0ULL) {
+                update_crc_zeros(span_bytes, io_buf, io_cap, &running_crc);
             }
             out_off += span_bytes;
             seen_blks += cblks;
         } else if (ctype == FB_CHUNK_TYPE_CRC32) {
             if (payload_sz != 4U) {
-                free(fill_buf);
+                free(io_buf);
                 return -11;
             }
             uint32_t expected_crc = rd_le32(payload);
             if (expected_crc != running_crc) {
-                free(fill_buf);
+                free(io_buf);
                 if (err_buf && err_cap > 0) snprintf(err_buf, err_cap, "sparse CRC32 mismatch");
                 return -11;
             }
         } else {
-            free(fill_buf);
+            free(io_buf);
             if (err_buf && err_cap > 0) snprintf(err_buf, err_cap, "unknown sparse chunk type");
             return -12;
         }
         pos += total_sz;
     }
 
-    free(fill_buf);
+    free(io_buf);
+    if (seen_blks != total_blks) {
+        if (err_buf && err_cap > 0) snprintf(err_buf, err_cap, "sparse total_blks mismatch");
+        return -13;
+    }
+    struct stat target_st;
+    if (fstat(target_fd, &target_st) == 0 && S_ISREG(target_st.st_mode) &&
+        (uint64_t)target_st.st_size < base_offset_bytes + total_span) {
+        (void)ftruncate(target_fd, (off_t)(base_offset_bytes + total_span));
+    }
+    (void)fsync(target_fd);
+    if (out_written_bytes) *out_written_bytes = written;
+    return 0;
+}
+
+int rec_fastbootd_write_sparse_stream_fd(int src_fd, uint64_t src_size,
+                                         int target_fd, uint64_t base_offset_bytes,
+                                         uint64_t max_target_bytes,
+                                         uint64_t *out_written_bytes,
+                                         char *err_buf, size_t err_cap) {
+    if (out_written_bytes) *out_written_bytes = 0ULL;
+    if (src_fd < 0 || target_fd < 0 || src_size < 28ULL) {
+        if (err_buf && err_cap > 0) snprintf(err_buf, err_cap, "invalid sparse stream arguments");
+        return -1;
+    }
+
+    uint8_t hdr[28];
+    if (pread_all_off(src_fd, hdr, sizeof(hdr), 0ULL) != 0 ||
+        rd_le32(hdr) != FB_SPARSE_HEADER_MAGIC) {
+        if (err_buf && err_cap > 0) snprintf(err_buf, err_cap, "invalid sparse magic");
+        return -3;
+    }
+
+    uint16_t major_ver    = rd_le16(hdr + 4);
+    uint16_t file_hdr_sz  = rd_le16(hdr + 8);
+    uint16_t chunk_hdr_sz = rd_le16(hdr + 10);
+    uint32_t blk_sz       = rd_le32(hdr + 12);
+    uint32_t total_blks   = rd_le32(hdr + 16);
+    uint32_t total_chunks = rd_le32(hdr + 20);
+    uint32_t hdr_crc      = rd_le32(hdr + 24);
+
+    if (major_ver != 1U || file_hdr_sz < 28U || chunk_hdr_sz < 12U ||
+        blk_sz == 0U || (blk_sz % 4096U) != 0U || (uint64_t)file_hdr_sz > src_size) {
+        if (err_buf && err_cap > 0) snprintf(err_buf, err_cap, "invalid sparse header");
+        return -3;
+    }
+
+    uint64_t total_span = (uint64_t)total_blks * (uint64_t)blk_sz;
+    if (max_target_bytes > 0ULL && total_span > max_target_bytes) {
+        if (err_buf && err_cap > 0) snprintf(err_buf, err_cap, "sparse span exceeds partition size");
+        return -3;
+    }
+
+    /* Fast header-only pre-scan (12B per chunk) to detect trailing CRC32 chunk without reading payloads */
+    int need_crc = (hdr_crc != 0U);
+    if (!need_crc) {
+        uint64_t scan = (uint64_t)file_hdr_sz;
+        for (uint32_t c = 0U; c < total_chunks && scan + (uint64_t)chunk_hdr_sz <= src_size; ++c) {
+            uint8_t ch[12];
+            if (pread_all_off(src_fd, ch, sizeof(ch), scan) != 0) break;
+            uint16_t ct = rd_le16(ch + 0);
+            uint32_t tsz = rd_le32(ch + 8);
+            if (ct == FB_CHUNK_TYPE_CRC32) { need_crc = 1; break; }
+            if (tsz < chunk_hdr_sz || (uint64_t)tsz > src_size - scan) break;
+            scan += (uint64_t)tsz;
+        }
+    }
+
+    (void)posix_fadvise(src_fd, 0, 0, POSIX_FADV_SEQUENTIAL);
+    struct stat dst_st;
+    int is_blk = (fstat(target_fd, &dst_st) == 0 && S_ISBLK(dst_st.st_mode)) ? 1 : 0;
+
+    size_t io_cap = 0U;
+    uint8_t *io_buf = alloc_sparse_io_buf(blk_sz, &io_cap);
+    if (!io_buf) return -4;
+
+    uint64_t pos = (uint64_t)file_hdr_sz;
+    uint64_t out_off = base_offset_bytes;
+    uint64_t written = 0ULL;
+    uint32_t seen_blks = 0U;
+    uint32_t running_crc = 0U;
+
+    for (uint32_t c = 0U; c < total_chunks; ++c) {
+        if (pos + (uint64_t)chunk_hdr_sz > src_size) {
+            free(io_buf);
+            if (err_buf && err_cap > 0) snprintf(err_buf, err_cap, "truncated sparse chunk header");
+            return -5;
+        }
+        uint8_t ch[12];
+        if (pread_all_off(src_fd, ch, sizeof(ch), pos) != 0) {
+            free(io_buf);
+            if (err_buf && err_cap > 0) snprintf(err_buf, err_cap, "sparse chunk header read failed");
+            return -5;
+        }
+        uint16_t ctype    = rd_le16(ch + 0);
+        uint32_t cblks    = rd_le32(ch + 4);
+        uint32_t total_sz = rd_le32(ch + 8);
+
+        if (total_sz < chunk_hdr_sz || (uint64_t)total_sz > src_size - pos) {
+            free(io_buf);
+            if (err_buf && err_cap > 0) snprintf(err_buf, err_cap, "sparse chunk size out of bounds");
+            return -6;
+        }
+        uint64_t payload_off = pos + (uint64_t)chunk_hdr_sz;
+        uint64_t payload_sz  = (uint64_t)total_sz - (uint64_t)chunk_hdr_sz;
+        uint64_t span_bytes  = (uint64_t)cblks * (uint64_t)blk_sz;
+
+        if (ctype == FB_CHUNK_TYPE_RAW) {
+            if (payload_sz != span_bytes) {
+                free(io_buf);
+                if (err_buf && err_cap > 0) snprintf(err_buf, err_cap, "RAW chunk payload mismatch");
+                return -7;
+            }
+            uint64_t rem = span_bytes;
+            uint64_t s_cur = payload_off;
+            while (rem > 0ULL) {
+                size_t step = (rem < (uint64_t)io_cap) ? (size_t)rem : io_cap;
+                if (pread_all_off(src_fd, io_buf, step, s_cur) != 0) {
+                    free(io_buf);
+                    if (err_buf && err_cap > 0) snprintf(err_buf, err_cap, "RAW chunk read failed");
+                    return -8;
+                }
+                if (pwrite_all(target_fd, io_buf, step, (off_t)out_off) != 0) {
+                    free(io_buf);
+                    if (err_buf && err_cap > 0) snprintf(err_buf, err_cap, "RAW chunk write failed");
+                    return -8;
+                }
+                if (need_crc) {
+                    running_crc = rec_crc32_update(running_crc, io_buf, step);
+                }
+                s_cur += (uint64_t)step;
+                out_off += (uint64_t)step;
+                written += (uint64_t)step;
+                rem -= (uint64_t)step;
+            }
+            seen_blks += cblks;
+        } else if (ctype == FB_CHUNK_TYPE_FILL) {
+            if (payload_sz != 4ULL) {
+                free(io_buf);
+                if (err_buf && err_cap > 0) snprintf(err_buf, err_cap, "FILL chunk payload != 4");
+                return -9;
+            }
+            uint8_t pat[4];
+            if (pread_all_off(src_fd, pat, 4U, payload_off) != 0 ||
+                write_sparse_fill_range(target_fd, is_blk, out_off, span_bytes,
+                                        pat, io_buf, io_cap, need_crc, &running_crc) != 0) {
+                free(io_buf);
+                if (err_buf && err_cap > 0) snprintf(err_buf, err_cap, "FILL chunk write failed");
+                return -10;
+            }
+            out_off += span_bytes;
+            written += span_bytes;
+            seen_blks += cblks;
+        } else if (ctype == FB_CHUNK_TYPE_DONT_CARE) {
+            if (need_crc && span_bytes > 0ULL) {
+                update_crc_zeros(span_bytes, io_buf, io_cap, &running_crc);
+            }
+            out_off += span_bytes;
+            seen_blks += cblks;
+        } else if (ctype == FB_CHUNK_TYPE_CRC32) {
+            if (payload_sz != 4ULL) {
+                free(io_buf);
+                return -11;
+            }
+            uint8_t crc_raw[4];
+            if (pread_all_off(src_fd, crc_raw, 4U, payload_off) != 0 ||
+                rd_le32(crc_raw) != running_crc) {
+                free(io_buf);
+                if (err_buf && err_cap > 0) snprintf(err_buf, err_cap, "sparse CRC32 mismatch");
+                return -11;
+            }
+        } else {
+            free(io_buf);
+            if (err_buf && err_cap > 0) snprintf(err_buf, err_cap, "unknown sparse chunk type");
+            return -12;
+        }
+        pos += (uint64_t)total_sz;
+    }
+
+    free(io_buf);
     if (seen_blks != total_blks) {
         if (err_buf && err_cap > 0) snprintf(err_buf, err_cap, "sparse total_blks mismatch");
         return -13;
@@ -470,18 +780,55 @@ int rec_fastbootd_handle_cmd(rec_fastbootd_ctx_t *ctx, const char *cmd,
         } else if (strncmp(var, "partition-type:", 15) == 0) {
             snprintf(resp_out, FB_RESP_CAP, "OKAY%s", get_partition_fs_type(var + 15));
         } else if (strncmp(var, "is-logical:", 11) == 0) {
+            const char *pname = var + 11;
             int is_log = 0;
-            if (ctx->has_lp_meta && rec_lp_find_partition(&ctx->lp_meta, var + 11) >= 0) {
+            if (ctx->has_lp_meta && rec_lp_find_partition(&ctx->lp_meta, pname) >= 0) {
                 is_log = 1;
             } else {
-                (void)rec_fastbootd_is_flash_allowed(ctx, var + 11, &is_log);
+                (void)rec_fastbootd_is_flash_allowed(ctx, pname, &is_log);
+            }
+            if (!is_log) {
+                char slotted[96];
+                if (build_slotted_name(ctx, pname, slotted, sizeof(slotted)) == 0) {
+                    if (ctx->has_lp_meta && rec_lp_find_partition(&ctx->lp_meta, slotted) >= 0) {
+                        is_log = 1;
+                    } else {
+                        (void)rec_fastbootd_is_flash_allowed(ctx, slotted, &is_log);
+                    }
+                }
             }
             snprintf(resp_out, FB_RESP_CAP, "OKAY%s", is_log ? "yes" : "no");
         } else if (strncmp(var, "has-slot:", 9) == 0) {
             const char *base = var + 9;
-            int no_slot = (strcmp(base, "super") == 0 || strcmp(base, "userdata") == 0 ||
-                           strcmp(base, "metadata") == 0 || strcmp(base, "misc") == 0);
-            snprintf(resp_out, FB_RESP_CAP, "OKAY%s", no_slot ? "no" : "yes");
+            int has_sl = 0;
+            if (has_slot_suffix(base) || is_unslotted_physical(base)) {
+                /* Already carries _a/_b or is unslotted physical: NEVER let host double-append! */
+                has_sl = 0;
+            } else {
+                char cand_a[96], cand_b[96];
+                snprintf(cand_a, sizeof(cand_a), "%s_a", base);
+                snprintf(cand_b, sizeof(cand_b), "%s_b", base);
+                if (ctx->has_lp_meta &&
+                    (rec_lp_find_partition(&ctx->lp_meta, cand_b) >= 0 ||
+                     rec_lp_find_partition(&ctx->lp_meta, cand_a) >= 0)) {
+                    has_sl = 1;
+                } else if (ctx->has_lp_meta && rec_lp_find_partition(&ctx->lp_meta, base) >= 0) {
+                    has_sl = 0;
+                } else {
+                    static const char *const kUnslottedLogical[] = {
+                        "anco_hmos", "cust", "version", "preload", "patch"
+                    };
+                    int unslotted = 0;
+                    for (size_t i = 0; i < sizeof(kUnslottedLogical) / sizeof(kUnslottedLogical[0]); ++i) {
+                        if (strcmp(base, kUnslottedLogical[i]) == 0) {
+                            unslotted = 1;
+                            break;
+                        }
+                    }
+                    has_sl = unslotted ? 0 : 1;
+                }
+            }
+            snprintf(resp_out, FB_RESP_CAP, "OKAY%s", has_sl ? "yes" : "no");
         } else {
             snprintf(resp_out, FB_RESP_CAP, "FAILUnknown variable");
             return -1;
@@ -508,12 +855,20 @@ int rec_fastbootd_handle_cmd(rec_fastbootd_ctx_t *ctx, const char *cmd,
     }
 
     if (strncmp(cmd, "flash:", 6) == 0) {
-        const char *part = cmd + 6;
+        const char *part_req = cmd + 6;
+        char resolved_part[96];
+        const char *part = part_req;
         int is_logical = 0;
         if (!rec_fastbootd_is_flash_allowed(ctx, part, &is_logical)) {
-            ctx->flash_blocked_count++;
-            snprintf(resp_out, FB_RESP_CAP, "FAILBlocked by Sovereign Partition Guard");
-            return -2;
+            if (!ota_is_partition_blacklisted(part_req) &&
+                build_slotted_name(ctx, part_req, resolved_part, sizeof(resolved_part)) == 0 &&
+                rec_fastbootd_is_flash_allowed(ctx, resolved_part, &is_logical)) {
+                part = resolved_part;
+            } else {
+                ctx->flash_blocked_count++;
+                snprintf(resp_out, FB_RESP_CAP, "FAILBlocked by Sovereign Partition Guard");
+                return -2;
+            }
         }
         if (ctx->dl_size == 0 || ctx->pending_dl_expect != 0) {
             snprintf(resp_out, FB_RESP_CAP, "FAILNo downloaded image ready");
@@ -624,6 +979,12 @@ int rec_fastbootd_handle_cmd(rec_fastbootd_ctx_t *ctx, const char *cmd,
             return -1;
         }
         const char *pname = cmd + 25;
+        char resolved_del[96];
+        if (rec_lp_find_partition(&ctx->lp_meta, pname) < 0 &&
+            build_slotted_name(ctx, pname, resolved_del, sizeof(resolved_del)) == 0 &&
+            rec_lp_find_partition(&ctx->lp_meta, resolved_del) >= 0) {
+            pname = resolved_del;
+        }
         char err[80] = "";
         if (rec_lp_delete_partition(&ctx->lp_meta, pname, err, sizeof(err)) != 0 ||
             rec_lp_write_super_slot(ctx->super_path, ctx->lp_slot_idx, &ctx->lp_meta,
@@ -657,8 +1018,15 @@ int rec_fastbootd_handle_cmd(rec_fastbootd_ctx_t *ctx, const char *cmd,
             snprintf(resp_out, FB_RESP_CAP, "FAILInvalid size");
             return -1;
         }
+        const char *target_lp = buf;
+        char resolved_rsz[96];
+        if (rec_lp_find_partition(&ctx->lp_meta, target_lp) < 0 &&
+            build_slotted_name(ctx, target_lp, resolved_rsz, sizeof(resolved_rsz)) == 0 &&
+            rec_lp_find_partition(&ctx->lp_meta, resolved_rsz) >= 0) {
+            target_lp = resolved_rsz;
+        }
         char err[80] = "";
-        if (rec_lp_resize_partition(&ctx->lp_meta, buf, (uint64_t)sz, err, sizeof(err)) != 0 ||
+        if (rec_lp_resize_partition(&ctx->lp_meta, target_lp, (uint64_t)sz, err, sizeof(err)) != 0 ||
             rec_lp_write_super_slot(ctx->super_path, ctx->lp_slot_idx, &ctx->lp_meta,
                                     err, sizeof(err)) != 0) {
             snprintf(resp_out, FB_RESP_CAP, "FAIL%s", err[0] ? err : "resize failed");

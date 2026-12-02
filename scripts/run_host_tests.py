@@ -75,12 +75,12 @@ def run_mode(
     if mode == "asan_ubsan":
         san_own = ["-fsanitize=address,undefined", "-fno-omit-frame-pointer"]
         san_lv = ["-fsanitize=address,undefined", "-fno-sanitize=function", "-fno-omit-frame-pointer"]
-        run_env["ASAN_OPTIONS"] = "detect_leaks=0"
+        run_env["ASAN_OPTIONS"] = "detect_leaks=1:allocator_may_return_null=0:halt_on_error=1"
         run_env["UBSAN_OPTIONS"] = "print_stacktrace=1:halt_on_error=1"
     elif mode == "tsan":
         san_own = ["-fsanitize=thread", "-fno-omit-frame-pointer"]
         san_lv = ["-fsanitize=thread", "-fno-omit-frame-pointer"]
-        run_env["TSAN_OPTIONS"] = "halt_on_error=1"
+        run_env["TSAN_OPTIONS"] = "halt_on_error=1:second_deadlock_stack=1"
 
     lv_srcs = collect_lvgl_sources(rec_root)
     own_srcs = [rec_root / "core" / "src" / n for n in CORE_SRC_NAMES] + list(extra_srcs) + [test_src]

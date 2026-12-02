@@ -43,6 +43,8 @@ static void test_crypto_and_lz4(void) {
         0xB0,0x03,0x61,0xA3,0x96,0x17,0x7A,0x9C,0xB4,0x10,0xFF,0x61,0xF2,0x00,0x15,0xAD
     };
     CHECK(memcmp(digest, kExpected, 32U) == 0, "SHA-256 NIST 'abc' vector");
+    CHECK(rec_crc32_ieee((const uint8_t *)"123456789", 9U) == 0xCBF43926U,
+          "IEEE 802.3 CRC32 standard vector");
 
     uint8_t key1[32], key2[32];
     rec_pbkdf2_hmac_sha256((const uint8_t *)"123456", 6U, (const uint8_t *)"salt1234", 8U, 100U, key1, 32U);
@@ -128,6 +130,17 @@ static void test_i18n_icons_guard_terminal_wifi(void) {
     rec_icon_atlas_t icons;
     memset(&icons, 0, sizeof(icons));
     CHECK(rec_icons_init(&icons, 1, 88) == 0, "16x analytical SDF icon atlas generated");
+    rec_icons_destroy(&icons);
+
+    rec_fastbootd_ctx_t fb;
+    CHECK(rec_fastbootd_init(&fb, 4096U, "/nonexistent", "/nonexistent", NULL) == 0,
+          "fastbootd initializes with explicit small buffer");
+    char resp[FB_RESP_CAP];
+    CHECK(rec_fastbootd_handle_cmd(&fb, "getvar:is-userspace", resp) == 0 &&
+          strcmp(resp, "OKAYyes") == 0, "fastbootd reports userspace mode");
+    CHECK(rec_fastbootd_handle_cmd(&fb, "getvar:has-slot:system_b", resp) == 0 &&
+          strcmp(resp, "OKAYno") == 0, "fastbootd avoids double slot suffix on slotted names");
+    rec_fastbootd_free(&fb);
 }
 
 static void test_intro_anim_1t_vs_4t(void) {

@@ -18,9 +18,71 @@
 #include <string.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
+
+#define REC_STORAGE_IO_BUF_BYTES     (2U * 1024U * 1024U)
+#define REC_STORAGE_WDT_STEP_BYTES   (32ULL * 1024ULL * 1024ULL)
+
+static uint8_t *alloc_storage_io_buf(size_t *out_sz) {
+    static const size_t kSizes[] = {
+        REC_STORAGE_IO_BUF_BYTES,
+        256U * 1024U,
+        64U * 1024U
+    };
+    for (size_t i = 0; i < sizeof(kSizes) / sizeof(kSizes[0]); ++i) {
+        uint8_t *p = (uint8_t *)malloc(kSizes[i]);
+        if (p) {
+            if (out_sz) *out_sz = kSizes[i];
+            return p;
+        }
+    }
+    if (out_sz) *out_sz = 0U;
+    return NULL;
+}
+
+static int write_all_retry(int fd, const uint8_t *buf, size_t len) {
+    size_t sent = 0U;
+    while (sent < len) {
+        ssize_t w = write(fd, buf + sent, len - sent);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (w == 0) return -1;
+        sent += (size_t)w;
+    }
+    return 0;
+}
+
+static int pread_exact_retry(int fd, uint8_t *buf, size_t len, uint64_t off) {
+    size_t got = 0U;
+    while (got < len) {
+        ssize_t r = pread(fd, buf + got, len - got, (off_t)(off + got));
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (r == 0) return -1;
+        got += (size_t)r;
+    }
+    return 0;
+}
+
+static uint64_t query_path_free_bytes(const char *dir_path) {
+    struct statvfs sv;
+    if (!dir_path || !dir_path[0] || statvfs(dir_path, &sv) != 0) return 0ULL;
+    return (uint64_t)sv.f_bavail * (uint64_t)sv.f_frsize;
+}
+
+static int is_data_rw_mounted_with_space(uint64_t min_free_bytes) {
+    rec_mount_table_t tbl;
+    if (rec_storage_parse_proc_mounts("/proc/mounts", &tbl) != 0) return 0;
+    if (!tbl.mounted[REC_MNT_ID_DATA] || !tbl.mounted_rw[REC_MNT_ID_DATA]) return 0;
+    return (query_path_free_bytes("/data") >= min_free_bytes) ? 1 : 0;
+}
 
 static int mkdir_p_local(const char *path, mode_t mode) {
     if (!path || !path[0]) return -1;
@@ -445,20 +507,27 @@ int rec_storage_get_selinux_phase(const char *dijun_vendor_dir) {
     return (rec_storage_get_selinux_mode(dijun_vendor_dir) == REC_SELINUX_PERMISSIVE) ? 1 : 2;
 }
 
-static int copy_with_sha256(const char *src_path, const char *dst_path,
-                            char hex_sha[65], uint64_t max_bytes) {
+static int copy_with_sha256_prog(const char *src_path, const char *dst_path,
+                                 char hex_sha[65], uint64_t max_bytes,
+                                 rec_task_progress_cb_t progress_cb, void *user_ctx,
+                                 uint32_t pct_hint, const char *prog_msg) {
     int sfd = open(src_path, O_RDONLY | O_CLOEXEC);
     if (sfd < 0) return -1;
     int dfd = open(dst_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
     if (dfd < 0) { close(sfd); return -2; }
 
+    (void)posix_fadvise(sfd, 0, 0, POSIX_FADV_SEQUENTIAL);
+    size_t buf_sz = 0U;
+    uint8_t *buf = alloc_storage_io_buf(&buf_sz);
+    if (!buf) { close(dfd); close(sfd); return -3; }
+
     rec_sha256_ctx_t ctx;
     rec_sha256_init(&ctx);
-    uint8_t buf[65536];
-    uint64_t total = 0;
+    uint64_t total = 0ULL;
+    uint64_t next_cb = REC_STORAGE_WDT_STEP_BYTES;
 
     for (;;) {
-        size_t ask = sizeof(buf);
+        size_t ask = buf_sz;
         if (max_bytes > 0ULL && total + ask > max_bytes) {
             ask = (size_t)(max_bytes - total);
             if (ask == 0U) break;
@@ -466,25 +535,26 @@ static int copy_with_sha256(const char *src_path, const char *dst_path,
         ssize_t r = read(sfd, buf, ask);
         if (r < 0) {
             if (errno == EINTR) continue;
+            free(buf);
             close(dfd);
             close(sfd);
             return -3;
         }
         if (r == 0) break;
         rec_sha256_update(&ctx, buf, (size_t)r);
-        size_t sent = 0;
-        while (sent < (size_t)r) {
-            ssize_t w = write(dfd, buf + sent, (size_t)r - sent);
-            if (w <= 0) {
-                if (w < 0 && errno == EINTR) continue;
-                close(dfd);
-                close(sfd);
-                return -4;
-            }
-            sent += (size_t)w;
+        if (write_all_retry(dfd, buf, (size_t)r) != 0) {
+            free(buf);
+            close(dfd);
+            close(sfd);
+            return -4;
         }
-        total += (size_t)r;
+        total += (uint64_t)r;
+        if (progress_cb && total >= next_cb) {
+            progress_cb(pct_hint, prog_msg ? prog_msg : "正在传输数据...", user_ctx);
+            next_cb = total + REC_STORAGE_WDT_STEP_BYTES;
+        }
     }
+    free(buf);
     (void)fsync(dfd);
     close(dfd);
     close(sfd);
@@ -495,22 +565,33 @@ static int copy_with_sha256(const char *src_path, const char *dst_path,
     return 0;
 }
 
+static int copy_with_sha256(const char *src_path, const char *dst_path,
+                            char hex_sha[65], uint64_t max_bytes) {
+    return copy_with_sha256_prog(src_path, dst_path, hex_sha, max_bytes, NULL, NULL, 0U, NULL);
+}
+
 static int compute_file_sha256(const char *path, char hex_sha[65]) {
     int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return -1;
+    (void)posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL);
+    size_t buf_sz = 0U;
+    uint8_t *buf = alloc_storage_io_buf(&buf_sz);
+    if (!buf) { close(fd); return -2; }
+
     rec_sha256_ctx_t ctx;
     rec_sha256_init(&ctx);
-    uint8_t buf[65536];
     for (;;) {
-        ssize_t r = read(fd, buf, sizeof(buf));
+        ssize_t r = read(fd, buf, buf_sz);
         if (r < 0) {
             if (errno == EINTR) continue;
+            free(buf);
             close(fd);
             return -2;
         }
         if (r == 0) break;
         rec_sha256_update(&ctx, buf, (size_t)r);
     }
+    free(buf);
     close(fd);
     uint8_t digest[32];
     rec_sha256_final(&ctx, digest);
@@ -573,32 +654,42 @@ const char *rec_storage_flash_target_title(uint32_t idx, int is_en) {
     return is_en ? kEn[idx] : kZh[idx];
 }
 
-static int copy_raw_stream(const char *src_path, const char *dst_path) {
+static int copy_raw_stream_prog(const char *src_path, const char *dst_path,
+                                rec_task_progress_cb_t progress_cb, void *user_ctx,
+                                uint32_t pct_hint, const char *prog_msg) {
     int sfd = open(src_path, O_RDONLY | O_CLOEXEC);
     if (sfd < 0) return -1;
     int dfd = open(dst_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
     if (dfd < 0) { close(sfd); return -2; }
 
-    uint8_t buf[65536];
+    (void)posix_fadvise(sfd, 0, 0, POSIX_FADV_SEQUENTIAL);
+    size_t buf_sz = 0U;
+    uint8_t *buf = alloc_storage_io_buf(&buf_sz);
+    if (!buf) { close(dfd); close(sfd); return -3; }
+
+    uint64_t total = 0ULL;
+    uint64_t next_cb = REC_STORAGE_WDT_STEP_BYTES;
     for (;;) {
-        ssize_t r = read(sfd, buf, sizeof(buf));
+        ssize_t r = read(sfd, buf, buf_sz);
         if (r < 0) {
             if (errno == EINTR) continue;
+            free(buf);
             close(dfd); close(sfd);
             return -3;
         }
         if (r == 0) break;
-        size_t sent = 0U;
-        while (sent < (size_t)r) {
-            ssize_t w = write(dfd, buf + sent, (size_t)r - sent);
-            if (w <= 0) {
-                if (w < 0 && errno == EINTR) continue;
-                close(dfd); close(sfd);
-                return -4;
-            }
-            sent += (size_t)w;
+        if (write_all_retry(dfd, buf, (size_t)r) != 0) {
+            free(buf);
+            close(dfd); close(sfd);
+            return -4;
+        }
+        total += (uint64_t)r;
+        if (progress_cb && total >= next_cb) {
+            progress_cb(pct_hint, prog_msg ? prog_msg : "正在复制数据...", user_ctx);
+            next_cb = total + REC_STORAGE_WDT_STEP_BYTES;
         }
     }
+    free(buf);
     (void)fsync(dfd);
     close(dfd);
     close(sfd);
@@ -648,16 +739,16 @@ int rec_storage_backup_selected_prog(const char *by_name_dir,
         if (access(sp, R_OK) != 0) continue;
         snprintf(dp, sizeof(dp), "%s/%s.img", dst_backup_dir, kBackupPartsAll[i]);
 
+        char bk_msg[128];
+        snprintf(bk_msg, sizeof(bk_msg), "正在备份 %s ...", kBackupPartsAll[i]);
+        uint32_t pct = total_wanted > 0U ? (ok_cnt * 95U) / total_wanted : 10U;
         if (progress_cb) {
-            char msg[128];
-            snprintf(msg, sizeof(msg), "正在备份 %s ...", kBackupPartsAll[i]);
-            uint32_t pct = total_wanted > 0U ? (ok_cnt * 95U) / total_wanted : 10U;
-            progress_cb(pct, msg, user_ctx);
+            progress_cb(pct, bk_msg, user_ctx);
         }
 
         int rc = verify_checksum
-                     ? copy_with_sha256(sp, dp, hex, 0ULL)
-                     : copy_raw_stream(sp, dp);
+                     ? copy_with_sha256_prog(sp, dp, hex, 0ULL, progress_cb, user_ctx, pct, bk_msg)
+                     : copy_raw_stream_prog(sp, dp, progress_cb, user_ctx, pct, bk_msg);
         if (rc != 0) {
             if (mfd >= 0) close(mfd);
             if (err_buf && err_cap) snprintf(err_buf, err_cap, "backup read/write failed: %s", kBackupPartsAll[i]);
@@ -878,42 +969,49 @@ int rec_storage_restore_selected_ex(const char *src_backup_dir,
     }
 
     uint32_t restored = 0U;
-    uint8_t buf[65536];
+    size_t buf_sz = 0U;
+    uint8_t *buf = alloc_storage_io_buf(&buf_sz);
+    if (!buf) return -8;
+
     for (uint32_t i = 0U; i < REC_BK_PART_COUNT; ++i) {
         if ((present_mask & (1U << i)) == 0U) continue;
         char img_p[512], part_p[512];
         snprintf(img_p, sizeof(img_p), "%s/%s.img", src_backup_dir, kBackupPartsAll[i]);
         snprintf(part_p, sizeof(part_p), "%s/%s", dst_dir, kBackupPartsAll[i]);
 
+        char rmsg[128];
+        snprintf(rmsg, sizeof(rmsg), "正在还原 %s ...", kBackupPartsAll[i]);
+        uint32_t pct = 20U + (total_parts > 0U ? (restored * 75U) / total_parts : 0U);
         if (progress_cb) {
-            char msg[128];
-            snprintf(msg, sizeof(msg), "正在还原 %s ...", kBackupPartsAll[i]);
-            uint32_t pct = 20U + (total_parts > 0U ? (restored * 75U) / total_parts : 0U);
-            progress_cb(pct, msg, user_ctx);
+            progress_cb(pct, rmsg, user_ctx);
         }
 
         int sfd = open(img_p, O_RDONLY | O_CLOEXEC);
-        if (sfd < 0) return -6;
+        if (sfd < 0) { free(buf); return -6; }
+        (void)posix_fadvise(sfd, 0, 0, POSIX_FADV_SEQUENTIAL);
         int dfd = open(part_p, O_WRONLY | O_CLOEXEC);
         if (dfd < 0) { close(sfd); continue; }
 
+        uint64_t written_part = 0ULL;
+        uint64_t next_cb = REC_STORAGE_WDT_STEP_BYTES;
         for (;;) {
-            ssize_t r = read(sfd, buf, sizeof(buf));
+            ssize_t r = read(sfd, buf, buf_sz);
             if (r < 0) {
                 if (errno == EINTR) continue;
+                free(buf);
                 close(dfd); close(sfd);
                 return -8;
             }
             if (r == 0) break;
-            size_t sent = 0;
-            while (sent < (size_t)r) {
-                ssize_t w = write(dfd, buf + sent, (size_t)r - sent);
-                if (w <= 0) {
-                    if (w < 0 && errno == EINTR) continue;
-                    close(dfd); close(sfd);
-                    return -9;
-                }
-                sent += (size_t)w;
+            if (write_all_retry(dfd, buf, (size_t)r) != 0) {
+                free(buf);
+                close(dfd); close(sfd);
+                return -9;
+            }
+            written_part += (uint64_t)r;
+            if (progress_cb && written_part >= next_cb) {
+                progress_cb(pct, rmsg, user_ctx);
+                next_cb = written_part + REC_STORAGE_WDT_STEP_BYTES;
             }
         }
         (void)fsync(dfd);
@@ -921,6 +1019,7 @@ int rec_storage_restore_selected_ex(const char *src_backup_dir,
         close(sfd);
         restored++;
     }
+    free(buf);
     if (progress_cb && restored > 0U) {
         progress_cb(100U, "备份分区还原完成", user_ctx);
     }
@@ -1032,15 +1131,19 @@ uint32_t rec_storage_scan_img_files(const char *otg_dir,
     return cnt;
 }
 
-int rec_storage_flash_image_ex(const char *img_path,
-                               const char *target_part,
-                               int verify_hash,
-                               const char *by_name_dir,
-                               const char *mapper_dir,
-                               const char *super_path,
-                               char out_sha256_hex[65],
-                               uint64_t *out_written_bytes,
-                               char *err_buf, size_t err_cap) {
+static int flash_image_internal(const char *img_path,
+                                const char *target_part,
+                                int verify_hash,
+                                const char *by_name_dir,
+                                const char *mapper_dir,
+                                const char *super_path,
+                                rec_task_progress_cb_t progress_cb,
+                                void *user_ctx,
+                                uint32_t pct_base,
+                                uint32_t pct_span,
+                                char out_sha256_hex[65],
+                                uint64_t *out_written_bytes,
+                                char *err_buf, size_t err_cap) {
     if (out_written_bytes) *out_written_bytes = 0ULL;
     if (out_sha256_hex) out_sha256_hex[0] = '\0';
 
@@ -1054,22 +1157,15 @@ int rec_storage_flash_image_ex(const char *img_path,
         return -1;
     }
 
-    if (verify_hash) {
-        char sha_local[65] = {0};
-        if (compute_file_sha256(img_path, sha_local) != 0) {
-            if (err_buf && err_cap) snprintf(err_buf, err_cap, "cannot read source image");
-            return -3;
-        }
-        if (out_sha256_hex) memcpy(out_sha256_hex, sha_local, 65U);
-    } else if (out_sha256_hex) {
-        snprintf(out_sha256_hex, 65U, "skipped");
-    }
-
     int sfd = open(img_path, O_RDONLY | O_CLOEXEC);
-    if (sfd < 0) return -3;
+    if (sfd < 0) {
+        if (err_buf && err_cap) snprintf(err_buf, err_cap, "cannot read source image");
+        return -3;
+    }
     struct stat st;
     if (fstat(sfd, &st) != 0 || st.st_size <= 0) {
         close(sfd);
+        if (err_buf && err_cap) snprintf(err_buf, err_cap, "empty or unreadable source image");
         return -3;
     }
 
@@ -1108,26 +1204,29 @@ int rec_storage_flash_image_ex(const char *img_path,
     uint32_t m32 = (mr == 4) ? ((uint32_t)magic4[0] | ((uint32_t)magic4[1] << 8) |
                                 ((uint32_t)magic4[2] << 16) | ((uint32_t)magic4[3] << 24)) : 0U;
 
-    if (m32 == FB_SPARSE_HEADER_MAGIC && (uint64_t)st.st_size <= (512ULL * 1024ULL * 1024ULL)) {
-        uint8_t *ibuf = (uint8_t *)malloc((size_t)st.st_size);
-        if (!ibuf) { close(dfd); close(sfd); return -5; }
-        size_t got = 0U;
-        while (got < (size_t)st.st_size) {
-            ssize_t r = pread(sfd, ibuf + got, (size_t)st.st_size - got, (off_t)got);
-            if (r <= 0) break;
-            got += (size_t)r;
-        }
-        close(sfd);
-        if (got != (size_t)st.st_size) {
-            free(ibuf); close(dfd);
-            return -5;
-        }
+    /* P0-2: ANY Android Sparse magic image (regardless of >512 MiB size!) streams through
+     * rec_fastbootd_write_sparse_stream_fd() with 2 MiB heap buffer and STRICT Fail-Closed
+     * semantics -- NEVER silently falls back to writing raw sparse bytes onto block device! */
+    if (m32 == FB_SPARSE_HEADER_MAGIC) {
         uint64_t wr = 0ULL;
-        int wrc = rec_fastbootd_write_image_fd(dfd, base_off, max_bytes,
-                                               ibuf, got, &wr, err_buf, err_cap);
-        free(ibuf);
+        int wrc = rec_fastbootd_write_sparse_stream_fd(sfd, (uint64_t)st.st_size,
+                                                       dfd, base_off, max_bytes,
+                                                       &wr, err_buf, err_cap);
         close(dfd);
-        if (wrc != 0) return -6;
+        close(sfd);
+        if (wrc != 0) {
+            return -6;
+        }
+        if (verify_hash) {
+            char sha_local[65] = {0};
+            if (compute_file_sha256(img_path, sha_local) != 0) {
+                if (err_buf && err_cap) snprintf(err_buf, err_cap, "failed computing sparse source SHA-256");
+                return -3;
+            }
+            if (out_sha256_hex) memcpy(out_sha256_hex, sha_local, 65U);
+        } else if (out_sha256_hex) {
+            snprintf(out_sha256_hex, 65U, "skipped");
+        }
         if (out_written_bytes) *out_written_bytes = wr;
         return 0;
     }
@@ -1138,22 +1237,39 @@ int rec_storage_flash_image_ex(const char *img_path,
         return -6;
     }
 
-    uint8_t chunk[65536];
+    /* P1-1: Single-pass 2 MiB heap buffer + sequential fadvise + on-the-fly hardware SHA-256
+     * + 32 MiB watchdog petting (eliminates double-read of multi-GiB images!) */
+    (void)posix_fadvise(sfd, 0, 0, POSIX_FADV_SEQUENTIAL);
+    size_t buf_sz = 0U;
+    uint8_t *chunk = alloc_storage_io_buf(&buf_sz);
+    if (!chunk) {
+        close(dfd); close(sfd);
+        return -5;
+    }
+
+    rec_sha256_ctx_t sha_ctx;
+    if (verify_hash) rec_sha256_init(&sha_ctx);
+
+    uint64_t total_sz = (uint64_t)st.st_size;
     uint64_t written = 0ULL;
+    uint64_t next_cb = REC_STORAGE_WDT_STEP_BYTES;
     for (;;) {
-        ssize_t r = read(sfd, chunk, sizeof(chunk));
+        ssize_t r = read(sfd, chunk, buf_sz);
         if (r < 0) {
             if (errno == EINTR) continue;
+            free(chunk);
             close(dfd); close(sfd);
             return -7;
         }
         if (r == 0) break;
+        if (verify_hash) rec_sha256_update(&sha_ctx, chunk, (size_t)r);
         size_t sent = 0U;
         while (sent < (size_t)r) {
             ssize_t w = pwrite(dfd, chunk + sent, (size_t)r - sent,
                                (off_t)(base_off + written + sent));
             if (w <= 0) {
                 if (w < 0 && errno == EINTR) continue;
+                free(chunk);
                 close(dfd); close(sfd);
                 if (err_buf && err_cap) snprintf(err_buf, err_cap, "partition write error");
                 return -8;
@@ -1161,12 +1277,48 @@ int rec_storage_flash_image_ex(const char *img_path,
             sent += (size_t)w;
         }
         written += (uint64_t)r;
+        if (progress_cb && written >= next_cb) {
+            uint32_t pct = pct_base;
+            if (total_sz > 0ULL && pct_span > 0U) {
+                pct = pct_base + (uint32_t)((written * (uint64_t)pct_span) / total_sz);
+            }
+            char pmsg[96];
+            snprintf(pmsg, sizeof(pmsg), "正在写入 %s (%llu MiB)...",
+                     target_part, (unsigned long long)(written / (1024ULL * 1024ULL)));
+            progress_cb(pct, pmsg, user_ctx);
+            next_cb = written + REC_STORAGE_WDT_STEP_BYTES;
+        }
     }
+    free(chunk);
     (void)fsync(dfd);
     close(dfd);
     close(sfd);
+
+    if (verify_hash) {
+        uint8_t digest[32];
+        rec_sha256_final(&sha_ctx, digest);
+        if (out_sha256_hex) rec_hex_encode(digest, 32U, out_sha256_hex);
+    } else if (out_sha256_hex) {
+        snprintf(out_sha256_hex, 65U, "skipped");
+    }
     if (out_written_bytes) *out_written_bytes = written;
     return 0;
+}
+
+int rec_storage_flash_image_ex(const char *img_path,
+                               const char *target_part,
+                               int verify_hash,
+                               const char *by_name_dir,
+                               const char *mapper_dir,
+                               const char *super_path,
+                               char out_sha256_hex[65],
+                               uint64_t *out_written_bytes,
+                               char *err_buf, size_t err_cap) {
+    return flash_image_internal(img_path, target_part, verify_hash,
+                                by_name_dir, mapper_dir, super_path,
+                                NULL, NULL, 0U, 0U,
+                                out_sha256_hex, out_written_bytes,
+                                err_buf, err_cap);
 }
 
 int rec_storage_flash_image_file(const char *img_path,
@@ -1200,10 +1352,11 @@ int rec_storage_flash_image_slot_ex(const char *img_path,
     const char *base = rec_storage_flash_target_base(target_idx);
     if (!rec_storage_flash_target_is_slotted(target_idx)) {
         if (progress_cb) progress_cb(15U, "正在写入共享动态容器 super ...", user_ctx);
-        int rc = rec_storage_flash_image_ex(img_path, base, verify_hash,
-                                            by_name_dir, mapper_dir, super_path,
-                                            out_sha256_hex, out_written_bytes,
-                                            err_buf, err_cap);
+        int rc = flash_image_internal(img_path, base, verify_hash,
+                                      by_name_dir, mapper_dir, super_path,
+                                      progress_cb, user_ctx, 15U, 80U,
+                                      out_sha256_hex, out_written_bytes,
+                                      err_buf, err_cap);
         if (rc == 0 && progress_cb) progress_cb(100U, "已完成 super 镜像写入", user_ctx);
         return rc;
     }
@@ -1226,9 +1379,10 @@ int rec_storage_flash_image_slot_ex(const char *img_path,
         progress_cb(20U, m1, user_ctx);
     }
     uint64_t w1 = 0ULL, w2 = 0ULL;
-    int rc = rec_storage_flash_image_ex(img_path, part1, verify_hash,
-                                        by_name_dir, mapper_dir, super_path,
-                                        out_sha256_hex, &w1, err_buf, err_cap);
+    int rc = flash_image_internal(img_path, part1, verify_hash,
+                                  by_name_dir, mapper_dir, super_path,
+                                  progress_cb, user_ctx, 20U, two_slots ? 35U : 75U,
+                                  out_sha256_hex, &w1, err_buf, err_cap);
     if (rc != 0) return rc;
 
     if (two_slots) {
@@ -1237,9 +1391,10 @@ int rec_storage_flash_image_slot_ex(const char *img_path,
             snprintf(m2, sizeof(m2), "正在写入双槽第二分区 %s ...", part2);
             progress_cb(60U, m2, user_ctx);
         }
-        rc = rec_storage_flash_image_ex(img_path, part2, 0,
-                                        by_name_dir, mapper_dir, super_path,
-                                        NULL, &w2, err_buf, err_cap);
+        rc = flash_image_internal(img_path, part2, 0,
+                                  by_name_dir, mapper_dir, super_path,
+                                  progress_cb, user_ctx, 60U, 35U,
+                                  NULL, &w2, err_buf, err_cap);
         if (rc != 0) return rc;
     }
 
@@ -1258,6 +1413,47 @@ static uint32_t zip_le32(const uint8_t *p) {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
            ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
+static uint64_t zip_le64(const uint8_t *p) {
+    return (uint64_t)zip_le32(p) | ((uint64_t)zip_le32(p + 4) << 32);
+}
+
+static int parse_zip64_extra(int zfd, uint64_t extra_off, uint16_t ext_len,
+                             uint32_t uncomp32, uint32_t comp32,
+                             uint64_t *io_uncomp, uint64_t *io_comp) {
+    if (ext_len < 4U) return -1;
+    uint8_t *ebuf = (uint8_t *)malloc(ext_len);
+    if (!ebuf) return -1;
+    if (pread_exact_retry(zfd, ebuf, ext_len, extra_off) != 0) {
+        free(ebuf);
+        return -1;
+    }
+    int found = 0;
+    size_t pos = 0U;
+    while (pos + 4U <= (size_t)ext_len) {
+        uint16_t hid = zip_le16(ebuf + pos);
+        uint16_t dsz = zip_le16(ebuf + pos + 2U);
+        pos += 4U;
+        if (pos + dsz > (size_t)ext_len) break;
+        if (hid == 0x0001U) {
+            size_t eoff = 0U;
+            if (uncomp32 == 0xFFFFFFFFU) {
+                if (eoff + 8U > (size_t)dsz) { free(ebuf); return -1; }
+                *io_uncomp = zip_le64(ebuf + pos + eoff);
+                eoff += 8U;
+            }
+            if (comp32 == 0xFFFFFFFFU) {
+                if (eoff + 8U > (size_t)dsz) { free(ebuf); return -1; }
+                *io_comp = zip_le64(ebuf + pos + eoff);
+                eoff += 8U;
+            }
+            found = 1;
+            break;
+        }
+        pos += dsz;
+    }
+    free(ebuf);
+    return found ? 0 : -1;
+}
 
 static int extract_zip_entries_stored(int zfd, const char *dest_dir,
                                       int *out_has_uniohos_mod,
@@ -1267,27 +1463,47 @@ static int extract_zip_entries_stored(int zfd, const char *dest_dir,
     if (out_has_update_binary) *out_has_update_binary = 0;
     if (out_sota_entry && sota_cap > 0U) out_sota_entry[0] = '\0';
 
-    off_t pos = 0;
+    (void)posix_fadvise(zfd, 0, 0, POSIX_FADV_SEQUENTIAL);
+    size_t buf_sz = 0U;
+    uint8_t *buf = alloc_storage_io_buf(&buf_sz);
+    if (!buf) return -3;
+
+    uint64_t pos = 0ULL;
     uint8_t lfh[30];
     int extracted = 0;
 
-    while (pread(zfd, lfh, sizeof(lfh), pos) == (ssize_t)sizeof(lfh)) {
+    while (pread_exact_retry(zfd, lfh, sizeof(lfh), pos) == 0) {
         uint32_t sig = zip_le32(lfh);
         if (sig != 0x04034B50U) break; /* End of local file headers */
 
         uint16_t method   = zip_le16(lfh + 8);
         uint32_t crc_exp  = zip_le32(lfh + 14);
-        uint32_t comp_sz  = zip_le32(lfh + 18);
+        uint32_t comp32   = zip_le32(lfh + 18);
+        uint32_t uncomp32 = zip_le32(lfh + 22);
         uint16_t name_len = zip_le16(lfh + 26);
         uint16_t ext_len  = zip_le16(lfh + 28);
 
         if (name_len == 0U || name_len >= 220U) break;
         char entry_name[224];
-        if (pread(zfd, entry_name, name_len, pos + 30) != (ssize_t)name_len) break;
+        if (pread_exact_retry(zfd, (uint8_t *)entry_name, name_len, pos + 30ULL) != 0) break;
         entry_name[name_len] = '\0';
 
-        off_t data_off = pos + 30 + (off_t)name_len + (off_t)ext_len;
-        pos = data_off + (off_t)comp_sz;
+        uint64_t comp_sz   = (uint64_t)comp32;
+        uint64_t uncomp_sz = (uint64_t)uncomp32;
+        if (comp32 == 0xFFFFFFFFU || uncomp32 == 0xFFFFFFFFU) {
+            if (parse_zip64_extra(zfd, pos + 30ULL + (uint64_t)name_len, ext_len,
+                                  uncomp32, comp32, &uncomp_sz, &comp_sz) != 0) {
+                free(buf);
+                return -6;
+            }
+        }
+
+        uint64_t data_off = pos + 30ULL + (uint64_t)name_len + (uint64_t)ext_len;
+        if (comp_sz > UINT64_MAX - data_off) {
+            free(buf);
+            return -6;
+        }
+        pos = data_off + comp_sz;
 
         if (strstr(entry_name, "..") != NULL || entry_name[0] == '/') continue;
         if (entry_name[name_len - 1U] == '/') continue;
@@ -1301,6 +1517,7 @@ static int extract_zip_entries_stored(int zfd, const char *dest_dir,
 
         if (method != 0U) {
             /* Non-stored (deflated) archive: delegate extraction to toybox/system `unzip` if present */
+            free(buf);
             pid_t upid = fork();
             if (upid == 0) {
                 char zpath_proc[64];
@@ -1318,6 +1535,11 @@ static int extract_zip_entries_stored(int zfd, const char *dest_dir,
             return -2;
         }
 
+        if (uncomp_sz != comp_sz) {
+            free(buf);
+            return -6;
+        }
+
         char out_path[512];
         int on = snprintf(out_path, sizeof(out_path), "%s/%s", dest_dir, entry_name);
         if (on <= 0 || (size_t)on >= sizeof(out_path)) continue;
@@ -1331,24 +1553,37 @@ static int extract_zip_entries_stored(int zfd, const char *dest_dir,
         }
 
         int ofd = open(out_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0755);
-        if (ofd < 0) return -3;
+        if (ofd < 0) { free(buf); return -3; }
 
-        uint8_t buf[32768];
-        uint32_t rem = comp_sz;
-        off_t cur = data_off;
+        uint64_t rem = comp_sz;
+        uint64_t cur = data_off;
         uint32_t crc_calc = 0U;
-        while (rem > 0U) {
-            size_t ask = rem < sizeof(buf) ? rem : sizeof(buf);
-            ssize_t r = pread(zfd, buf, ask, cur);
-            if (r <= 0) { close(ofd); return -4; }
+        while (rem > 0ULL) {
+            size_t ask = (rem < (uint64_t)buf_sz) ? (size_t)rem : buf_sz;
+            ssize_t r = pread(zfd, buf, ask, (off_t)cur);
+            if (r < 0) {
+                if (errno == EINTR) continue;
+                close(ofd);
+                free(buf);
+                return -4;
+            }
+            if (r == 0) {
+                close(ofd);
+                free(buf);
+                return -4;
+            }
             crc_calc = rec_crc32_update(crc_calc, buf, (size_t)r);
-            ssize_t w = write(ofd, buf, (size_t)r);
-            if (w != r) { close(ofd); return -4; }
-            cur += r;
-            rem -= (uint32_t)r;
+            if (write_all_retry(ofd, buf, (size_t)r) != 0) {
+                close(ofd);
+                free(buf);
+                return -4;
+            }
+            cur += (uint64_t)r;
+            rem -= (uint64_t)r;
         }
         close(ofd);
-        if (comp_sz > 0U && crc_calc != crc_exp) {
+        if (comp_sz > 0ULL && crc_calc != crc_exp) {
+            free(buf);
             return -5; /* Corrupt ZIP entry CRC32 */
         }
 
@@ -1358,6 +1593,7 @@ static int extract_zip_entries_stored(int zfd, const char *dest_dir,
         }
         extracted++;
     }
+    free(buf);
     return extracted > 0 ? 0 : -1;
 }
 
@@ -1439,9 +1675,25 @@ int rec_storage_install_zip_package(const char *pkg_path,
 
     /* Case 2: Standard `.zip` archive (`PK\x03\x04`) */
     if (magic[0] == 'P' && magic[1] == 'K' && magic[2] == 0x03 && magic[3] == 0x04) {
-        const char *stage_base = (module_stage_root && module_stage_root[0])
-                                     ? module_stage_root
-                                     : "/tmp/rec_zip_stage";
+        const char *stage_base = NULL;
+        if (module_stage_root && module_stage_root[0]) {
+            stage_base = module_stage_root;
+        } else if (is_data_rw_mounted_with_space(128ULL * 1024ULL * 1024ULL)) {
+            stage_base = "/data/cache/recovery/rec_zip_stage";
+        } else {
+            struct stat zst;
+            uint64_t need_bytes = (fstat(fd, &zst) == 0 && zst.st_size > 0)
+                                      ? ((uint64_t)zst.st_size + 8ULL * 1024ULL * 1024ULL)
+                                      : (16ULL * 1024ULL * 1024ULL);
+            if (query_path_free_bytes("/tmp") < need_bytes) {
+                close(fd);
+                if (status_out && status_cap) {
+                    snprintf(status_out, status_cap, "临时分区空间不足，请先挂载 /data 后重试");
+                }
+                return -3;
+            }
+            stage_base = "/tmp/rec_zip_stage";
+        }
         (void)mkdir_p_local(stage_base, 0755);
 
         int has_mod = 0, has_ub = 0;

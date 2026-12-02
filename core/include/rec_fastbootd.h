@@ -93,6 +93,14 @@ int rec_fastbootd_write_image_fd(int target_fd, uint64_t base_offset_bytes,
                                  uint64_t *out_written_bytes,
                                  char *err_buf, size_t err_cap);
 
+/* Streaming Android Sparse v1.0 expander (`2 MiB` heap buffer, zero whole-image malloc,
+ * zero 512 MiB cap, BLKZEROOUT fast-path on zero FILL, strict Fail-Closed on bad header/CRC) */
+int rec_fastbootd_write_sparse_stream_fd(int src_fd, uint64_t src_size,
+                                         int target_fd, uint64_t base_offset_bytes,
+                                         uint64_t max_target_bytes,
+                                         uint64_t *out_written_bytes,
+                                         char *err_buf, size_t err_cap);
+
 int rec_fastbootd_handle_cmd(rec_fastbootd_ctx_t *ctx, const char *cmd,
                              char resp_out[FB_RESP_CAP]);
 

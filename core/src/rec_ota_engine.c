@@ -700,6 +700,12 @@ static int parse_and_verify_sota_core(int fd, uint64_t file_size,
     return 0;
 }
 
+static uint64_t ota_monotonic_ms(void) {
+    struct timespec ts = { 0, 0 };
+    (void)clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+}
+
 static int stream_verify_and_write_target(int pkg_fd, uint64_t data_base,
                                           const sota_parsed_target_t *pt,
                                           const char *dest_root, int do_write,
@@ -759,6 +765,9 @@ static int stream_verify_and_write_target(int pkg_fd, uint64_t data_base,
         }
     }
 
+    (void)posix_fadvise(pkg_fd, 0, 0, POSIX_FADV_SEQUENTIAL);
+    if (base_fd >= 0) (void)posix_fadvise(base_fd, 0, 0, POSIX_FADV_SEQUENTIAL);
+
     rec_sha256_ctx_t full_raw_ctx;
     rec_sha256_init(&full_raw_ctx);
     int full_hash_valid = 1;
@@ -766,21 +775,31 @@ static int stream_verify_and_write_target(int pkg_fd, uint64_t data_base,
     uint64_t file_off = 0;
     int rc = 0;
 
+    uint8_t *rbuf = NULL;
+    size_t rbuf_cap = 0U;
+    uint8_t *cbuf = NULL;
+    size_t cbuf_cap = 0U;
+    uint64_t last_cb_ms = 0ULL;
+    uint32_t last_cb_pct = 0xFFFFFFFFU;
+
     for (uint32_t c = 0; c < nchunks; ++c) {
         const sota_chunk_desc_t *ch = &pt->chunks[c];
         total_comp += ch->comp_size;
 
-        uint8_t *rbuf = (uint8_t *)malloc(ch->raw_size);
-        if (!rbuf) { rc = -3; break; }
+        if (ch->raw_size > rbuf_cap) {
+            uint8_t *nb = (uint8_t *)realloc(rbuf, ch->raw_size);
+            if (!nb) { rc = -3; break; }
+            rbuf = nb;
+            rbuf_cap = ch->raw_size;
+        }
 
         if (ch->compression == DSOT_COMP_ZERO) {
-            memset(rbuf, 0, ch->raw_size);
+            if (ch->raw_size > 0U && rbuf) memset(rbuf, 0, ch->raw_size);
         } else if (ch->compression == DSOT_COMP_COPY_BASE) {
             if (base_fd >= 0) {
                 uint64_t src_off = ch->data_offset ? ch->data_offset : file_off;
                 if (lseek(base_fd, (off_t)src_off, SEEK_SET) < 0 ||
                     read_exact(base_fd, rbuf, ch->raw_size) != 0) {
-                    free(rbuf);
                     rc = -4;
                     break;
                 }
@@ -788,27 +807,26 @@ static int stream_verify_and_write_target(int pkg_fd, uint64_t data_base,
                 memcpy(leaves + (size_t)c * 32U, ch->raw_sha256, 32U);
                 full_hash_valid = 0;
                 file_off += ch->raw_size;
-                free(rbuf);
                 continue;
             }
         } else {
-            uint8_t *cbuf = (uint8_t *)malloc(ch->comp_size);
-            if (!cbuf) { free(rbuf); rc = -3; break; }
+            if (ch->comp_size > cbuf_cap) {
+                uint8_t *nc = (uint8_t *)realloc(cbuf, ch->comp_size);
+                if (!nc) { rc = -3; break; }
+                cbuf = nc;
+                cbuf_cap = ch->comp_size;
+            }
             if (lseek(pkg_fd, (off_t)(data_base + ch->data_offset), SEEK_SET) < 0 ||
                 read_exact(pkg_fd, cbuf, ch->comp_size) != 0) {
-                free(cbuf);
-                free(rbuf);
                 rc = -4;
                 break;
             }
             if (ch->compression == DSOT_COMP_RAW) {
-                if (ch->comp_size != ch->raw_size) { free(cbuf); free(rbuf); rc = -5; break; }
+                if (ch->comp_size != ch->raw_size) { rc = -5; break; }
                 memcpy(rbuf, cbuf, ch->raw_size);
             } else if (ch->compression == DSOT_COMP_LZ4_RAW) {
                 int dec = rec_lz4_decompress_block(cbuf, ch->comp_size, rbuf, ch->raw_size);
                 if (dec < 0 || (uint32_t)dec != ch->raw_size) {
-                    free(cbuf);
-                    free(rbuf);
                     rc = -6;
                     break;
                 }
@@ -817,19 +835,15 @@ static int stream_verify_and_write_target(int pkg_fd, uint64_t data_base,
                               ? g_zstd_cb(cbuf, ch->comp_size, rbuf, ch->raw_size)
                               : decode_zstd_minimal_frame(cbuf, ch->comp_size, rbuf, ch->raw_size);
                 if (zrc != 0) {
-                    free(cbuf);
-                    free(rbuf);
                     rc = -7;
                     break;
                 }
             }
-            free(cbuf);
         }
 
         uint8_t leaf_sha[32];
         rec_sha256_oneshot(rbuf, ch->raw_size, leaf_sha);
         if (!rec_ct_memeq(leaf_sha, ch->raw_sha256, 32U)) {
-            free(rbuf);
             set_err(err_buf, err_cap, "BLOCKED: 64KB chunk SHA-256 mismatch");
             rc = -8;
             break;
@@ -839,27 +853,32 @@ static int stream_verify_and_write_target(int pkg_fd, uint64_t data_base,
 
         if (do_write) {
             if (!atomic_rename && lseek(out_fd, (off_t)file_off, SEEK_SET) < 0) {
-                free(rbuf);
                 rc = -9;
                 break;
             }
             if (write_exact(out_fd, rbuf, ch->raw_size) != 0) {
-                free(rbuf);
                 rc = -9;
                 break;
             }
         }
 
         file_off += ch->raw_size;
-        free(rbuf);
 
         if (progress_cb && num_tgts > 0) {
             uint32_t base_pct = (tgt_idx * 90U) / num_tgts + 5U;
             uint32_t span_pct = 90U / num_tgts;
             uint32_t cur_pct = base_pct + ((c + 1U) * span_pct) / nchunks;
-            progress_cb(cur_pct, pt->info.name, user_ctx);
+            uint64_t now_ms = ota_monotonic_ms();
+            if (c + 1U == nchunks || cur_pct != last_cb_pct || (now_ms - last_cb_ms >= 100ULL)) {
+                progress_cb(cur_pct, pt->info.name, user_ctx);
+                last_cb_ms = now_ms;
+                last_cb_pct = cur_pct;
+            }
         }
     }
+
+    free(cbuf);
+    free(rbuf);
 
     if (base_fd >= 0) close(base_fd);
 

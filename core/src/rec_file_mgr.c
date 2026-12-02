@@ -133,11 +133,22 @@ int rec_fm_copy_file(const char *src_path, const char *dst_path) {
         return -4;
     }
 
-    uint8_t buf[65536];
+    (void)posix_fadvise(sfd, 0, 0, POSIX_FADV_SEQUENTIAL);
+    size_t buf_sz = 2U * 1024U * 1024U;
+    uint8_t *heap_buf = (uint8_t *)malloc(buf_sz);
+    if (!heap_buf) {
+        buf_sz = 256U * 1024U;
+        heap_buf = (uint8_t *)malloc(buf_sz);
+    }
+    uint8_t fallback_buf[65536];
+    uint8_t *buf = heap_buf ? heap_buf : fallback_buf;
+    if (!heap_buf) buf_sz = sizeof(fallback_buf);
+
     for (;;) {
-        ssize_t r = read(sfd, buf, sizeof(buf));
+        ssize_t r = read(sfd, buf, buf_sz);
         if (r < 0) {
             if (errno == EINTR) continue;
+            free(heap_buf);
             close(dfd); close(sfd);
             return -5;
         }
@@ -147,12 +158,14 @@ int rec_fm_copy_file(const char *src_path, const char *dst_path) {
             ssize_t w = write(dfd, buf + sent, (size_t)r - sent);
             if (w <= 0) {
                 if (w < 0 && errno == EINTR) continue;
+                free(heap_buf);
                 close(dfd); close(sfd);
                 return -6;
             }
             sent += (size_t)w;
         }
     }
+    free(heap_buf);
     (void)fsync(dfd);
     close(dfd);
     close(sfd);
