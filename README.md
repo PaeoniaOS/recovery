@@ -12,7 +12,7 @@
 
 | Directory | License | Role |
 | :--- | :--- | :--- |
-| [`core/`](core/) | `Apache-2.0` | Cross-silicon LVGL v9.2 UI, 120fps multi-threaded intro renderer, dual-protocol boot control (`BCB` / `BCAB` / `DJBC`), `HDC Sideload`, streaming Sparse/ZIP64 userspace `Fastbootd`, `liblp` parser, partition mount/backup/restore, file manager, touch terminal, Wi-Fi state machine, ARMv8 CRC32/SHA-256 crypto, and 6-digit PBKDF2 PIN gate. |
+| [`core/`](core/) | `Apache-2.0` | Cross-silicon LVGL v9.2 UI, 120fps multi-threaded intro renderer, multi-protocol boot control (standard `BCB` / `BCAB` plus extensible platform one-shot control `DJBC`), `HDC Sideload`, streaming Sparse/ZIP64 userspace `Fastbootd`, `liblp` parser, partition mount/backup/restore, file manager, touch terminal, Wi-Fi state machine, ARMv8 CRC32/SHA-256 crypto, and 6-digit PBKDF2 PIN gate. |
 | [`third_party/lvgl/`](third_party/lvgl/) | `MIT` | Verbatim LVGL v9.2.2 pure-C subset used for zero-dependency offline compilation. |
 | [`scripts/`](scripts/) | `Apache-2.0` | Parallel host test runner (`run_host_tests.py`), local wordmark SDF generator (`gen_wordmark_header.py`), upstream `f2fs-tools` fetcher (`fetch_f2fs_tools.sh`), and hygiene gate (`check_hygiene.py`). |
 | [`tests/`](tests/) | `Apache-2.0` | Standalone host test suite verifying all 17 `core/` modules under Normal, ASan+UBSan+LSan, and TSan with `-D_FORTIFY_SOURCE=3`. |
