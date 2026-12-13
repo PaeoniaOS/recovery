@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0
- * rec_storage_box.h - F2FS v2 Maintenance, 11-Partition Default-All Backup/Restore,
+ * rec_storage_box.h - UFS-Aligned Zero-Compress F2FS Maintenance, 11-Partition Default-All Backup/Restore,
  * Whitelisted `.img` + `.zip` (`META-INF/update-binary` & `uniohos-module/install.sh`)
  * Installer with Optional Verification, 17-Partition `RO/RW` Mount Manager,
  * 3-State SELinux Mode, Diagnostics Exporter & Pstore Log Tail Reader.
@@ -119,12 +119,12 @@ int rec_storage_build_f2fs_spec(const char *userdata_blk,
                                 char *mkfs_cmd_out, size_t mkfs_cap,
                                 char *mount_opts_out, size_t opts_cap);
 
-int rec_storage_format_userdata_f2fs_v2(const char *userdata_blk,
-                                        const char *data_mnt_dir,
-                                        const char *mkfs_bin_override,
-                                        const rec_wipe_yes_sm_t *yes_sm,
-                                        int auto_bcb_wipe,
-                                        char *status_out, size_t status_cap);
+int rec_storage_format_userdata_f2fs(const char *userdata_blk,
+                                     const char *data_mnt_dir,
+                                     const char *mkfs_bin_override,
+                                     const rec_wipe_yes_sm_t *yes_sm,
+                                     int auto_bcb_wipe,
+                                     char *status_out, size_t status_cap);
 
 int rec_storage_lossless_fsck_and_clean(const char *userdata_blk,
                                         const char *fsck_bin_override,

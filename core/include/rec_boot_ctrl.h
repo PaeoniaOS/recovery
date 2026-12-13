@@ -3,7 +3,7 @@
  *   1. Standard Android/OpenHarmony BCB (`bootloader_message` at misc + 0x0000..0x07FF):
  *      Supports `boot-updater`, `boot-recovery`, `boot-fastboot`, and recovery flags
  *      `--user_wipe_data`, `--wipe_data`, `--fastboot`, `--update_package=<path>`.
- *   2. Clean-Room 64-byte One-Shot `DJBC` Command Block at misc + 0x1000..0x1040:
+ *   2. Independent 64-byte One-Shot `DJBC` Command Block at misc + 0x1000..0x1040:
  *      Strictly disjoint from BCB (0x0000..0x07FF), BCAB (0x0800..0x0FFF), and
  *      telemetry journals (>= 0x300000).
  */
@@ -40,7 +40,7 @@ typedef struct {
     uint16_t version;          /* [4..6)   1 */
     uint16_t flags;            /* [6..8)   DJBC_FLAG_* */
     uint32_t target_mode;      /* [8..12)  djbc_target_mode_t */
-    char     slot_hint[4];     /* [12..16) "_b\0\0" */
+    char     slot_hint[4];     /* [12..16) "_a\0\0" or "_b\0\0" */
     uint32_t nonce;            /* [16..20) boot nonce */
     char     ota_pkg_path[40]; /* [20..60) optional /data/ota_package/<pkg>.sota */
     uint32_t crc32;            /* [60..64) IEEE 802.3 CRC32 over bytes [0..60) */
@@ -76,6 +76,14 @@ int rec_bcb_parse(const rec_bcb_msg_t *msg, rec_bcb_parsed_t *out_parsed);
 /* DJBC (misc + 0x1000) & BCAB (misc + 0x0800) Safe Slot Control (Zero Physical GPT Writes) */
 int djbc_pack_block(const djbc_block_t *in, uint8_t out_raw[DJBC_BLOCK_SIZE]);
 int djbc_unpack_block(const uint8_t raw[DJBC_BLOCK_SIZE], djbc_block_t *out);
+int rec_boot_ctrl_resolve_slot_sources(const char *misc_path,
+                                       const char *explicit_slot,
+                                       const char *cmdline_text,
+                                       const char *bootconfig_text,
+                                       char out_slot[4]);
+int djbc_write_oneshot_slot(const char *misc_path, const char *slot_suffix,
+                            uint32_t target_mode, const char *ota_pkg_path,
+                            uint32_t nonce, char *err_buf, size_t err_cap);
 int djbc_write_oneshot(const char *misc_path, uint32_t target_mode,
                        const char *ota_pkg_path, uint32_t nonce,
                        char *err_buf, size_t err_cap);

@@ -1,11 +1,12 @@
 /* SPDX-License-Identifier: Apache-2.0
- * rec_storage_box.c - Dual-Mode F2FS v2, Boot-Chain `_b` Backup/Restore,
+ * rec_storage_box.c - UFS-Aligned Zero-Compress F2FS, Boot-Chain `_b` Backup/Restore,
  * SELinux Phase-1/2 Rescue Switch, Rescue Bundle Exporter & Log Tail Reader.
  */
 #define _GNU_SOURCE
 #include "rec_storage_box.h"
 #include "rec_crypto.h"
 #include "rec_fastbootd.h"
+#include "rec_i18n.h"
 #include "rec_liblp.h"
 #include "rec_ota_engine.h"
 
@@ -13,18 +14,29 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
+#include <linux/fs.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
+#include <sys/sysmacros.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
-#define REC_STORAGE_IO_BUF_BYTES     (2U * 1024U * 1024U)
-#define REC_STORAGE_WDT_STEP_BYTES   (32ULL * 1024ULL * 1024ULL)
+#define REC_STORAGE_IO_BUF_BYTES      (2U * 1024U * 1024U)
+#define REC_STORAGE_WDT_STEP_BYTES    (32ULL * 1024ULL * 1024ULL)
+#define REC_F2FS_SEG_BYTES            (2ULL * 1024ULL * 1024ULL)
+#define REC_F2FS_SEGS_PER_SEC_MIN     1U
+#define REC_F2FS_SEGS_PER_SEC_MAX     16U
+/* Empirically verified against f2fs-tools 1.17.0 (-g android, project_quota/casefold/encrypt):
+ * 16 sections fails rc=255 for all -s 1..16 (and 24 fails for -s 16); 32 sections succeeds for
+ * -s 1 (64 MiB), -s 2 (128 MiB), -s 4 (256 MiB), -s 8 (512 MiB), and -s 16 (1024 MiB). */
+#define REC_F2FS_MIN_SECTIONS_RESERVE 32ULL
 
 static uint8_t *alloc_storage_io_buf(size_t *out_sz) {
     static const size_t kSizes[] = {
@@ -58,6 +70,9 @@ static int write_all_retry(int fd, const uint8_t *buf, size_t len) {
 }
 
 static int pread_exact_retry(int fd, uint8_t *buf, size_t len, uint64_t off) {
+    if (off > (uint64_t)INT64_MAX || (uint64_t)len > (uint64_t)INT64_MAX - off) {
+        return -1;
+    }
     size_t got = 0U;
     while (got < len) {
         ssize_t r = pread(fd, buf + got, len - got, (off_t)(off + got));
@@ -137,9 +152,318 @@ static int is_strict_userdata_target(const char *blk) {
     return strstr(blk, "userdata") != NULL ? 1 : 0;
 }
 
-int rec_storage_build_f2fs_spec(const char *userdata_blk,
-                                char *mkfs_cmd_out, size_t mkfs_cap,
-                                char *mount_opts_out, size_t opts_cap) {
+static int is_pow2_u64(uint64_t v) {
+    return (v != 0ULL) && ((v & (v - 1ULL)) == 0ULL);
+}
+
+static int path_is_within_root(const char *cand, const char *root) {
+    if (!cand || !root || cand[0] != '/' || root[0] != '/') return 0;
+    size_t rlen = strlen(root);
+    if (rlen == 1U && root[0] == '/') return 1;
+    while (rlen > 1U && root[rlen - 1U] == '/') rlen--;
+    if (strncmp(cand, root, rlen) != 0) return 0;
+    return (cand[rlen] == '\0' || cand[rlen] == '/');
+}
+
+/* Returns: 1 on valid decimal u64, 0 when attribute is absent (ENOENT),
+ * -1 when present but malformed, symlink, FIFO, non-regular, empty, NUL, or overflow. */
+static int read_sysfs_u64_strict_status(const char *path, uint64_t *out_val) {
+    if (!path || !path[0] || !out_val) return -1;
+    *out_val = 0ULL;
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) return (errno == ENOENT) ? 0 : -1;
+
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(fd);
+        return -1;
+    }
+
+    char buf[64];
+    size_t got = 0U;
+    for (;;) {
+        ssize_t r = read(fd, buf + got, sizeof(buf) - got);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            close(fd);
+            return -1;
+        }
+        if (r == 0) break;
+        got += (size_t)r;
+        if (got >= sizeof(buf)) {
+            close(fd);
+            return -1;
+        }
+    }
+    close(fd);
+
+    if (got == 0U || memchr(buf, '\0', got) != NULL) return -1;
+
+    size_t i = 0U;
+    if (buf[i] < '0' || buf[i] > '9') return -1;
+    uint64_t val = 0ULL;
+    while (i < got && buf[i] >= '0' && buf[i] <= '9') {
+        uint64_t d = (uint64_t)(buf[i] - '0');
+        if (val > (UINT64_MAX - d) / 10ULL) return -1;
+        val = val * 10ULL + d;
+        i++;
+    }
+    while (i < got) {
+        char c = buf[i];
+        if (c != '\n' && c != '\r' && c != ' ' && c != '\t') return -1;
+        i++;
+    }
+    *out_val = val;
+    return 1;
+}
+
+uint32_t rec_storage_compute_f2fs_segs_per_sec(uint64_t physical_block_size,
+                                               uint64_t optimal_io_size,
+                                               uint64_t discard_granularity,
+                                               uint64_t dev_size_bytes) {
+    /* Sanity-check physical_block_size without dividing by zero on malformed sysfs. */
+    if (physical_block_size != 0ULL &&
+        (!is_pow2_u64(physical_block_size) ||
+         physical_block_size < 512ULL ||
+         physical_block_size > REC_F2FS_SEG_BYTES)) {
+        physical_block_size = 0ULL;
+    }
+    (void)physical_block_size;
+
+    uint64_t align_bytes = 0ULL;
+    if (discard_granularity > 0ULL) {
+        if (discard_granularity >= REC_F2FS_SEG_BYTES &&
+            (discard_granularity % REC_F2FS_SEG_BYTES) == 0ULL) {
+            align_bytes = discard_granularity;
+        }
+    } else if (optimal_io_size >= REC_F2FS_SEG_BYTES &&
+               (optimal_io_size % REC_F2FS_SEG_BYTES) == 0ULL) {
+        align_bytes = optimal_io_size;
+    }
+
+    uint32_t segs = REC_F2FS_SEGS_PER_SEC_MIN;
+    if (align_bytes >= REC_F2FS_SEG_BYTES) {
+        uint64_t q = align_bytes / REC_F2FS_SEG_BYTES;
+        if (is_pow2_u64(q)) {
+            if (q >= (uint64_t)REC_F2FS_SEGS_PER_SEC_MAX) {
+                segs = REC_F2FS_SEGS_PER_SEC_MAX;
+            } else if (q >= (uint64_t)REC_F2FS_SEGS_PER_SEC_MIN) {
+                segs = (uint32_t)q;
+            }
+        }
+    }
+
+    /* Shrink power-of-two section size on small volumes using division only (zero overflow). */
+    if (dev_size_bytes > 0ULL) {
+        uint64_t total_segs = dev_size_bytes / REC_F2FS_SEG_BYTES;
+        uint64_t max_segs_for_dev = total_segs / REC_F2FS_MIN_SECTIONS_RESERVE;
+        while (segs > REC_F2FS_SEGS_PER_SEC_MIN && (uint64_t)segs > max_segs_for_dev) {
+            segs >>= 1U;
+        }
+    }
+    return segs;
+}
+
+typedef struct {
+    int found_queue;
+    uint64_t pbs;
+    uint64_t opt_io;
+    uint64_t disc_gran;
+    int opt_status;   /* 1=valid, 0=absent(ENOENT), -1=invalid/untrusted */
+    int disc_status;  /* 1=valid, 0=absent(ENOENT), -1=invalid/untrusted */
+} rec_sysfs_queue_info_t;
+
+static int probe_sysfs_queue_attrs(const char *queue_dir, rec_sysfs_queue_info_t *info) {
+    struct stat qst;
+    if (!queue_dir || !info || lstat(queue_dir, &qst) != 0 || !S_ISDIR(qst.st_mode)) {
+        return -1;
+    }
+    memset(info, 0, sizeof(*info));
+    info->found_queue = 1;
+    char p[PATH_MAX];
+    uint64_t v = 0ULL;
+
+    int n = snprintf(p, sizeof(p), "%s/physical_block_size", queue_dir);
+    if (n > 0 && (size_t)n < sizeof(p) && read_sysfs_u64_strict_status(p, &v) == 1) {
+        info->pbs = v;
+    }
+    n = snprintf(p, sizeof(p), "%s/optimal_io_size", queue_dir);
+    if (n > 0 && (size_t)n < sizeof(p)) {
+        info->opt_status = read_sysfs_u64_strict_status(p, &v);
+        if (info->opt_status == 1) info->opt_io = v;
+    } else {
+        info->opt_status = -1;
+    }
+    n = snprintf(p, sizeof(p), "%s/discard_granularity", queue_dir);
+    if (n > 0 && (size_t)n < sizeof(p)) {
+        info->disc_status = read_sysfs_u64_strict_status(p, &v);
+        if (info->disc_status == 1) info->disc_gran = v;
+    } else {
+        info->disc_status = -1;
+    }
+    return 0;
+}
+
+static int probe_sysfs_dev_queue(const char *sys_root,
+                                 unsigned maj,
+                                 unsigned min,
+                                 rec_sysfs_queue_info_t *info) {
+    memset(info, 0, sizeof(*info));
+    const char *sroot = (sys_root && sys_root[0]) ? sys_root : "/sys";
+    if (strstr(sroot, "..") != NULL) return -1;
+
+    char root_real[PATH_MAX];
+    if (!realpath(sroot, root_real)) return -1;
+
+    char dev_entry[PATH_MAX];
+    int dn = snprintf(dev_entry, sizeof(dev_entry), "%s/dev/block/%u:%u", root_real, maj, min);
+    if (dn <= 0 || (size_t)dn >= sizeof(dev_entry)) return -1;
+
+    char dev_real[PATH_MAX];
+    if (!realpath(dev_entry, dev_real)) return -1;
+    if (!path_is_within_root(dev_real, root_real)) return -1;
+
+    char qdir[PATH_MAX];
+    int qn = snprintf(qdir, sizeof(qdir), "%s/queue", dev_real);
+    if (qn > 0 && (size_t)qn < sizeof(qdir) && probe_sysfs_queue_attrs(qdir, info) == 0) {
+        return 0;
+    }
+    /* Partition node (no own queue dir): ascend once to parent whole block device queue. */
+    char parent[PATH_MAX];
+    size_t plen = strlen(dev_real);
+    if (plen > 1U && plen < sizeof(parent)) {
+        memcpy(parent, dev_real, plen + 1U);
+        char *slash = strrchr(parent, '/');
+        if (slash && slash != parent) {
+            *slash = '\0';
+            if (path_is_within_root(parent, root_real)) {
+                qn = snprintf(qdir, sizeof(qdir), "%s/queue", parent);
+                if (qn > 0 && (size_t)qn < sizeof(qdir) &&
+                    probe_sysfs_queue_attrs(qdir, info) == 0) {
+                    return 0;
+                }
+            }
+        }
+    }
+    return -1;
+}
+
+uint32_t rec_storage_probe_f2fs_segs_per_sec_dev(const char *sys_root,
+                                                 unsigned maj,
+                                                 unsigned min,
+                                                 uint64_t dev_size_bytes) {
+    rec_sysfs_queue_info_t qi;
+    if (probe_sysfs_dev_queue(sys_root, maj, min, &qi) != 0) {
+        return REC_F2FS_SEGS_PER_SEC_MIN;
+    }
+    /* Fail safe to -s 1 when discard_granularity exists but is symlink/FIFO/malformed/overflow,
+     * rather than silently trusting optimal_io_size. */
+    if (qi.disc_status < 0) {
+        return REC_F2FS_SEGS_PER_SEC_MIN;
+    }
+    if ((qi.disc_status == 0 || qi.disc_gran == 0ULL) && qi.opt_status < 0) {
+        return REC_F2FS_SEGS_PER_SEC_MIN;
+    }
+    return rec_storage_compute_f2fs_segs_per_sec(qi.pbs, qi.opt_io, qi.disc_gran, dev_size_bytes);
+}
+
+uint32_t rec_storage_probe_f2fs_segs_per_sec_at(const char *userdata_blk,
+                                                const char *sys_root) {
+    if (!userdata_blk || !userdata_blk[0] || strstr(userdata_blk, "..") != NULL) {
+        return REC_F2FS_SEGS_PER_SEC_MIN;
+    }
+
+    char blk_real[PATH_MAX];
+    if (!realpath(userdata_blk, blk_real)) {
+        return REC_F2FS_SEGS_PER_SEC_MIN;
+    }
+    struct stat st;
+    if (lstat(blk_real, &st) != 0 || !S_ISBLK(st.st_mode)) {
+        return REC_F2FS_SEGS_PER_SEC_MIN;
+    }
+
+    uint64_t dev_bytes = 0ULL;
+    uint64_t ioctl_pbs = 0ULL;
+    uint64_t ioctl_opt = 0ULL;
+    int fd = open(blk_real, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd >= 0) {
+        struct stat fst;
+        if (fstat(fd, &fst) == 0 && S_ISBLK(fst.st_mode) && fst.st_rdev == st.st_rdev) {
+            uint64_t sz64 = 0ULL;
+            if (ioctl(fd, BLKGETSIZE64, &sz64) == 0) {
+                dev_bytes = sz64;
+            }
+            unsigned int pbs32 = 0U;
+            if (ioctl(fd, BLKPBSZGET, &pbs32) == 0) {
+                ioctl_pbs = (uint64_t)pbs32;
+            }
+            unsigned int opt32 = 0U;
+            if (ioctl(fd, BLKIOOPT, &opt32) == 0) {
+                ioctl_opt = (uint64_t)opt32;
+            }
+        }
+        close(fd);
+    }
+
+    unsigned maj = (unsigned)major(st.st_rdev);
+    unsigned min = (unsigned)minor(st.st_rdev);
+    rec_sysfs_queue_info_t qi;
+    if (probe_sysfs_dev_queue(sys_root, maj, min, &qi) == 0) {
+        if (qi.disc_status < 0) {
+            return REC_F2FS_SEGS_PER_SEC_MIN;
+        }
+        if (qi.disc_status == 1 && qi.disc_gran > 0ULL) {
+            return rec_storage_compute_f2fs_segs_per_sec(qi.pbs, qi.opt_io, qi.disc_gran, dev_bytes);
+        }
+        if (qi.opt_status < 0) {
+            return REC_F2FS_SEGS_PER_SEC_MIN;
+        }
+        if (qi.opt_status == 1 && qi.opt_io > 0ULL) {
+            return rec_storage_compute_f2fs_segs_per_sec(qi.pbs, qi.opt_io, 0ULL, dev_bytes);
+        }
+    }
+    if (ioctl_opt >= REC_F2FS_SEG_BYTES) {
+        return rec_storage_compute_f2fs_segs_per_sec(ioctl_pbs, ioctl_opt, 0ULL, dev_bytes);
+    }
+    return REC_F2FS_SEGS_PER_SEC_MIN;
+}
+
+int rec_storage_append_mount_opt(char *opts, size_t cap, const char *token) {
+    if (!opts || cap == 0U || !token || !token[0] || strchr(token, ',') != NULL) {
+        return -EINVAL;
+    }
+    size_t cur_len = strnlen(opts, cap);
+    if (cur_len >= cap) {
+        return -EINVAL;
+    }
+    size_t tok_len = strlen(token);
+    const char *p = opts;
+    while (*p != '\0') {
+        const char *comma = strchr(p, ',');
+        size_t seg_len = comma ? (size_t)(comma - p) : strlen(p);
+        if (seg_len == tok_len && memcmp(p, token, tok_len) == 0) {
+            return 0; /* Already present as an exact comma-separated option */
+        }
+        if (!comma) break;
+        p = comma + 1;
+    }
+    size_t need_comma = (cur_len > 0U && opts[cur_len - 1U] != ',') ? 1U : 0U;
+    size_t avail = cap - 1U - cur_len;
+    if (need_comma > avail || tok_len > avail - need_comma) {
+        return -ENOSPC;
+    }
+    if (need_comma) {
+        opts[cur_len++] = ',';
+    }
+    memcpy(opts + cur_len, token, tok_len);
+    opts[cur_len + tok_len] = '\0';
+    return 0;
+}
+
+int rec_storage_build_f2fs_spec_ex(const char *userdata_blk,
+                                   uint32_t segs_per_sec,
+                                   char *mkfs_cmd_out, size_t mkfs_cap,
+                                   char *mount_opts_out, size_t opts_cap) {
     const char *blk = (userdata_blk && userdata_blk[0])
                           ? userdata_blk
                           : "/dev/block/by-name/userdata";
@@ -148,15 +472,45 @@ int rec_storage_build_f2fs_spec(const char *userdata_blk,
     }
     if (!is_strict_userdata_target(blk)) return -2;
 
-    snprintf(mkfs_cmd_out, mkfs_cap,
-             "mkfs.f2fs -f -g android -b 4096 -w 4096 -s 1 "
-             "-O extra_attr,inode_checksum,sb_checksum,project_quota,verity,casefold,encrypt "
-             "-C utf8 -E db,db-wal,db-shm %s", blk);
+    if (segs_per_sec < REC_F2FS_SEGS_PER_SEC_MIN ||
+        segs_per_sec > REC_F2FS_SEGS_PER_SEC_MAX ||
+        !is_pow2_u64((uint64_t)segs_per_sec)) {
+        segs_per_sec = REC_F2FS_SEGS_PER_SEC_MIN;
+    }
 
-    snprintf(mount_opts_out, opts_cap,
-             "discard,inlinecrypt,nat_bits,atgc,gc_merge,age_extent_cache,"
-             "checkpoint_merge,fsync_mode=nobarrier,memory=normal");
+    int mn = snprintf(mkfs_cmd_out, mkfs_cap,
+                      "mkfs.f2fs -f -g android -b 4096 -w 4096 -s %u "
+                      "-O extra_attr,inode_checksum,sb_checksum,project_quota,verity,casefold,encrypt "
+                      "-C utf8 -E db,db-wal,db-shm %s",
+                      segs_per_sec, blk);
+    if (mn <= 0 || (size_t)mn >= mkfs_cap) {
+        mkfs_cmd_out[0] = '\0';
+        return -3;
+    }
+
+    int on = snprintf(mount_opts_out, opts_cap,
+                      "discard,discard_unit=segment,inlinecrypt,nat_bits,atgc,gc_merge,"
+                      "age_extent_cache,checkpoint_merge,fsync_mode=posix,memory=normal");
+    if (on <= 0 || (size_t)on >= opts_cap) {
+        mount_opts_out[0] = '\0';
+        return -3;
+    }
+    if (rec_storage_append_mount_opt(mount_opts_out, opts_cap, "discard_unit=segment") != 0) {
+        mount_opts_out[0] = '\0';
+        return -3;
+    }
     return 0;
+}
+
+int rec_storage_build_f2fs_spec(const char *userdata_blk,
+                                char *mkfs_cmd_out, size_t mkfs_cap,
+                                char *mount_opts_out, size_t opts_cap) {
+    const char *blk = (userdata_blk && userdata_blk[0])
+                          ? userdata_blk
+                          : "/dev/block/by-name/userdata";
+    uint32_t segs = rec_storage_probe_f2fs_segs_per_sec_at(blk, NULL);
+    return rec_storage_build_f2fs_spec_ex(blk, segs, mkfs_cmd_out, mkfs_cap,
+                                          mount_opts_out, opts_cap);
 }
 
 static const char *resolve_tool_bin(const char *override_bin,
@@ -206,15 +560,16 @@ static int probe_mkfs_supports_dash_b(const char *mkfs_bin) {
     return (strstr(help_buf, "-b ") != NULL || strstr(help_buf, "-b\t") != NULL) ? 1 : 0;
 }
 
-int rec_storage_format_userdata_f2fs_v2(const char *userdata_blk,
-                                        const char *data_mnt_dir,
-                                        const char *mkfs_bin_override,
-                                        const rec_wipe_yes_sm_t *yes_sm,
-                                        int auto_bcb_wipe,
-                                        char *status_out, size_t status_cap) {
+int rec_storage_format_userdata_f2fs(const char *userdata_blk,
+                                     const char *data_mnt_dir,
+                                     const char *mkfs_bin_override,
+                                     const rec_wipe_yes_sm_t *yes_sm,
+                                     int auto_bcb_wipe,
+                                     char *status_out, size_t status_cap) {
     if (!auto_bcb_wipe && !rec_wipe_yes_is_confirmed(yes_sm)) {
         if (status_out && status_cap > 0) {
-            snprintf(status_out, status_cap, "已取消: 必须先在屏幕软键盘输入 yes 确认");
+            snprintf(status_out, status_cap, "%s",
+                     rec_tr(rec_i18n_get_active_lang(), REC_STR_STG_FMT_NEED_YES));
         }
         return -1;
     }
@@ -224,7 +579,8 @@ int rec_storage_format_userdata_f2fs_v2(const char *userdata_blk,
                           : "/dev/block/by-name/userdata";
     if (!is_strict_userdata_target(blk)) {
         if (status_out && status_cap > 0) {
-            snprintf(status_out, status_cap, "安全拦截: 目标设备非 userdata");
+            snprintf(status_out, status_cap, "%s",
+                     rec_tr(rec_i18n_get_active_lang(), REC_STR_STG_FMT_BAD_TARGET));
         }
         return -2;
     }
@@ -241,12 +597,16 @@ int rec_storage_format_userdata_f2fs_v2(const char *userdata_blk,
                                        sizeof(kMkfsCands) / sizeof(kMkfsCands[0]));
     if (!bin) {
         if (status_out && status_cap > 0) {
-            snprintf(status_out, status_cap, "错误: 未找到 mkfs.f2fs 可执行文件");
+            snprintf(status_out, status_cap, "%s",
+                     rec_tr(rec_i18n_get_active_lang(), REC_STR_STG_FMT_NO_TOOL));
         }
         return -3;
     }
 
     int has_b = probe_mkfs_supports_dash_b(bin);
+    uint32_t segs_per_sec = rec_storage_probe_f2fs_segs_per_sec_at(blk, NULL);
+    char segs_arg[16];
+    snprintf(segs_arg, sizeof(segs_arg), "%u", segs_per_sec);
     pid_t pid = fork();
     if (pid < 0) return -4;
     if (pid == 0) {
@@ -259,7 +619,7 @@ int rec_storage_format_userdata_f2fs_v2(const char *userdata_blk,
         if (has_b) {
             char *const args[] = {
                 (char *)(uintptr_t)bin, (char *)"-f", (char *)"-g", (char *)"android",
-                (char *)"-b", (char *)"4096", (char *)"-w", (char *)"4096", (char *)"-s", (char *)"1",
+                (char *)"-b", (char *)"4096", (char *)"-w", (char *)"4096", (char *)"-s", segs_arg,
                 (char *)"-O", (char *)"extra_attr,inode_checksum,sb_checksum,project_quota,verity,casefold,encrypt",
                 (char *)"-C", (char *)"utf8", (char *)"-E", (char *)"db,db-wal,db-shm",
                 (char *)(uintptr_t)blk, NULL
@@ -268,7 +628,7 @@ int rec_storage_format_userdata_f2fs_v2(const char *userdata_blk,
         } else {
             char *const args[] = {
                 (char *)(uintptr_t)bin, (char *)"-f", (char *)"-g", (char *)"android",
-                (char *)"-w", (char *)"4096", (char *)"-s", (char *)"1",
+                (char *)"-w", (char *)"4096", (char *)"-s", segs_arg,
                 (char *)"-O", (char *)"extra_attr,inode_checksum,sb_checksum,project_quota,verity,casefold,encrypt",
                 (char *)"-C", (char *)"utf8", (char *)"-E", (char *)"db,db-wal,db-shm",
                 (char *)(uintptr_t)blk, NULL
@@ -281,14 +641,16 @@ int rec_storage_format_userdata_f2fs_v2(const char *userdata_blk,
     int st = 0;
     if (waitpid(pid, &st, 0) < 0 || !WIFEXITED(st) || WEXITSTATUS(st) != 0) {
         if (status_out && status_cap > 0) {
-            snprintf(status_out, status_cap, "错误: mkfs.f2fs 执行返回非零状态");
+            snprintf(status_out, status_cap, "%s",
+                     rec_tr(rec_i18n_get_active_lang(), REC_STR_STG_FMT_EXEC_FAIL));
         }
         return -5;
     }
 
     sync();
     if (status_out && status_cap > 0) {
-        snprintf(status_out, status_cap, "已完成零压缩 F2FS v2 恢复出厂设置 (metadata 完好保留)");
+        snprintf(status_out, status_cap, "%s",
+                 rec_tr(rec_i18n_get_active_lang(), REC_STR_STG_FMT_DONE));
     }
     return 0;
 }
@@ -377,7 +739,8 @@ int rec_storage_lossless_fsck_and_clean(const char *userdata_blk,
                                        sizeof(kFsckCands) / sizeof(kFsckCands[0]));
     if (!bin) {
         if (status_out && status_cap > 0) {
-            snprintf(status_out, status_cap, "错误: 未找到 fsck.f2fs 可执行文件");
+            snprintf(status_out, status_cap, "%s",
+                     rec_tr(rec_i18n_get_active_lang(), REC_STR_STG_FSCK_NO_TOOL));
         }
         return -2;
     }
@@ -403,7 +766,9 @@ int rec_storage_lossless_fsck_and_clean(const char *userdata_blk,
     if (st.fsck_exit_code != 0 && st.fsck_exit_code != 1) {
         if (out_stats) *out_stats = st;
         if (status_out && status_cap > 0) {
-            snprintf(status_out, status_cap, "警告: fsck.f2fs 返回状态码 %d", st.fsck_exit_code);
+            snprintf(status_out, status_cap,
+                     rec_tr(rec_i18n_get_active_lang(), REC_STR_STG_FSCK_WARN_FMT),
+                     st.fsck_exit_code);
         }
         return -5;
     }
@@ -433,7 +798,7 @@ int rec_storage_lossless_fsck_and_clean(const char *userdata_blk,
     if (out_stats) *out_stats = st;
     if (status_out && status_cap > 0) {
         snprintf(status_out, status_cap,
-                 "已完成无损修盘与缓存清理 (清理热绑文件 %u 项, 用户数据 100%% 保留)",
+                 rec_tr(rec_i18n_get_active_lang(), REC_STR_STG_FSCK_DONE_FMT),
                  st.removed_files);
     }
     return 0;
@@ -550,7 +915,9 @@ static int copy_with_sha256_prog(const char *src_path, const char *dst_path,
         }
         total += (uint64_t)r;
         if (progress_cb && total >= next_cb) {
-            progress_cb(pct_hint, prog_msg ? prog_msg : "正在传输数据...", user_ctx);
+            progress_cb(pct_hint,
+                        prog_msg ? prog_msg : rec_tr(rec_i18n_get_active_lang(), REC_STR_STG_PROG_TRANSFER),
+                        user_ctx);
             next_cb = total + REC_STORAGE_WDT_STEP_BYTES;
         }
     }
@@ -685,7 +1052,9 @@ static int copy_raw_stream_prog(const char *src_path, const char *dst_path,
         }
         total += (uint64_t)r;
         if (progress_cb && total >= next_cb) {
-            progress_cb(pct_hint, prog_msg ? prog_msg : "正在复制数据...", user_ctx);
+            progress_cb(pct_hint,
+                        prog_msg ? prog_msg : rec_tr(rec_i18n_get_active_lang(), REC_STR_STG_PROG_COPY),
+                        user_ctx);
             next_cb = total + REC_STORAGE_WDT_STEP_BYTES;
         }
     }
@@ -707,12 +1076,16 @@ int rec_storage_backup_selected_prog(const char *by_name_dir,
     if (out_count) *out_count = 0U;
     uint32_t eff_mask = part_mask & REC_BK_MASK_ALL;
     if (!dst_backup_dir || !dst_backup_dir[0] || eff_mask == 0U) {
-        if (err_buf && err_cap) snprintf(err_buf, err_cap, "no backup partitions selected");
+        if (err_buf && err_cap) {
+            snprintf(err_buf, err_cap, "%s", rec_tr(rec_i18n_get_active_lang(), REC_STR_STG_BK_NO_PARTS));
+        }
         return -1;
     }
     const char *src_dir = (by_name_dir && by_name_dir[0]) ? by_name_dir : "/dev/block/by-name";
     if (mkdir_p_local(dst_backup_dir, 0700) != 0) {
-        if (err_buf && err_cap) snprintf(err_buf, err_cap, "cannot create backup dir");
+        if (err_buf && err_cap) {
+            snprintf(err_buf, err_cap, "%s", rec_tr(rec_i18n_get_active_lang(), REC_STR_STG_BK_MKDIR_FAIL));
+        }
         return -2;
     }
 
@@ -740,7 +1113,9 @@ int rec_storage_backup_selected_prog(const char *by_name_dir,
         snprintf(dp, sizeof(dp), "%s/%s.img", dst_backup_dir, kBackupPartsAll[i]);
 
         char bk_msg[128];
-        snprintf(bk_msg, sizeof(bk_msg), "正在备份 %s ...", kBackupPartsAll[i]);
+        snprintf(bk_msg, sizeof(bk_msg),
+                 rec_tr(rec_i18n_get_active_lang(), REC_STR_STG_BK_PART_FMT),
+                 kBackupPartsAll[i]);
         uint32_t pct = total_wanted > 0U ? (ok_cnt * 95U) / total_wanted : 10U;
         if (progress_cb) {
             progress_cb(pct, bk_msg, user_ctx);
@@ -751,7 +1126,11 @@ int rec_storage_backup_selected_prog(const char *by_name_dir,
                      : copy_raw_stream_prog(sp, dp, progress_cb, user_ctx, pct, bk_msg);
         if (rc != 0) {
             if (mfd >= 0) close(mfd);
-            if (err_buf && err_cap) snprintf(err_buf, err_cap, "backup read/write failed: %s", kBackupPartsAll[i]);
+            if (err_buf && err_cap) {
+                snprintf(err_buf, err_cap,
+                         rec_tr(rec_i18n_get_active_lang(), REC_STR_STG_BK_IO_FAIL_FMT),
+                         kBackupPartsAll[i]);
+            }
             return -4;
         }
         struct stat st;
@@ -774,7 +1153,9 @@ int rec_storage_backup_selected_prog(const char *by_name_dir,
         close(mfd);
     }
     if (ok_cnt == 0U) {
-        if (err_buf && err_cap) snprintf(err_buf, err_cap, "no readable selected partitions");
+        if (err_buf && err_cap) {
+            snprintf(err_buf, err_cap, "%s", rec_tr(rec_i18n_get_active_lang(), REC_STR_STG_BK_NO_READABLE));
+        }
         return -4;
     }
 
@@ -787,7 +1168,7 @@ int rec_storage_backup_selected_prog(const char *by_name_dir,
     (void)inplace_write_conf(man_path, man_txt);
 
     if (progress_cb) {
-        progress_cb(100U, "备份与清单写入完成", user_ctx);
+        progress_cb(100U, rec_tr(rec_i18n_get_active_lang(), REC_STR_STG_BK_DONE), user_ctx);
     }
     if (out_count) *out_count = ok_cnt;
     return 0;
@@ -906,7 +1287,9 @@ int rec_storage_restore_selected_ex(const char *src_backup_dir,
     if (!src_backup_dir || !src_backup_dir[0]) return -1;
     uint32_t want_mask = selected_part_mask & REC_BK_MASK_ALL;
     if (want_mask == 0U) {
-        if (err_buf && err_cap) snprintf(err_buf, err_cap, "no restore partitions selected");
+        if (err_buf && err_cap) {
+            snprintf(err_buf, err_cap, "%s", rec_tr(rec_i18n_get_active_lang(), REC_STR_STG_RS_NO_PARTS));
+        }
         return -1;
     }
     const char *dst_dir = (by_name_dir && by_name_dir[0]) ? by_name_dir : "/dev/block/by-name";
@@ -917,7 +1300,9 @@ int rec_storage_restore_selected_ex(const char *src_backup_dir,
         snprintf(sums_path, sizeof(sums_path), "%s/SHA256SUMS", src_backup_dir);
         int mfd = open(sums_path, O_RDONLY | O_CLOEXEC);
         if (mfd < 0) {
-            if (err_buf && err_cap) snprintf(err_buf, err_cap, "missing SHA256SUMS in backup dir");
+            if (err_buf && err_cap) {
+                snprintf(err_buf, err_cap, "%s", rec_tr(rec_i18n_get_active_lang(), REC_STR_STG_RS_NO_MANIFEST));
+            }
             return -2;
         }
         ssize_t sr = read(mfd, sums_txt, sizeof(sums_txt) - 1U);
@@ -946,23 +1331,35 @@ int rec_storage_restore_selected_ex(const char *src_backup_dir,
         }
     }
     if (present_mask == 0U) {
-        if (err_buf && err_cap) snprintf(err_buf, err_cap, "no restorable backup images found");
+        if (err_buf && err_cap) {
+            snprintf(err_buf, err_cap, "%s", rec_tr(rec_i18n_get_active_lang(), REC_STR_STG_RS_NO_IMAGES));
+        }
         return -3;
     }
 
     if (verify_checksum) {
-        if (progress_cb) progress_cb(10U, "正在校验 SHA256SUMS ...", user_ctx);
+        if (progress_cb) {
+            progress_cb(10U, rec_tr(rec_i18n_get_active_lang(), REC_STR_STG_RS_VERIFYING), user_ctx);
+        }
         for (uint32_t i = 0U; i < REC_BK_PART_COUNT; ++i) {
             if ((present_mask & (1U << i)) == 0U) continue;
             char img_p[512], actual_hex[65], expect_tag[112];
             snprintf(img_p, sizeof(img_p), "%s/%s.img", src_backup_dir, kBackupPartsAll[i]);
             if (compute_file_sha256(img_p, actual_hex) != 0) {
-                if (err_buf && err_cap) snprintf(err_buf, err_cap, "missing backup image %s.img", kBackupPartsAll[i]);
+                if (err_buf && err_cap) {
+                    snprintf(err_buf, err_cap,
+                             rec_tr(rec_i18n_get_active_lang(), REC_STR_STG_RS_MISSING_IMG_FMT),
+                             kBackupPartsAll[i]);
+                }
                 return -4;
             }
             snprintf(expect_tag, sizeof(expect_tag), "%s  %s.img", actual_hex, kBackupPartsAll[i]);
             if (strstr(sums_txt, expect_tag) == NULL) {
-                if (err_buf && err_cap) snprintf(err_buf, err_cap, "BLOCKED: SHA-256 mismatch on %s.img", kBackupPartsAll[i]);
+                if (err_buf && err_cap) {
+                    snprintf(err_buf, err_cap,
+                             rec_tr(rec_i18n_get_active_lang(), REC_STR_STG_RS_HASH_MISMATCH_FMT),
+                             kBackupPartsAll[i]);
+                }
                 return -5;
             }
         }
@@ -980,7 +1377,9 @@ int rec_storage_restore_selected_ex(const char *src_backup_dir,
         snprintf(part_p, sizeof(part_p), "%s/%s", dst_dir, kBackupPartsAll[i]);
 
         char rmsg[128];
-        snprintf(rmsg, sizeof(rmsg), "正在还原 %s ...", kBackupPartsAll[i]);
+        snprintf(rmsg, sizeof(rmsg),
+                 rec_tr(rec_i18n_get_active_lang(), REC_STR_STG_RS_PART_FMT),
+                 kBackupPartsAll[i]);
         uint32_t pct = 20U + (total_parts > 0U ? (restored * 75U) / total_parts : 0U);
         if (progress_cb) {
             progress_cb(pct, rmsg, user_ctx);
@@ -1021,7 +1420,7 @@ int rec_storage_restore_selected_ex(const char *src_backup_dir,
     }
     free(buf);
     if (progress_cb && restored > 0U) {
-        progress_cb(100U, "备份分区还原完成", user_ctx);
+        progress_cb(100U, rec_tr(rec_i18n_get_active_lang(), REC_STR_STG_RS_DONE), user_ctx);
     }
     if (out_count) *out_count = restored;
     return restored > 0U ? 0 : -7;
@@ -1049,8 +1448,9 @@ int rec_storage_is_img_flash_target_allowed(const char *part_name, int *out_is_l
     if (out_is_logical) *out_is_logical = 0;
     if (!part_name || !part_name[0]) return 0;
     if (strchr(part_name, '/') != NULL || strstr(part_name, "..") != NULL) return 0;
+    if (ota_is_partition_blacklisted(part_name)) return 0;
 
-    /* Permanent physical GPT, L2 bootloader, TEE & calibration write block */
+    /* Permanent physical GPT, L2 bootloader, TEE, boot_logo & calibration write block */
     static const char *const kHardBlockedPrefixes[] = {
         "sd", "gpt", "xloader", "bl2", "uefi", "tee", "persist",
         "nvdata", "nvcfg", "metadata", "userdata", "frp", "misc",
@@ -1078,6 +1478,7 @@ int rec_storage_is_img_flash_target_allowed(const char *part_name, int *out_is_l
         "product_b", "product_a", "system_ext_b", "system_ext_a",
         "odm_b", "odm_a", "anco_hmos_b", "anco_hmos_a",
         "system_dlkm_b", "system_dlkm_a", "vendor_dlkm_b", "vendor_dlkm_a",
+        "odm_dlkm_b", "odm_dlkm_a",
         "eng_system_b", "eng_system_a", "mi_ext_b", "mi_ext_a"
     };
     for (size_t i = 0; i < sizeof(kLogicalAllowed) / sizeof(kLogicalAllowed[0]); ++i) {
@@ -1149,23 +1550,33 @@ static int flash_image_internal(const char *img_path,
 
     int is_logical = 0;
     if (!rec_storage_is_img_flash_target_allowed(target_part, &is_logical)) {
-        if (err_buf && err_cap) snprintf(err_buf, err_cap, "BLOCKED: target %s rejected by whitelist", target_part ? target_part : "(null)");
+        if (err_buf && err_cap) {
+            snprintf(err_buf, err_cap,
+                     rec_tr(rec_i18n_get_active_lang(), REC_STR_STG_FL_BLOCKED_FMT),
+                     target_part ? target_part : "-");
+        }
         return -2;
     }
     if (!img_path || !img_path[0]) {
-        if (err_buf && err_cap) snprintf(err_buf, err_cap, "empty source image path");
+        if (err_buf && err_cap) {
+            snprintf(err_buf, err_cap, "%s", rec_tr(rec_i18n_get_active_lang(), REC_STR_STG_FL_EMPTY_PATH));
+        }
         return -1;
     }
 
     int sfd = open(img_path, O_RDONLY | O_CLOEXEC);
     if (sfd < 0) {
-        if (err_buf && err_cap) snprintf(err_buf, err_cap, "cannot read source image");
+        if (err_buf && err_cap) {
+            snprintf(err_buf, err_cap, "%s", rec_tr(rec_i18n_get_active_lang(), REC_STR_STG_FL_READ_FAIL));
+        }
         return -3;
     }
     struct stat st;
     if (fstat(sfd, &st) != 0 || st.st_size <= 0) {
         close(sfd);
-        if (err_buf && err_cap) snprintf(err_buf, err_cap, "empty or unreadable source image");
+        if (err_buf && err_cap) {
+            snprintf(err_buf, err_cap, "%s", rec_tr(rec_i18n_get_active_lang(), REC_STR_STG_FL_READ_FAIL));
+        }
         return -3;
     }
 
@@ -1177,25 +1588,106 @@ static int flash_image_internal(const char *img_path,
     int dfd = open(dst_path, O_WRONLY | O_CLOEXEC);
     uint64_t base_off = 0ULL;
     uint64_t max_bytes = 0ULL;
+    rec_lp_metadata_t *lp_direct = NULL;
+    int lp_direct_idx = -1;
 
-    if (dfd < 0 && is_logical && super_path && super_path[0]) {
-        rec_lp_metadata_t lp;
-        char lperr[80];
+    if (is_logical && super_path && super_path[0] && access(super_path, F_OK) == 0) {
+        rec_lp_overlap_info_t ov;
+        uint32_t found_slots = 0U;
+        char ov_err[128] = "";
+        int ov_rc = rec_lp_check_super_any_slot_overlap(
+            super_path, target_part, &ov, &found_slots, NULL, ov_err, sizeof(ov_err));
+        if (ov_rc != 0) {
+            if (dfd >= 0) close(dfd);
+            close(sfd);
+            if (err_buf && err_cap) {
+                if (ov_rc == 1) {
+                    snprintf(err_buf, err_cap,
+                             "Cross-slot overlap: %.24s vs slot%u:%.24s; delete+create or realloc",
+                             target_part, ov.peer_slot_idx, ov.peer_part_name);
+                } else {
+                    snprintf(err_buf, err_cap, "Cross-slot check failed: %.80s",
+                             ov_err[0] ? ov_err : "metadata error");
+                }
+            }
+            return -2;
+        }
+
+        rec_lp_metadata_t *lp = (rec_lp_metadata_t *)malloc(sizeof(*lp));
+        if (!lp) {
+            if (dfd >= 0) close(dfd);
+            close(sfd);
+            return -5;
+        }
+        char lperr[128] = "";
         size_t tlen = strlen(target_part);
-        uint32_t lp_slot = (tlen > 2U && strcmp(target_part + tlen - 2U, "_a") == 0) ? 0U : 1U;
-        if (rec_lp_parse_super(super_path, lp_slot, &lp, lperr, sizeof(lperr)) == 0) {
-            int lidx = rec_lp_find_partition(&lp, target_part);
-            if (lidx >= 0 && lp.partitions[lidx].num_extents == 1U) {
-                const rec_lp_extent_t *ex = &lp.extents[lp.partitions[lidx].first_extent_index];
-                dfd = open(super_path, O_WRONLY | O_CLOEXEC);
-                base_off = ex->target_data * LP_SECTOR_BYTES;
-                max_bytes = lp.partitions[lidx].total_bytes;
+        uint32_t pref_slot = (tlen > 2U && strcmp(target_part + tlen - 2U, "_a") == 0) ? 0U : 1U;
+        int lidx = -1;
+        if (rec_lp_parse_super(super_path, pref_slot, lp, lperr, sizeof(lperr)) == 0) {
+            lidx = rec_lp_find_partition(lp, target_part);
+        }
+        if (lidx < 0 && found_slots > 0U) {
+            for (uint32_t s = 0U; s < REC_LP_MAX_SLOTS; ++s) {
+                if (s == pref_slot) continue;
+                if (rec_lp_parse_super(super_path, s, lp, lperr, sizeof(lperr)) == 0) {
+                    lidx = rec_lp_find_partition(lp, target_part);
+                    if (lidx >= 0) break;
+                }
             }
         }
+        if (lidx >= 0) {
+            const rec_lp_partition_t *pt = &lp->partitions[lidx];
+            if (dfd >= 0) {
+                if (pt->total_bytes == 0ULL) {
+                    free(lp);
+                    close(dfd);
+                    close(sfd);
+                    if (err_buf && err_cap) {
+                        snprintf(err_buf, err_cap, "target logical partition size is 0");
+                    }
+                    return -4;
+                }
+                max_bytes = pt->total_bytes;
+            } else if (pt->num_extents >= 1U && pt->total_bytes > 0ULL) {
+                int all_linear = 1;
+                uint64_t total_sec = lp->super_total_bytes / LP_SECTOR_BYTES;
+                for (uint32_t k = 0U; k < pt->num_extents; ++k) {
+                    const rec_lp_extent_t *ex = &lp->extents[pt->first_extent_index + k];
+                    if (ex->target_type != LP_TARGET_TYPE_LINEAR || ex->target_source != 0U ||
+                        ex->target_data < lp->first_logical_sector ||
+                        ex->num_sectors > total_sec ||
+                        ex->target_data > total_sec - ex->num_sectors ||
+                        ex->target_data > (uint64_t)INT64_MAX / LP_SECTOR_BYTES) {
+                        all_linear = 0;
+                        break;
+                    }
+                }
+                if (all_linear) {
+                    dfd = open(super_path, O_WRONLY | O_CLOEXEC);
+                    if (dfd >= 0) {
+                        max_bytes = pt->total_bytes;
+                        if (pt->num_extents == 1U) {
+                            const rec_lp_extent_t *ex = &lp->extents[pt->first_extent_index];
+                            base_off = ex->target_data * LP_SECTOR_BYTES;
+                        } else {
+                            lp_direct = lp;
+                            lp_direct_idx = lidx;
+                            lp = NULL;
+                        }
+                    }
+                }
+            }
+        }
+        free(lp);
     }
     if (dfd < 0) {
+        free(lp_direct);
         close(sfd);
-        if (err_buf && err_cap) snprintf(err_buf, err_cap, "cannot open target partition %s", target_part);
+        if (err_buf && err_cap) {
+            snprintf(err_buf, err_cap,
+                     rec_tr(rec_i18n_get_active_lang(), REC_STR_STG_FL_OPEN_TGT_FMT),
+                     target_part);
+        }
         return -4;
     }
 
@@ -1205,13 +1697,20 @@ static int flash_image_internal(const char *img_path,
                                 ((uint32_t)magic4[2] << 16) | ((uint32_t)magic4[3] << 24)) : 0U;
 
     /* P0-2: ANY Android Sparse magic image (regardless of >512 MiB size!) streams through
-     * rec_fastbootd_write_sparse_stream_fd() with 2 MiB heap buffer and STRICT Fail-Closed
-     * semantics -- NEVER silently falls back to writing raw sparse bytes onto block device! */
+     * rec_fastbootd_write_sparse_stream_fd() / multi-extent variant with 2 MiB heap buffer and
+     * STRICT Fail-Closed semantics -- NEVER writes raw sparse bytes onto block device! */
     if (m32 == FB_SPARSE_HEADER_MAGIC) {
         uint64_t wr = 0ULL;
-        int wrc = rec_fastbootd_write_sparse_stream_fd(sfd, (uint64_t)st.st_size,
-                                                       dfd, base_off, max_bytes,
-                                                       &wr, err_buf, err_cap);
+        int wrc = (lp_direct && lp_direct_idx >= 0)
+                      ? rec_fastbootd_write_sparse_stream_lp_extents(
+                            sfd, (uint64_t)st.st_size, dfd,
+                            lp_direct, &lp_direct->partitions[lp_direct_idx],
+                            &wr, err_buf, err_cap)
+                      : rec_fastbootd_write_sparse_stream_fd(
+                            sfd, (uint64_t)st.st_size,
+                            dfd, base_off, max_bytes,
+                            &wr, err_buf, err_cap);
+        free(lp_direct);
         close(dfd);
         close(sfd);
         if (wrc != 0) {
@@ -1220,7 +1719,9 @@ static int flash_image_internal(const char *img_path,
         if (verify_hash) {
             char sha_local[65] = {0};
             if (compute_file_sha256(img_path, sha_local) != 0) {
-                if (err_buf && err_cap) snprintf(err_buf, err_cap, "failed computing sparse source SHA-256");
+                if (err_buf && err_cap) {
+                    snprintf(err_buf, err_cap, "%s", rec_tr(rec_i18n_get_active_lang(), REC_STR_STG_FL_HASH_FAIL));
+                }
                 return -3;
             }
             if (out_sha256_hex) memcpy(out_sha256_hex, sha_local, 65U);
@@ -1232,8 +1733,11 @@ static int flash_image_internal(const char *img_path,
     }
 
     if (max_bytes > 0ULL && (uint64_t)st.st_size > max_bytes) {
+        free(lp_direct);
         close(dfd); close(sfd);
-        if (err_buf && err_cap) snprintf(err_buf, err_cap, "raw image exceeds logical partition size");
+        if (err_buf && err_cap) {
+            snprintf(err_buf, err_cap, "%s", rec_tr(rec_i18n_get_active_lang(), REC_STR_STG_FL_TOO_LARGE));
+        }
         return -6;
     }
 
@@ -1243,6 +1747,7 @@ static int flash_image_internal(const char *img_path,
     size_t buf_sz = 0U;
     uint8_t *chunk = alloc_storage_io_buf(&buf_sz);
     if (!chunk) {
+        free(lp_direct);
         close(dfd); close(sfd);
         return -5;
     }
@@ -1253,28 +1758,59 @@ static int flash_image_internal(const char *img_path,
     uint64_t total_sz = (uint64_t)st.st_size;
     uint64_t written = 0ULL;
     uint64_t next_cb = REC_STORAGE_WDT_STEP_BYTES;
+    struct stat dfd_orig_st;
+    int dfd_is_reg = (!lp_direct && fstat(dfd, &dfd_orig_st) == 0 && S_ISREG(dfd_orig_st.st_mode)) ? 1 : 0;
+    off_t dfd_orig_sz = dfd_is_reg ? dfd_orig_st.st_size : 0;
     for (;;) {
         ssize_t r = read(sfd, chunk, buf_sz);
         if (r < 0) {
             if (errno == EINTR) continue;
             free(chunk);
+            free(lp_direct);
+            if (dfd_is_reg) {
+                struct stat cst;
+                if (fstat(dfd, &cst) == 0 && cst.st_size > dfd_orig_sz) (void)ftruncate(dfd, dfd_orig_sz);
+            }
             close(dfd); close(sfd);
+            if (err_buf && err_cap) {
+                snprintf(err_buf, err_cap, "%s", rec_tr(rec_i18n_get_active_lang(), REC_STR_STG_FL_READ_FAIL));
+            }
             return -7;
         }
         if (r == 0) break;
         if (verify_hash) rec_sha256_update(&sha_ctx, chunk, (size_t)r);
-        size_t sent = 0U;
-        while (sent < (size_t)r) {
-            ssize_t w = pwrite(dfd, chunk + sent, (size_t)r - sent,
-                               (off_t)(base_off + written + sent));
-            if (w <= 0) {
-                if (w < 0 && errno == EINTR) continue;
+        if (lp_direct && lp_direct_idx >= 0) {
+            if (rec_lp_pwrite_extents(dfd, lp_direct, &lp_direct->partitions[lp_direct_idx],
+                                      written, chunk, (size_t)r) != 0) {
                 free(chunk);
+                free(lp_direct);
                 close(dfd); close(sfd);
-                if (err_buf && err_cap) snprintf(err_buf, err_cap, "partition write error");
+                if (err_buf && err_cap) {
+                    snprintf(err_buf, err_cap, "%s", rec_tr(rec_i18n_get_active_lang(), REC_STR_STG_FL_WRITE_ERR));
+                }
                 return -8;
             }
-            sent += (size_t)w;
+        } else {
+            size_t sent = 0U;
+            while (sent < (size_t)r) {
+                ssize_t w = pwrite(dfd, chunk + sent, (size_t)r - sent,
+                                   (off_t)(base_off + written + sent));
+                if (w <= 0) {
+                    if (w < 0 && errno == EINTR) continue;
+                    free(chunk);
+                    free(lp_direct);
+                    if (dfd_is_reg) {
+                        struct stat cst;
+                        if (fstat(dfd, &cst) == 0 && cst.st_size > dfd_orig_sz) (void)ftruncate(dfd, dfd_orig_sz);
+                    }
+                    close(dfd); close(sfd);
+                    if (err_buf && err_cap) {
+                        snprintf(err_buf, err_cap, "%s", rec_tr(rec_i18n_get_active_lang(), REC_STR_STG_FL_WRITE_ERR));
+                    }
+                    return -8;
+                }
+                sent += (size_t)w;
+            }
         }
         written += (uint64_t)r;
         if (progress_cb && written >= next_cb) {
@@ -1283,14 +1819,27 @@ static int flash_image_internal(const char *img_path,
                 pct = pct_base + (uint32_t)((written * (uint64_t)pct_span) / total_sz);
             }
             char pmsg[96];
-            snprintf(pmsg, sizeof(pmsg), "正在写入 %s (%llu MiB)...",
+            snprintf(pmsg, sizeof(pmsg),
+                     rec_tr(rec_i18n_get_active_lang(), REC_STR_STG_FL_WRITING_MIB_FMT),
                      target_part, (unsigned long long)(written / (1024ULL * 1024ULL)));
             progress_cb(pct, pmsg, user_ctx);
             next_cb = written + REC_STORAGE_WDT_STEP_BYTES;
         }
     }
     free(chunk);
-    (void)fsync(dfd);
+    free(lp_direct);
+    if (fsync(dfd) != 0 && errno != EINVAL) {
+        if (dfd_is_reg) {
+            struct stat cst;
+            if (fstat(dfd, &cst) == 0 && cst.st_size > dfd_orig_sz) (void)ftruncate(dfd, dfd_orig_sz);
+        }
+        close(dfd);
+        close(sfd);
+        if (err_buf && err_cap) {
+            snprintf(err_buf, err_cap, "%s", rec_tr(rec_i18n_get_active_lang(), REC_STR_STG_FL_WRITE_ERR));
+        }
+        return -8;
+    }
     close(dfd);
     close(sfd);
 
@@ -1351,13 +1900,17 @@ int rec_storage_flash_image_slot_ex(const char *img_path,
     if (target_idx >= REC_FLASH_TARGET_COUNT) return -1;
     const char *base = rec_storage_flash_target_base(target_idx);
     if (!rec_storage_flash_target_is_slotted(target_idx)) {
-        if (progress_cb) progress_cb(15U, "正在写入共享动态容器 super ...", user_ctx);
+        if (progress_cb) {
+            progress_cb(15U, rec_tr(rec_i18n_get_active_lang(), REC_STR_STG_FL_WRITING_SUPER), user_ctx);
+        }
         int rc = flash_image_internal(img_path, base, verify_hash,
                                       by_name_dir, mapper_dir, super_path,
                                       progress_cb, user_ctx, 15U, 80U,
                                       out_sha256_hex, out_written_bytes,
                                       err_buf, err_cap);
-        if (rc == 0 && progress_cb) progress_cb(100U, "已完成 super 镜像写入", user_ctx);
+        if (rc == 0 && progress_cb) {
+            progress_cb(100U, rec_tr(rec_i18n_get_active_lang(), REC_STR_STG_FL_SUPER_DONE), user_ctx);
+        }
         return rc;
     }
 
@@ -1375,7 +1928,7 @@ int rec_storage_flash_image_slot_ex(const char *img_path,
 
     if (progress_cb) {
         char m1[96];
-        snprintf(m1, sizeof(m1), "正在写入 %s ...", part1);
+        snprintf(m1, sizeof(m1), rec_tr(rec_i18n_get_active_lang(), REC_STR_STG_FL_WRITING_PART_FMT), part1);
         progress_cb(20U, m1, user_ctx);
     }
     uint64_t w1 = 0ULL, w2 = 0ULL;
@@ -1388,7 +1941,7 @@ int rec_storage_flash_image_slot_ex(const char *img_path,
     if (two_slots) {
         if (progress_cb) {
             char m2[96];
-            snprintf(m2, sizeof(m2), "正在写入双槽第二分区 %s ...", part2);
+            snprintf(m2, sizeof(m2), rec_tr(rec_i18n_get_active_lang(), REC_STR_STG_FL_WRITING_SECOND_FMT), part2);
             progress_cb(60U, m2, user_ctx);
         }
         rc = flash_image_internal(img_path, part2, 0,
@@ -1399,13 +1952,542 @@ int rec_storage_flash_image_slot_ex(const char *img_path,
     }
 
     if (out_written_bytes) *out_written_bytes = w1 + w2;
-    if (progress_cb) progress_cb(100U, "分区镜像写入完成", user_ctx);
+    if (progress_cb) progress_cb(100U, rec_tr(rec_i18n_get_active_lang(), REC_STR_STG_FL_DONE), user_ctx);
     return 0;
 }
 
-/* Pure-C Stored ZIP (`PK\x03\x04`, method 0) extractor + script runner for
- * `uniohos-module/install.sh` (UniOHOS extension modules) &
- * `META-INF/com/google/android/update-binary` flashable packages! */
+/* Pure-C11 RFC 1951 Deflate streaming decompressor (stored + fixed Huffman +
+ * dynamic Huffman, zero external dependencies, zero mutable globals, TSan-safe)
+ * and hardened ZIP (`PK\x03\x04`, methods 0 & 8) extractor for
+ * `uniohos-module/install.sh` and `META-INF/com/google/android/update-binary`. */
+#define REC_INFLATE_OK             0
+#define REC_INFLATE_ERR_PARAM     (-1)
+#define REC_INFLATE_ERR_MEM       (-2)
+#define REC_INFLATE_ERR_IO        (-3)
+#define REC_INFLATE_ERR_TRUNCATED (-4)
+#define REC_INFLATE_ERR_BAD_BLOCK (-5)
+#define REC_INFLATE_ERR_BAD_NLEN  (-6)
+#define REC_INFLATE_ERR_BAD_TREE  (-7)
+#define REC_INFLATE_ERR_BAD_SYM   (-8)
+#define REC_INFLATE_ERR_BAD_DIST  (-9)
+#define REC_INFLATE_ERR_OVERFLOW  (-10)
+
+#define REC_INF_MAXBITS            15U
+#define REC_INF_LUT_BITS           9U
+#define REC_INF_LUT_SIZE           (1U << REC_INF_LUT_BITS)
+#define REC_INF_LUT_MASK           (REC_INF_LUT_SIZE - 1U)
+#define REC_INF_MAXLCODES          286U
+#define REC_INF_FIXLCODES          288U
+#define REC_INF_MAXDCODES          30U
+#define REC_INF_FIXDCODES          32U
+#define REC_INF_MAXCLCODES         19U
+#define REC_INF_WIN_SIZE           32768U
+#define REC_INF_WIN_MASK           (REC_INF_WIN_SIZE - 1U)
+#define REC_INF_INBUF_SIZE         65536U
+
+#define REC_ZIP_DEFAULT_MAX_FILE_BYTES  (512ULL * 1024ULL * 1024ULL)
+#define REC_ZIP_DEFAULT_MAX_TOTAL_BYTES (1024ULL * 1024ULL * 1024ULL)
+#define REC_ZIP_DEFAULT_MAX_ENTRIES     4096U
+#define REC_ZIP_MAX_NAME_LEN            220U
+#define REC_ZIP_EOCD_MAX_SCAN           (22ULL + 65535ULL)
+
+typedef ssize_t (*rec_inflate_read_fn)(void *ctx, uint8_t *buf, size_t cap);
+typedef int (*rec_inflate_write_fn)(void *ctx, const uint8_t *buf, size_t len);
+
+/* Exported for standalone host unit tests & fuzzing (keeps public header unchanged) */
+int rec_inflate_stream(rec_inflate_read_fn read_cb, void *read_ctx,
+                       rec_inflate_write_fn write_cb, void *write_ctx,
+                       uint64_t max_in_bytes, uint64_t max_out_bytes,
+                       uint64_t *out_in_consumed, uint64_t *out_emitted);
+int rec_storage_extract_zip_fd_ex(int zfd, const char *dest_dir,
+                                  uint64_t max_file_bytes,
+                                  uint64_t max_total_bytes,
+                                  uint32_t max_entries,
+                                  int *out_has_uniohos_mod,
+                                  int *out_has_update_binary,
+                                  char *out_sota_entry, size_t sota_cap);
+
+typedef struct {
+    uint16_t count[REC_INF_MAXBITS + 1U];
+    uint16_t symbol[REC_INF_FIXLCODES];
+    uint16_t lut[REC_INF_LUT_SIZE]; /* [15:12]=bitlen (1..9, 0=slow/invalid), [11:0]=symbol */
+    uint16_t max_len;
+    uint16_t total_syms;
+} rec_inf_huff_t;
+
+typedef struct {
+    rec_inflate_read_fn read_cb;
+    void *read_ctx;
+    rec_inflate_write_fn write_cb;
+    void *write_ctx;
+    uint64_t in_rem;
+    uint64_t in_read_total;
+    uint64_t max_out;
+    uint64_t total_out;
+    uint64_t bitbuf;
+    uint32_t nbits;
+    size_t in_pos;
+    size_t in_len;
+    int in_eof;
+    uint32_t win_pos;
+    rec_inf_huff_t cl_huff;
+    rec_inf_huff_t litlen_huff;
+    rec_inf_huff_t dist_huff;
+    uint8_t in_buf[REC_INF_INBUF_SIZE];
+    uint8_t win[REC_INF_WIN_SIZE];
+} rec_inf_state_t;
+
+static int inf_huff_build(rec_inf_huff_t *h, const uint8_t *lens, uint32_t n,
+                          int allow_empty, int allow_single) {
+    memset(h, 0, sizeof(*h));
+    if (!lens || n == 0U || n > REC_INF_FIXLCODES) return REC_INFLATE_ERR_BAD_TREE;
+
+    uint32_t max_len = 0U;
+    uint32_t used = 0U;
+    for (uint32_t i = 0U; i < n; ++i) {
+        if (lens[i] > REC_INF_MAXBITS) return REC_INFLATE_ERR_BAD_TREE;
+        h->count[lens[i]]++;
+        if (lens[i] > 0U) {
+            used++;
+            if (lens[i] > max_len) max_len = lens[i];
+        }
+    }
+    h->max_len = (uint16_t)max_len;
+    h->total_syms = (uint16_t)used;
+    if (used == 0U) {
+        return allow_empty ? REC_INFLATE_OK : REC_INFLATE_ERR_BAD_TREE;
+    }
+
+    int32_t left = 1;
+    for (uint32_t len = 1U; len <= REC_INF_MAXBITS; ++len) {
+        left <<= 1;
+        left -= (int32_t)h->count[len];
+        if (left < 0) return REC_INFLATE_ERR_BAD_TREE; /* oversubscribed */
+    }
+    if (left > 0) {
+        if (!(allow_single && used == 1U && max_len == 1U && h->count[1] == 1U)) {
+            return REC_INFLATE_ERR_BAD_TREE; /* incomplete */
+        }
+    }
+
+    uint16_t offs[REC_INF_MAXBITS + 1U];
+    offs[0] = 0U;
+    offs[1] = 0U;
+    for (uint32_t len = 1U; len < REC_INF_MAXBITS; ++len) {
+        offs[len + 1U] = (uint16_t)(offs[len] + h->count[len]);
+    }
+    for (uint32_t sym = 0U; sym < n; ++sym) {
+        if (lens[sym] != 0U) {
+            h->symbol[offs[lens[sym]]++] = (uint16_t)sym;
+        }
+    }
+
+    uint32_t code = 0U;
+    uint32_t idx = 0U;
+    uint32_t lut_max = (max_len < REC_INF_LUT_BITS) ? max_len : REC_INF_LUT_BITS;
+    for (uint32_t len = 1U; len <= lut_max; ++len) {
+        uint32_t cnt = (uint32_t)h->count[len];
+        uint32_t step = 1U << len;
+        for (uint32_t k = 0U; k < cnt; ++k) {
+            uint16_t sym = h->symbol[idx++];
+            uint32_t rev = 0U;
+            uint32_t tmp = code;
+            for (uint32_t b = 0U; b < len; ++b) {
+                rev = (rev << 1U) | (tmp & 1U);
+                tmp >>= 1U;
+            }
+            uint16_t packed = (uint16_t)((len << 12U) | (sym & 0x0FFFU));
+            for (uint32_t fill = rev; fill < REC_INF_LUT_SIZE; fill += step) {
+                h->lut[fill] = packed;
+            }
+            code++;
+        }
+        code <<= 1U;
+    }
+    return REC_INFLATE_OK;
+}
+
+static int inf_br_refill(rec_inf_state_t *st) {
+    while (st->nbits <= 56U) {
+        if (st->in_pos == st->in_len) {
+            if (st->in_rem == 0ULL || st->in_eof) break;
+            size_t ask = (st->in_rem < (uint64_t)REC_INF_INBUF_SIZE)
+                             ? (size_t)st->in_rem
+                             : REC_INF_INBUF_SIZE;
+            ssize_t r = st->read_cb(st->read_ctx, st->in_buf, ask);
+            if (r < 0 || (size_t)r > ask) return REC_INFLATE_ERR_IO;
+            if (r == 0) {
+                st->in_eof = 1;
+                break;
+            }
+            st->in_pos = 0U;
+            st->in_len = (size_t)r;
+            st->in_rem -= (uint64_t)r;
+            st->in_read_total += (uint64_t)r;
+        }
+        st->bitbuf |= ((uint64_t)st->in_buf[st->in_pos++]) << st->nbits;
+        st->nbits += 8U;
+    }
+    return REC_INFLATE_OK;
+}
+
+static int inf_br_bits(rec_inf_state_t *st, uint32_t n, uint32_t *out) {
+    if (n == 0U) {
+        *out = 0U;
+        return REC_INFLATE_OK;
+    }
+    if (n > 16U) return REC_INFLATE_ERR_PARAM;
+    if (st->nbits < n) {
+        int rc = inf_br_refill(st);
+        if (rc != REC_INFLATE_OK) return rc;
+        if (st->nbits < n) return REC_INFLATE_ERR_TRUNCATED;
+    }
+    *out = (uint32_t)(st->bitbuf & ((1ULL << n) - 1ULL));
+    st->bitbuf >>= n;
+    st->nbits -= n;
+    return REC_INFLATE_OK;
+}
+
+static int inf_huff_decode(rec_inf_state_t *st, const rec_inf_huff_t *h, uint32_t *out_sym) {
+    if (h->total_syms == 0U) return REC_INFLATE_ERR_BAD_SYM;
+    if (st->nbits < REC_INF_LUT_BITS) {
+        int rc = inf_br_refill(st);
+        if (rc != REC_INFLATE_OK) return rc;
+    }
+    if (st->nbits > 0U) {
+        uint16_t ent = h->lut[st->bitbuf & REC_INF_LUT_MASK];
+        uint32_t blen = (uint32_t)(ent >> 12U);
+        if (blen != 0U && blen <= st->nbits) {
+            st->bitbuf >>= blen;
+            st->nbits -= blen;
+            *out_sym = (uint32_t)(ent & 0x0FFFU);
+            return REC_INFLATE_OK;
+        }
+    }
+
+    int32_t code = 0;
+    int32_t first = 0;
+    int32_t index = 0;
+    for (uint32_t len = 1U; len <= (uint32_t)h->max_len; ++len) {
+        if (st->nbits == 0U) {
+            int rc = inf_br_refill(st);
+            if (rc != REC_INFLATE_OK) return rc;
+            if (st->nbits == 0U) return REC_INFLATE_ERR_TRUNCATED;
+        }
+        code |= (int32_t)(st->bitbuf & 1ULL);
+        st->bitbuf >>= 1U;
+        st->nbits--;
+        int32_t cnt = (int32_t)h->count[len];
+        if (code - cnt < first) {
+            if (code < first) return REC_INFLATE_ERR_BAD_SYM;
+            uint32_t slot = (uint32_t)index + (uint32_t)(code - first);
+            if (slot >= (uint32_t)h->total_syms) return REC_INFLATE_ERR_BAD_SYM;
+            *out_sym = (uint32_t)h->symbol[slot];
+            return REC_INFLATE_OK;
+        }
+        index += cnt;
+        first += cnt;
+        first <<= 1;
+        code <<= 1;
+    }
+    return REC_INFLATE_ERR_BAD_SYM;
+}
+
+static int inf_flush_win(rec_inf_state_t *st) {
+    if (st->win_pos == 0U) return REC_INFLATE_OK;
+    if (st->write_cb(st->write_ctx, st->win, (size_t)st->win_pos) != 0) {
+        return REC_INFLATE_ERR_IO;
+    }
+    st->win_pos = 0U;
+    return REC_INFLATE_OK;
+}
+
+static int inf_block_stored(rec_inf_state_t *st) {
+    uint32_t pad = st->nbits & 7U;
+    if (pad > 0U) {
+        st->bitbuf >>= pad;
+        st->nbits -= pad;
+    }
+    uint32_t len = 0U;
+    uint32_t nlen = 0U;
+    int rc = inf_br_bits(st, 16U, &len);
+    if (rc != REC_INFLATE_OK) return rc;
+    rc = inf_br_bits(st, 16U, &nlen);
+    if (rc != REC_INFLATE_OK) return rc;
+    if ((uint16_t)(len ^ nlen) != 0xFFFFU) return REC_INFLATE_ERR_BAD_NLEN;
+    if ((uint64_t)len > st->max_out - st->total_out) return REC_INFLATE_ERR_OVERFLOW;
+
+    while (len > 0U) {
+        if (st->nbits >= 8U) {
+            st->win[st->win_pos++] = (uint8_t)(st->bitbuf & 0xFFU);
+            st->bitbuf >>= 8U;
+            st->nbits -= 8U;
+            st->total_out++;
+            len--;
+            if (st->win_pos == REC_INF_WIN_SIZE) {
+                rc = inf_flush_win(st);
+                if (rc != REC_INFLATE_OK) return rc;
+            }
+            continue;
+        }
+        if (st->in_pos == st->in_len) {
+            if (st->in_rem == 0ULL || st->in_eof) return REC_INFLATE_ERR_TRUNCATED;
+            size_t ask = (st->in_rem < (uint64_t)REC_INF_INBUF_SIZE)
+                             ? (size_t)st->in_rem
+                             : REC_INF_INBUF_SIZE;
+            ssize_t r = st->read_cb(st->read_ctx, st->in_buf, ask);
+            if (r < 0 || (size_t)r > ask) return REC_INFLATE_ERR_IO;
+            if (r == 0) {
+                st->in_eof = 1;
+                return REC_INFLATE_ERR_TRUNCATED;
+            }
+            st->in_pos = 0U;
+            st->in_len = (size_t)r;
+            st->in_rem -= (uint64_t)r;
+            st->in_read_total += (uint64_t)r;
+        }
+        size_t avail = st->in_len - st->in_pos;
+        size_t wspace = (size_t)(REC_INF_WIN_SIZE - st->win_pos);
+        size_t chunk = (size_t)len;
+        if (avail < chunk) chunk = avail;
+        if (wspace < chunk) chunk = wspace;
+        memcpy(st->win + st->win_pos, st->in_buf + st->in_pos, chunk);
+        st->in_pos += chunk;
+        st->win_pos += (uint32_t)chunk;
+        st->total_out += (uint64_t)chunk;
+        len -= (uint32_t)chunk;
+        if (st->win_pos == REC_INF_WIN_SIZE) {
+            rc = inf_flush_win(st);
+            if (rc != REC_INFLATE_OK) return rc;
+        }
+    }
+    return REC_INFLATE_OK;
+}
+
+static int inf_setup_fixed_tables(rec_inf_state_t *st) {
+    uint8_t lens[REC_INF_FIXLCODES];
+    uint32_t i = 0U;
+    for (; i < 144U; ++i) lens[i] = 8U;
+    for (; i < 256U; ++i) lens[i] = 9U;
+    for (; i < 280U; ++i) lens[i] = 7U;
+    for (; i < 288U; ++i) lens[i] = 8U;
+    int rc = inf_huff_build(&st->litlen_huff, lens, REC_INF_FIXLCODES, 0, 0);
+    if (rc != REC_INFLATE_OK) return rc;
+
+    uint8_t dlens[REC_INF_FIXDCODES];
+    for (i = 0U; i < REC_INF_FIXDCODES; ++i) dlens[i] = 5U;
+    return inf_huff_build(&st->dist_huff, dlens, REC_INF_FIXDCODES, 0, 0);
+}
+
+static int inf_setup_dynamic_tables(rec_inf_state_t *st) {
+    static const uint8_t kOrder[REC_INF_MAXCLCODES] = {
+        16U, 17U, 18U, 0U, 8U, 7U, 9U, 6U, 10U, 5U,
+        11U, 4U, 12U, 3U, 13U, 2U, 14U, 1U, 15U
+    };
+    uint32_t hlit_r = 0U, hdist_r = 0U, hclen_r = 0U;
+    int rc = inf_br_bits(st, 5U, &hlit_r);
+    if (rc != REC_INFLATE_OK) return rc;
+    rc = inf_br_bits(st, 5U, &hdist_r);
+    if (rc != REC_INFLATE_OK) return rc;
+    rc = inf_br_bits(st, 4U, &hclen_r);
+    if (rc != REC_INFLATE_OK) return rc;
+
+    uint32_t nlen = hlit_r + 257U;
+    uint32_t ndist = hdist_r + 1U;
+    uint32_t ncode = hclen_r + 4U;
+    if (nlen > REC_INF_MAXLCODES || ndist > REC_INF_MAXDCODES || ncode > REC_INF_MAXCLCODES) {
+        return REC_INFLATE_ERR_BAD_TREE;
+    }
+
+    uint8_t cl_lens[REC_INF_MAXCLCODES];
+    memset(cl_lens, 0, sizeof(cl_lens));
+    for (uint32_t i = 0U; i < ncode; ++i) {
+        uint32_t v = 0U;
+        rc = inf_br_bits(st, 3U, &v);
+        if (rc != REC_INFLATE_OK) return rc;
+        cl_lens[kOrder[i]] = (uint8_t)v;
+    }
+    rc = inf_huff_build(&st->cl_huff, cl_lens, REC_INF_MAXCLCODES, 0, 0);
+    if (rc != REC_INFLATE_OK) return rc;
+
+    uint8_t lengths[REC_INF_MAXLCODES + REC_INF_MAXDCODES];
+    uint32_t total = nlen + ndist;
+    uint32_t idx = 0U;
+    while (idx < total) {
+        uint32_t sym = 0U;
+        rc = inf_huff_decode(st, &st->cl_huff, &sym);
+        if (rc != REC_INFLATE_OK) return rc;
+        if (sym < 16U) {
+            lengths[idx++] = (uint8_t)sym;
+        } else {
+            uint8_t rep_val = 0U;
+            uint32_t extra = 0U;
+            uint32_t rep = 0U;
+            if (sym == 16U) {
+                if (idx == 0U) return REC_INFLATE_ERR_BAD_TREE;
+                rep_val = lengths[idx - 1U];
+                rc = inf_br_bits(st, 2U, &extra);
+                if (rc != REC_INFLATE_OK) return rc;
+                rep = 3U + extra;
+            } else if (sym == 17U) {
+                rc = inf_br_bits(st, 3U, &extra);
+                if (rc != REC_INFLATE_OK) return rc;
+                rep = 3U + extra;
+            } else if (sym == 18U) {
+                rc = inf_br_bits(st, 7U, &extra);
+                if (rc != REC_INFLATE_OK) return rc;
+                rep = 11U + extra;
+            } else {
+                return REC_INFLATE_ERR_BAD_TREE;
+            }
+            if (rep > total - idx) return REC_INFLATE_ERR_BAD_TREE;
+            memset(lengths + idx, rep_val, rep);
+            idx += rep;
+        }
+    }
+
+    if (lengths[256] == 0U) return REC_INFLATE_ERR_BAD_TREE;
+    rc = inf_huff_build(&st->litlen_huff, lengths, nlen, 0, 1);
+    if (rc != REC_INFLATE_OK) return rc;
+    return inf_huff_build(&st->dist_huff, lengths + nlen, ndist, 1, 1);
+}
+
+static int inf_decode_huffman_block(rec_inf_state_t *st) {
+    static const uint16_t kLenBase[29] = {
+        3U, 4U, 5U, 6U, 7U, 8U, 9U, 10U, 11U, 13U,
+        15U, 17U, 19U, 23U, 27U, 31U, 35U, 43U, 51U, 59U,
+        67U, 83U, 99U, 115U, 131U, 163U, 195U, 227U, 258U
+    };
+    static const uint8_t kLenExtra[29] = {
+        0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 1U, 1U,
+        1U, 1U, 2U, 2U, 2U, 2U, 3U, 3U, 3U, 3U,
+        4U, 4U, 4U, 4U, 5U, 5U, 5U, 5U, 0U
+    };
+    static const uint16_t kDistBase[30] = {
+        1U, 2U, 3U, 4U, 5U, 7U, 9U, 13U, 17U, 25U,
+        33U, 49U, 65U, 97U, 129U, 193U, 257U, 385U, 513U, 769U,
+        1025U, 1537U, 2049U, 3073U, 4097U, 6145U, 8193U, 12289U, 16385U, 24577U
+    };
+    static const uint8_t kDistExtra[30] = {
+        0U, 0U, 0U, 0U, 1U, 1U, 2U, 2U, 3U, 3U,
+        4U, 4U, 5U, 5U, 6U, 6U, 7U, 7U, 8U, 8U,
+        9U, 9U, 10U, 10U, 11U, 11U, 12U, 12U, 13U, 13U
+    };
+
+    for (;;) {
+        uint32_t sym = 0U;
+        int rc = inf_huff_decode(st, &st->litlen_huff, &sym);
+        if (rc != REC_INFLATE_OK) return rc;
+        if (sym < 256U) {
+            if (st->total_out >= st->max_out) return REC_INFLATE_ERR_OVERFLOW;
+            st->win[st->win_pos++] = (uint8_t)sym;
+            st->total_out++;
+            if (st->win_pos == REC_INF_WIN_SIZE) {
+                rc = inf_flush_win(st);
+                if (rc != REC_INFLATE_OK) return rc;
+            }
+            continue;
+        }
+        if (sym == 256U) {
+            return REC_INFLATE_OK;
+        }
+        if (sym > 285U) {
+            return REC_INFLATE_ERR_BAD_SYM;
+        }
+        uint32_t lidx = sym - 257U;
+        uint32_t lextra = 0U;
+        rc = inf_br_bits(st, kLenExtra[lidx], &lextra);
+        if (rc != REC_INFLATE_OK) return rc;
+        uint32_t length = (uint32_t)kLenBase[lidx] + lextra;
+
+        uint32_t dsym = 0U;
+        rc = inf_huff_decode(st, &st->dist_huff, &dsym);
+        if (rc != REC_INFLATE_OK) {
+            return (rc == REC_INFLATE_ERR_BAD_SYM) ? REC_INFLATE_ERR_BAD_DIST : rc;
+        }
+        if (dsym >= REC_INF_MAXDCODES) {
+            return REC_INFLATE_ERR_BAD_DIST;
+        }
+        uint32_t dextra = 0U;
+        rc = inf_br_bits(st, kDistExtra[dsym], &dextra);
+        if (rc != REC_INFLATE_OK) return rc;
+        uint32_t dist = (uint32_t)kDistBase[dsym] + dextra;
+        if (dist == 0U || dist > REC_INF_WIN_SIZE || (uint64_t)dist > st->total_out) {
+            return REC_INFLATE_ERR_BAD_DIST;
+        }
+        if ((uint64_t)length > st->max_out - st->total_out) {
+            return REC_INFLATE_ERR_OVERFLOW;
+        }
+
+        uint32_t src_pos = (st->win_pos - dist) & REC_INF_WIN_MASK;
+        for (uint32_t k = 0U; k < length; ++k) {
+            uint8_t b = st->win[src_pos];
+            src_pos = (src_pos + 1U) & REC_INF_WIN_MASK;
+            st->win[st->win_pos++] = b;
+            st->total_out++;
+            if (st->win_pos == REC_INF_WIN_SIZE) {
+                rc = inf_flush_win(st);
+                if (rc != REC_INFLATE_OK) return rc;
+            }
+        }
+    }
+}
+
+int rec_inflate_stream(rec_inflate_read_fn read_cb, void *read_ctx,
+                       rec_inflate_write_fn write_cb, void *write_ctx,
+                       uint64_t max_in_bytes, uint64_t max_out_bytes,
+                       uint64_t *out_in_consumed, uint64_t *out_emitted) {
+    if (out_in_consumed) *out_in_consumed = 0ULL;
+    if (out_emitted) *out_emitted = 0ULL;
+    if (!read_cb || !write_cb) return REC_INFLATE_ERR_PARAM;
+
+    rec_inf_state_t *st = (rec_inf_state_t *)calloc(1U, sizeof(*st));
+    if (!st) return REC_INFLATE_ERR_MEM;
+    st->read_cb = read_cb;
+    st->read_ctx = read_ctx;
+    st->write_cb = write_cb;
+    st->write_ctx = write_ctx;
+    st->in_rem = max_in_bytes;
+    st->max_out = max_out_bytes;
+
+    int rc = REC_INFLATE_OK;
+    uint32_t bfinal = 0U;
+    do {
+        uint32_t btype = 0U;
+        rc = inf_br_bits(st, 1U, &bfinal);
+        if (rc != REC_INFLATE_OK) break;
+        rc = inf_br_bits(st, 2U, &btype);
+        if (rc != REC_INFLATE_OK) break;
+
+        if (btype == 0U) {
+            rc = inf_block_stored(st);
+        } else if (btype == 1U) {
+            rc = inf_setup_fixed_tables(st);
+            if (rc == REC_INFLATE_OK) rc = inf_decode_huffman_block(st);
+        } else if (btype == 2U) {
+            rc = inf_setup_dynamic_tables(st);
+            if (rc == REC_INFLATE_OK) rc = inf_decode_huffman_block(st);
+        } else {
+            rc = REC_INFLATE_ERR_BAD_BLOCK;
+        }
+    } while (rc == REC_INFLATE_OK && bfinal == 0U);
+
+    if (rc == REC_INFLATE_OK) {
+        rc = inf_flush_win(st);
+    }
+    if (rc == REC_INFLATE_OK) {
+        uint32_t pad = st->nbits & 7U;
+        st->bitbuf >>= pad;
+        st->nbits -= pad;
+        uint64_t unread = (uint64_t)(st->in_len - st->in_pos) + (uint64_t)(st->nbits / 8U);
+        uint64_t consumed = (unread <= st->in_read_total) ? (st->in_read_total - unread) : 0ULL;
+        if (out_in_consumed) *out_in_consumed = consumed;
+        if (out_emitted) *out_emitted = st->total_out;
+    }
+    free(st);
+    return rc;
+}
+
 static uint16_t zip_le16(const uint8_t *p) {
     return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
 }
@@ -1417,10 +2499,15 @@ static uint64_t zip_le64(const uint8_t *p) {
     return (uint64_t)zip_le32(p) | ((uint64_t)zip_le32(p + 4) << 32);
 }
 
-static int parse_zip64_extra(int zfd, uint64_t extra_off, uint16_t ext_len,
-                             uint32_t uncomp32, uint32_t comp32,
-                             uint64_t *io_uncomp, uint64_t *io_comp) {
-    if (ext_len < 4U) return -1;
+static int parse_zip64_extra_ex(int zfd, uint64_t extra_off, uint16_t ext_len,
+                                uint64_t file_size, int is_lfh,
+                                uint32_t uncomp32, uint32_t comp32,
+                                uint32_t lhoff32, uint16_t disk16,
+                                uint64_t *io_uncomp, uint64_t *io_comp,
+                                uint64_t *io_lhoff, uint32_t *io_disk) {
+    if (ext_len < 4U || extra_off > file_size || (uint64_t)ext_len > file_size - extra_off) {
+        return -1;
+    }
     uint8_t *ebuf = (uint8_t *)malloc(ext_len);
     if (!ebuf) return -1;
     if (pread_exact_retry(zfd, ebuf, ext_len, extra_off) != 0) {
@@ -1433,168 +2520,1119 @@ static int parse_zip64_extra(int zfd, uint64_t extra_off, uint16_t ext_len,
         uint16_t hid = zip_le16(ebuf + pos);
         uint16_t dsz = zip_le16(ebuf + pos + 2U);
         pos += 4U;
-        if (pos + dsz > (size_t)ext_len) break;
+        if ((size_t)dsz > (size_t)ext_len - pos) {
+            free(ebuf);
+            return -1;
+        }
         if (hid == 0x0001U) {
+            if (found) {
+                free(ebuf);
+                return -1;
+            }
             size_t eoff = 0U;
-            if (uncomp32 == 0xFFFFFFFFU) {
+            if (is_lfh && uncomp32 != 0xFFFFFFFFU && comp32 == 0xFFFFFFFFU && dsz >= 16U) {
+                /* APPNOTE 4.5.3: LFH ZIP64 block includes both uncomp64 & comp64 */
+                uint64_t u64 = zip_le64(ebuf + pos);
+                if (u64 != (uint64_t)uncomp32) {
+                    free(ebuf);
+                    return -1;
+                }
+                *io_uncomp = u64;
+                *io_comp = zip_le64(ebuf + pos + 8U);
+                eoff = 16U;
+            } else {
+                if (uncomp32 == 0xFFFFFFFFU) {
+                    if (eoff + 8U > (size_t)dsz) { free(ebuf); return -1; }
+                    *io_uncomp = zip_le64(ebuf + pos + eoff);
+                    eoff += 8U;
+                }
+                if (comp32 == 0xFFFFFFFFU) {
+                    if (eoff + 8U > (size_t)dsz) { free(ebuf); return -1; }
+                    *io_comp = zip_le64(ebuf + pos + eoff);
+                    eoff += 8U;
+                } else if (is_lfh && uncomp32 == 0xFFFFFFFFU && dsz >= 16U) {
+                    if (zip_le64(ebuf + pos + 8U) != (uint64_t)comp32) {
+                        free(ebuf);
+                        return -1;
+                    }
+                    eoff = 16U;
+                }
+            }
+            if (io_lhoff && lhoff32 == 0xFFFFFFFFU) {
                 if (eoff + 8U > (size_t)dsz) { free(ebuf); return -1; }
-                *io_uncomp = zip_le64(ebuf + pos + eoff);
+                *io_lhoff = zip_le64(ebuf + pos + eoff);
                 eoff += 8U;
             }
-            if (comp32 == 0xFFFFFFFFU) {
-                if (eoff + 8U > (size_t)dsz) { free(ebuf); return -1; }
-                *io_comp = zip_le64(ebuf + pos + eoff);
-                eoff += 8U;
+            if (io_disk && disk16 == 0xFFFFU) {
+                if (eoff + 4U > (size_t)dsz) { free(ebuf); return -1; }
+                *io_disk = zip_le32(ebuf + pos + eoff);
+                eoff += 4U;
+            }
+            if (eoff != (size_t)dsz) {
+                free(ebuf);
+                return -1;
+            }
+            if (*io_uncomp > (uint64_t)INT64_MAX || *io_comp > (uint64_t)INT64_MAX) {
+                free(ebuf);
+                return -1;
+            }
+            if (io_lhoff && *io_lhoff > (uint64_t)INT64_MAX) {
+                free(ebuf);
+                return -1;
             }
             found = 1;
-            break;
         }
-        pos += dsz;
+        pos += (size_t)dsz;
+    }
+    if (pos != (size_t)ext_len) {
+        free(ebuf);
+        return -1;
     }
     free(ebuf);
     return found ? 0 : -1;
 }
 
-static int extract_zip_entries_stored(int zfd, const char *dest_dir,
-                                      int *out_has_uniohos_mod,
-                                      int *out_has_update_binary,
-                                      char *out_sota_entry, size_t sota_cap) {
-    if (out_has_uniohos_mod) *out_has_uniohos_mod = 0;
-    if (out_has_update_binary) *out_has_update_binary = 0;
-    if (out_sota_entry && sota_cap > 0U) out_sota_entry[0] = '\0';
+static int zip_validate_entry_path(const char *name, size_t name_len, int *out_is_dir) {
+    if (out_is_dir) *out_is_dir = 0;
+    if (!name || name_len == 0U || name_len >= REC_ZIP_MAX_NAME_LEN) return -1;
+    if (memchr(name, '\0', name_len) != NULL) return -1;
+    if (name[0] == '/' || name[0] == '\\') return -1;
+    for (size_t i = 0U; i < name_len; ++i) {
+        unsigned char c = (unsigned char)name[i];
+        if (c == '\\' || c < 0x20U || c == 0x7FU) return -1;
+    }
 
-    (void)posix_fadvise(zfd, 0, 0, POSIX_FADV_SEQUENTIAL);
-    size_t buf_sz = 0U;
-    uint8_t *buf = alloc_storage_io_buf(&buf_sz);
-    if (!buf) return -3;
+    int is_dir = (name[name_len - 1U] == '/') ? 1 : 0;
+    size_t body_len = is_dir ? (name_len - 1U) : name_len;
+    if (body_len == 0U) return -1;
 
-    uint64_t pos = 0ULL;
-    uint8_t lfh[30];
-    int extracted = 0;
+    size_t seg_start = 0U;
+    for (size_t i = 0U; i <= body_len; ++i) {
+        if (i == body_len || name[i] == '/') {
+            size_t seg_len = i - seg_start;
+            if (seg_len == 0U || seg_len > 255U) return -1;
+            if (seg_len == 1U && name[seg_start] == '.') return -1;
+            if (seg_len == 2U && name[seg_start] == '.' && name[seg_start + 1U] == '.') {
+                return -1;
+            }
+            seg_start = i + 1U;
+        }
+    }
+    if (out_is_dir) *out_is_dir = is_dir;
+    return 0;
+}
 
-    while (pread_exact_retry(zfd, lfh, sizeof(lfh), pos) == 0) {
-        uint32_t sig = zip_le32(lfh);
-        if (sig != 0x04034B50U) break; /* End of local file headers */
+typedef struct {
+    char (*dirs)[REC_ZIP_MAX_NAME_LEN];
+    size_t dir_cnt;
+    size_t dir_cap;
+    char (*files)[REC_ZIP_MAX_NAME_LEN];
+    size_t file_cnt;
+    size_t file_cap;
+} zip_rollback_t;
 
-        uint16_t method   = zip_le16(lfh + 8);
-        uint32_t crc_exp  = zip_le32(lfh + 14);
-        uint32_t comp32   = zip_le32(lfh + 18);
-        uint32_t uncomp32 = zip_le32(lfh + 22);
-        uint16_t name_len = zip_le16(lfh + 26);
-        uint16_t ext_len  = zip_le16(lfh + 28);
+static int zip_rb_push(char (**arr)[REC_ZIP_MAX_NAME_LEN], size_t *cnt, size_t *cap,
+                       const char *rel_path) {
+    size_t len = strlen(rel_path);
+    if (len == 0U || len >= REC_ZIP_MAX_NAME_LEN) return -1;
+    if (*cnt == *cap) {
+        size_t ncap = (*cap == 0U) ? 16U : (*cap * 2U);
+        if (ncap < *cap || ncap > SIZE_MAX / REC_ZIP_MAX_NAME_LEN) return -1;
+        char (*narr)[REC_ZIP_MAX_NAME_LEN] =
+            (char (*)[REC_ZIP_MAX_NAME_LEN])realloc(*arr, ncap * REC_ZIP_MAX_NAME_LEN);
+        if (!narr) return -1;
+        *arr = narr;
+        *cap = ncap;
+    }
+    memcpy((*arr)[*cnt], rel_path, len + 1U);
+    (*cnt)++;
+    return 0;
+}
 
-        if (name_len == 0U || name_len >= 220U) break;
-        char entry_name[224];
-        if (pread_exact_retry(zfd, (uint8_t *)entry_name, name_len, pos + 30ULL) != 0) break;
-        entry_name[name_len] = '\0';
+static void zip_unlink_rel_nofollow(int root_dfd, const char *rel_path, int flags) {
+    int cur = fcntl(root_dfd, F_DUPFD_CLOEXEC, 0);
+    if (cur < 0) return;
+    const char *p = rel_path;
+    for (;;) {
+        const char *slash = strchr(p, '/');
+        if (!slash || slash[1] == '\0') {
+            size_t blen = slash ? (size_t)(slash - p) : strlen(p);
+            if (blen > 0U && blen < REC_ZIP_MAX_NAME_LEN) {
+                char base[REC_ZIP_MAX_NAME_LEN];
+                memcpy(base, p, blen);
+                base[blen] = '\0';
+                (void)unlinkat(cur, base, flags);
+            }
+            close(cur);
+            return;
+        }
+        size_t clen = (size_t)(slash - p);
+        if (clen == 0U || clen >= REC_ZIP_MAX_NAME_LEN) {
+            close(cur);
+            return;
+        }
+        char comp[REC_ZIP_MAX_NAME_LEN];
+        memcpy(comp, p, clen);
+        comp[clen] = '\0';
+        int next = openat(cur, comp, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        close(cur);
+        if (next < 0) return;
+        cur = next;
+        p = slash + 1;
+    }
+}
 
-        uint64_t comp_sz   = (uint64_t)comp32;
-        uint64_t uncomp_sz = (uint64_t)uncomp32;
-        if (comp32 == 0xFFFFFFFFU || uncomp32 == 0xFFFFFFFFU) {
-            if (parse_zip64_extra(zfd, pos + 30ULL + (uint64_t)name_len, ext_len,
-                                  uncomp32, comp32, &uncomp_sz, &comp_sz) != 0) {
-                free(buf);
-                return -6;
+static void zip_rb_cleanup(int root_dfd, zip_rollback_t *rb, int do_unlink) {
+    if (do_unlink && root_dfd >= 0) {
+        for (size_t i = rb->file_cnt; i > 0U; --i) {
+            zip_unlink_rel_nofollow(root_dfd, rb->files[i - 1U], 0);
+        }
+        for (size_t i = rb->dir_cnt; i > 0U; --i) {
+            zip_unlink_rel_nofollow(root_dfd, rb->dirs[i - 1U], AT_REMOVEDIR);
+        }
+    }
+    free(rb->files);
+    free(rb->dirs);
+    memset(rb, 0, sizeof(*rb));
+}
+
+static int zip_walk_dirs_nofollow(int root_dfd, const char *rel_path,
+                                  int create_leaf_dir, zip_rollback_t *rb,
+                                  char *out_base, size_t base_cap) {
+    int cur = fcntl(root_dfd, F_DUPFD_CLOEXEC, 0);
+    if (cur < 0) return -1;
+
+    char accum[REC_ZIP_MAX_NAME_LEN];
+    size_t accum_len = 0U;
+    accum[0] = '\0';
+
+    const char *p = rel_path;
+    for (;;) {
+        const char *slash = strchr(p, '/');
+        if (!slash && !create_leaf_dir) {
+            size_t blen = strlen(p);
+            if (blen == 0U || blen >= base_cap) {
+                close(cur);
+                return -1;
+            }
+            memcpy(out_base, p, blen + 1U);
+            return cur;
+        }
+        size_t clen = slash ? (size_t)(slash - p) : strlen(p);
+        if (clen == 0U || clen >= REC_ZIP_MAX_NAME_LEN) {
+            close(cur);
+            return -1;
+        }
+        char comp[REC_ZIP_MAX_NAME_LEN];
+        memcpy(comp, p, clen);
+        comp[clen] = '\0';
+        size_t need = accum_len + (accum_len > 0U ? 1U : 0U) + clen;
+        if (need >= sizeof(accum)) {
+            close(cur);
+            return -1;
+        }
+        if (accum_len > 0U) accum[accum_len++] = '/';
+        memcpy(accum + accum_len, comp, clen);
+        accum_len += clen;
+        accum[accum_len] = '\0';
+
+        int created_here = 0;
+        if (mkdirat(cur, comp, 0755) == 0) {
+            created_here = 1;
+        } else if (errno != EEXIST) {
+            close(cur);
+            return -1;
+        }
+        if (created_here && rb) {
+            if (zip_rb_push(&rb->dirs, &rb->dir_cnt, &rb->dir_cap, accum) != 0) {
+                (void)unlinkat(cur, comp, AT_REMOVEDIR);
+                close(cur);
+                return -1;
             }
         }
-
-        uint64_t data_off = pos + 30ULL + (uint64_t)name_len + (uint64_t)ext_len;
-        if (comp_sz > UINT64_MAX - data_off) {
-            free(buf);
-            return -6;
+        int next = openat(cur, comp, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        close(cur);
+        if (next < 0) return -1;
+        cur = next;
+        if (!slash) {
+            close(cur);
+            return 0;
         }
-        pos = data_off + comp_sz;
-
-        if (strstr(entry_name, "..") != NULL || entry_name[0] == '/') continue;
-        if (entry_name[name_len - 1U] == '/') continue;
-
-        if (strcmp(entry_name, "uniohos-module/install.sh") == 0 && out_has_uniohos_mod) {
-            *out_has_uniohos_mod = 1;
+        p = slash + 1;
+        if (*p == '\0') {
+            close(cur);
+            return 0;
         }
-        if (strcmp(entry_name, "META-INF/com/google/android/update-binary") == 0 && out_has_update_binary) {
-            *out_has_update_binary = 1;
+    }
+}
+
+typedef struct {
+    int zfd;
+    uint64_t cur_off;
+    uint64_t end_off;
+} zip_fd_reader_t;
+
+typedef struct {
+    int ofd;
+    uint32_t crc;
+} zip_fd_writer_t;
+
+static ssize_t zip_inf_read_cb(void *ctx, uint8_t *buf, size_t cap) {
+    zip_fd_reader_t *r = (zip_fd_reader_t *)ctx;
+    if (r->cur_off >= r->end_off) return 0;
+    uint64_t rem = r->end_off - r->cur_off;
+    size_t ask = (rem < (uint64_t)cap) ? (size_t)rem : cap;
+    if (r->cur_off > (uint64_t)INT64_MAX || (uint64_t)ask > (uint64_t)INT64_MAX - r->cur_off) {
+        return -1;
+    }
+    for (;;) {
+        ssize_t n = pread(r->zfd, buf, ask, (off_t)r->cur_off);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -1;
         }
+        r->cur_off += (uint64_t)n;
+        return n;
+    }
+}
 
-        if (method != 0U) {
-            /* Non-stored (deflated) archive: delegate extraction to toybox/system `unzip` if present */
-            free(buf);
-            pid_t upid = fork();
-            if (upid == 0) {
-                char zpath_proc[64];
-                snprintf(zpath_proc, sizeof(zpath_proc), "/proc/self/fd/%d", zfd);
-                char *args[] = { "/bin/toybox", "unzip", "-o", zpath_proc, "-d", (char *)(uintptr_t)dest_dir, NULL };
-                execv("/bin/toybox", args);
-                char *args2[] = { "/usr/bin/unzip", "-q", "-o", zpath_proc, "-d", (char *)(uintptr_t)dest_dir, NULL };
-                execv("/usr/bin/unzip", args2);
-                _exit(127);
-            } else if (upid > 0) {
-                int ust = 0;
-                (void)waitpid(upid, &ust, 0);
-                if (WIFEXITED(ust) && WEXITSTATUS(ust) == 0) return 1;
-            }
-            return -2;
-        }
+static int zip_inf_write_cb(void *ctx, const uint8_t *buf, size_t len) {
+    zip_fd_writer_t *w = (zip_fd_writer_t *)ctx;
+    if (len == 0U) return 0;
+    w->crc = rec_crc32_update(w->crc, buf, len);
+    return write_all_retry(w->ofd, buf, len);
+}
 
-        if (uncomp_sz != comp_sz) {
-            free(buf);
-            return -6;
-        }
+static int zip_inf_zero_write_cb(void *ctx, const uint8_t *buf, size_t len) {
+    (void)ctx;
+    (void)buf;
+    return (len == 0U) ? 0 : -1;
+}
 
-        char out_path[512];
-        int on = snprintf(out_path, sizeof(out_path), "%s/%s", dest_dir, entry_name);
-        if (on <= 0 || (size_t)on >= sizeof(out_path)) continue;
+static int zip_verify_empty_dir_stream(int zfd, uint16_t method, uint32_t crc,
+                                       uint64_t data_off, uint64_t comp_sz,
+                                       uint64_t uncomp_sz) {
+    if (uncomp_sz != 0ULL) return -8;
+    if (crc != 0U) return -5;
+    if (method == 0U) return (comp_sz == 0ULL) ? 0 : -6;
+    if (method != 8U) return -2;
+    zip_fd_reader_t rctx;
+    rctx.zfd = zfd;
+    rctx.cur_off = data_off;
+    rctx.end_off = data_off + comp_sz;
+    uint64_t consumed = 0ULL;
+    uint64_t emitted = 0ULL;
+    int irc = rec_inflate_stream(zip_inf_read_cb, &rctx,
+                                 zip_inf_zero_write_cb, NULL,
+                                 comp_sz, 0ULL, &consumed, &emitted);
+    if (irc != REC_INFLATE_OK || consumed != comp_sz || emitted != 0ULL) {
+        return -4;
+    }
+    return 0;
+}
 
-        char parent[512];
-        snprintf(parent, sizeof(parent), "%s", out_path);
-        char *slash = strrchr(parent, '/');
-        if (slash && slash != parent) {
-            *slash = '\0';
-            (void)mkdir_p_local(parent, 0755);
-        }
+static int zip_extract_file_entry(int zfd, int root_dfd, const char *dest_dir,
+                                  const char *entry_name, uint16_t method,
+                                  uint64_t data_off, uint64_t comp_sz,
+                                  uint64_t uncomp_sz, uint32_t crc_exp,
+                                  uint8_t *io_buf, size_t io_buf_sz,
+                                  zip_rollback_t *rb,
+                                  char *out_path, size_t out_path_cap) {
+    if (method != 0U && method != 8U) return -2;
+    if (method == 0U && uncomp_sz != comp_sz) return -6;
 
-        int ofd = open(out_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0755);
-        if (ofd < 0) { free(buf); return -3; }
+    int on = snprintf(out_path, out_path_cap, "%s/%s", dest_dir, entry_name);
+    if (on <= 0 || (size_t)on >= out_path_cap) return -6;
 
+    char base[REC_ZIP_MAX_NAME_LEN];
+    int parent_dfd = zip_walk_dirs_nofollow(root_dfd, entry_name, 0, rb, base, sizeof(base));
+    if (parent_dfd < 0) return -8;
+
+    struct stat pre_st;
+    if (fstatat(parent_dfd, base, &pre_st, AT_SYMLINK_NOFOLLOW) == 0 && !S_ISREG(pre_st.st_mode)) {
+        close(parent_dfd);
+        return -8;
+    }
+
+    int ofd = openat(parent_dfd, base,
+                     O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC,
+                     0755);
+    if (ofd < 0) {
+        int err = errno;
+        close(parent_dfd);
+        return (err == ELOOP || err == EISDIR || err == ENXIO) ? -8 : -3;
+    }
+    struct stat post_st;
+    if (fstat(ofd, &post_st) != 0 || !S_ISREG(post_st.st_mode)) {
+        close(ofd);
+        close(parent_dfd);
+        return -8;
+    }
+
+    int rc = 0;
+    uint32_t crc_calc = 0U;
+    if (method == 0U) {
         uint64_t rem = comp_sz;
         uint64_t cur = data_off;
-        uint32_t crc_calc = 0U;
         while (rem > 0ULL) {
-            size_t ask = (rem < (uint64_t)buf_sz) ? (size_t)rem : buf_sz;
-            ssize_t r = pread(zfd, buf, ask, (off_t)cur);
+            size_t ask = (rem < (uint64_t)io_buf_sz) ? (size_t)rem : io_buf_sz;
+            if (cur > (uint64_t)INT64_MAX || (uint64_t)ask > (uint64_t)INT64_MAX - cur) {
+                rc = -6;
+                break;
+            }
+            ssize_t r = pread(zfd, io_buf, ask, (off_t)cur);
             if (r < 0) {
                 if (errno == EINTR) continue;
-                close(ofd);
-                free(buf);
-                return -4;
+                rc = -4;
+                break;
             }
             if (r == 0) {
-                close(ofd);
-                free(buf);
-                return -4;
+                rc = -4;
+                break;
             }
-            crc_calc = rec_crc32_update(crc_calc, buf, (size_t)r);
-            if (write_all_retry(ofd, buf, (size_t)r) != 0) {
-                close(ofd);
-                free(buf);
-                return -4;
+            crc_calc = rec_crc32_update(crc_calc, io_buf, (size_t)r);
+            if (write_all_retry(ofd, io_buf, (size_t)r) != 0) {
+                rc = -4;
+                break;
             }
             cur += (uint64_t)r;
             rem -= (uint64_t)r;
         }
-        close(ofd);
-        if (comp_sz > 0ULL && crc_calc != crc_exp) {
-            free(buf);
-            return -5; /* Corrupt ZIP entry CRC32 */
+    } else {
+        zip_fd_reader_t rctx;
+        rctx.zfd = zfd;
+        rctx.cur_off = data_off;
+        rctx.end_off = data_off + comp_sz;
+        zip_fd_writer_t wctx;
+        wctx.ofd = ofd;
+        wctx.crc = 0U;
+        uint64_t consumed = 0ULL;
+        uint64_t emitted = 0ULL;
+        int irc = rec_inflate_stream(zip_inf_read_cb, &rctx,
+                                     zip_inf_write_cb, &wctx,
+                                     comp_sz, uncomp_sz,
+                                     &consumed, &emitted);
+        if (irc == REC_INFLATE_ERR_OVERFLOW) {
+            rc = -7;
+        } else if (irc != REC_INFLATE_OK || consumed != comp_sz || emitted != uncomp_sz) {
+            rc = -4;
+        } else {
+            crc_calc = wctx.crc;
         }
+    }
 
-        if (name_len > 5U && strcmp(entry_name + name_len - 5U, ".sota") == 0 &&
-            out_sota_entry && sota_cap > 0U) {
-            snprintf(out_sota_entry, sota_cap, "%s", out_path);
+    close(ofd);
+    if (rc == 0 && crc_calc != crc_exp) {
+        rc = -5; /* Corrupt ZIP entry CRC32 */
+    }
+    if (rc == 0 && rb && zip_rb_push(&rb->files, &rb->file_cnt, &rb->file_cap, entry_name) != 0) {
+        rc = -3;
+    }
+    if (rc != 0) {
+        (void)unlinkat(parent_dfd, base, 0);
+    }
+    close(parent_dfd);
+    return rc;
+}
+
+typedef struct {
+    uint64_t cd_off;
+    uint64_t cd_sz;
+    uint64_t cd_entries;
+} zip_eocd_info_t;
+
+static int zip_validate_eocd_candidate(int zfd, const uint8_t *eocd_rec,
+                                       uint64_t eocd_off, zip_eocd_info_t *out) {
+    uint16_t disk_no  = zip_le16(eocd_rec + 4U);
+    uint16_t cd_disk  = zip_le16(eocd_rec + 6U);
+    uint16_t ent_disk = zip_le16(eocd_rec + 8U);
+    uint16_t ent_tot  = zip_le16(eocd_rec + 10U);
+    uint32_t cd_sz32  = zip_le32(eocd_rec + 12U);
+    uint32_t cd_off32 = zip_le32(eocd_rec + 16U);
+
+    int need_z64 = (disk_no == 0xFFFFU || cd_disk == 0xFFFFU ||
+                    ent_disk == 0xFFFFU || ent_tot == 0xFFFFU ||
+                    cd_sz32 == 0xFFFFFFFFU || cd_off32 == 0xFFFFFFFFU);
+
+    uint64_t cd_off = 0ULL;
+    uint64_t cd_sz = 0ULL;
+    uint64_t cd_entries = 0ULL;
+
+    /* Classic EOCD whose Central Directory terminates directly at eocd_off:
+     * do not probe eocd_off - 20 for PK\x06\x07 (that region belongs to the CD itself,
+     * e.g. the last entry's comment may legally contain those bytes). */
+    if (!need_z64 && disk_no == 0U && cd_disk == 0U && ent_disk == ent_tot &&
+        (uint64_t)cd_off32 <= eocd_off &&
+        (uint64_t)cd_sz32 == eocd_off - (uint64_t)cd_off32) {
+        cd_off = (uint64_t)cd_off32;
+        cd_sz = (uint64_t)cd_sz32;
+        cd_entries = (uint64_t)ent_tot;
+        if (cd_entries == 0ULL) {
+            if (cd_off != 0ULL || cd_sz != 0ULL || eocd_off != 0ULL) return 0;
+            out->cd_off = 0ULL;
+            out->cd_sz = 0ULL;
+            out->cd_entries = 0ULL;
+            return 1;
+        }
+        if (cd_sz < 46ULL) return 0;
+        uint8_t sig4[4];
+        if (pread_exact_retry(zfd, sig4, sizeof(sig4), cd_off) != 0) return 0;
+        if (zip_le32(sig4) != 0x02014B50U) return 0;
+        out->cd_off = cd_off;
+        out->cd_sz = cd_sz;
+        out->cd_entries = cd_entries;
+        return 1;
+    }
+
+    /* Otherwise require a valid contiguous ZIP64 EOCD + Locator immediately before eocd_off,
+     * and enforce consistency with all non-sentinel classic EOCD fields. */
+    if (eocd_off < 20ULL) return 0;
+    uint64_t loc_off = eocd_off - 20ULL;
+    uint8_t loc[20];
+    if (pread_exact_retry(zfd, loc, sizeof(loc), loc_off) != 0) return 0;
+    if (zip_le32(loc) != 0x07064B50U) return 0;
+
+    uint32_t z64_disk = zip_le32(loc + 4U);
+    uint64_t z64_off = zip_le64(loc + 8U);
+    uint32_t tot_disks = zip_le32(loc + 16U);
+    if (z64_disk != 0U || tot_disks != 1U || z64_off > loc_off || loc_off - z64_off < 56ULL) {
+        return 0;
+    }
+    uint8_t z64[56];
+    if (pread_exact_retry(zfd, z64, sizeof(z64), z64_off) != 0) return 0;
+    if (zip_le32(z64) != 0x06064B50U) return 0;
+    uint64_t z64_rec_sz = zip_le64(z64 + 4U);
+    if (z64_rec_sz < 44ULL || z64_rec_sz != loc_off - z64_off - 12ULL) return 0;
+
+    uint32_t zdisk = zip_le32(z64 + 16U);
+    uint32_t zcd_disk = zip_le32(z64 + 20U);
+    uint64_t zent_disk = zip_le64(z64 + 24U);
+    uint64_t zent_tot = zip_le64(z64 + 32U);
+    uint64_t zcd_sz = zip_le64(z64 + 40U);
+    uint64_t zcd_off = zip_le64(z64 + 48U);
+    if (zdisk != 0U || zcd_disk != 0U || zent_disk != zent_tot) return 0;
+
+    if ((disk_no != 0U && disk_no != 0xFFFFU) ||
+        (cd_disk != 0U && cd_disk != 0xFFFFU) ||
+        (ent_disk != 0xFFFFU && (uint64_t)ent_disk != zent_disk) ||
+        (ent_tot != 0xFFFFU && (uint64_t)ent_tot != zent_tot) ||
+        (cd_sz32 != 0xFFFFFFFFU && (uint64_t)cd_sz32 != zcd_sz) ||
+        (cd_off32 != 0xFFFFFFFFU && (uint64_t)cd_off32 != zcd_off)) {
+        return 0;
+    }
+
+    if (zcd_off > z64_off || zcd_sz != z64_off - zcd_off) return 0;
+    if (zent_tot == 0ULL) {
+        if (zcd_off != 0ULL || zcd_sz != 0ULL) return 0;
+    } else {
+        if (zcd_sz < 46ULL) return 0;
+        uint8_t sig4[4];
+        if (pread_exact_retry(zfd, sig4, sizeof(sig4), zcd_off) != 0) return 0;
+        if (zip_le32(sig4) != 0x02014B50U) return 0;
+    }
+
+    out->cd_off = zcd_off;
+    out->cd_sz = zcd_sz;
+    out->cd_entries = zent_tot;
+    return 1;
+}
+
+/* Returns 1 if valid EOCD found, 0 if none matched, -1 on allocation/I/O error.
+ * Sets *out_saw_raw = 1 if at least one EOCD signature with matching comment length existed. */
+static int zip_find_eocd(int zfd, uint64_t file_size, zip_eocd_info_t *out, int *out_saw_raw) {
+    memset(out, 0, sizeof(*out));
+    if (out_saw_raw) *out_saw_raw = 0;
+    if (file_size < 22ULL) return 0;
+
+    size_t scan_len = (file_size < REC_ZIP_EOCD_MAX_SCAN)
+                          ? (size_t)file_size
+                          : (size_t)REC_ZIP_EOCD_MAX_SCAN;
+    uint64_t scan_base = file_size - (uint64_t)scan_len;
+    uint8_t *tail = (uint8_t *)malloc(scan_len);
+    if (!tail) return -1;
+    if (pread_exact_retry(zfd, tail, scan_len, scan_base) != 0) {
+        free(tail);
+        return -1;
+    }
+
+    int saw_raw = 0;
+    int found_valid = 0;
+    for (size_t i = scan_len - 22U;; --i) {
+        if (zip_le32(tail + i) == 0x06054B50U) {
+            uint16_t clen = zip_le16(tail + i + 20U);
+            if (i + 22U + (size_t)clen == scan_len) {
+                saw_raw = 1;
+                zip_eocd_info_t cand;
+                if (zip_validate_eocd_candidate(zfd, tail + i, scan_base + (uint64_t)i, &cand)) {
+                    *out = cand;
+                    found_valid = 1;
+                    break;
+                }
+            }
+        }
+        if (i == 0U) break;
+    }
+    free(tail);
+    if (out_saw_raw) *out_saw_raw = saw_raw;
+    return found_valid ? 1 : 0;
+}
+
+typedef struct {
+    char name[REC_ZIP_MAX_NAME_LEN];
+    uint16_t name_len;
+    uint16_t norm_len;
+    uint16_t method;
+    uint32_t crc;
+    uint64_t lhoff;
+    uint64_t data_off;
+    uint64_t span_end;
+    uint64_t comp_sz;
+    uint64_t uncomp_sz;
+    int is_dir;
+} zip_cd_parsed_t;
+
+typedef struct {
+    const zip_cd_parsed_t *ent;
+} zip_name_ref_t;
+
+typedef struct {
+    uint64_t start;
+    uint64_t end;
+} zip_span_ref_t;
+
+/* Path-component lexicographical order ('\0' < '/' < all other bytes) so a file
+ * named "sub" always immediately precedes any descendant "sub/..." even when
+ * sibling names like "sub-other" or "sub!1" (ASCII < '/') exist. */
+static int zip_cmp_name_ref(const void *va, const void *vb) {
+    const zip_cd_parsed_t *a = ((const zip_name_ref_t *)va)->ent;
+    const zip_cd_parsed_t *b = ((const zip_name_ref_t *)vb)->ent;
+    size_t na = (size_t)a->norm_len;
+    size_t nb = (size_t)b->norm_len;
+    size_t n = (na < nb) ? na : nb;
+    for (size_t i = 0U; i < n; ++i) {
+        unsigned char ca = (unsigned char)a->name[i];
+        unsigned char cb = (unsigned char)b->name[i];
+        if (ca != cb) {
+            int ra = (ca == '/') ? 1 : ((int)ca + 2);
+            int rb = (cb == '/') ? 1 : ((int)cb + 2);
+            return (ra < rb) ? -1 : 1;
+        }
+    }
+    if (na != nb) return (na < nb) ? -1 : 1;
+    if (a->is_dir != b->is_dir) return a->is_dir ? -1 : 1;
+    return 0;
+}
+
+static int zip_cmp_span_ref(const void *va, const void *vb) {
+    const zip_span_ref_t *a = (const zip_span_ref_t *)va;
+    const zip_span_ref_t *b = (const zip_span_ref_t *)vb;
+    if (a->start != b->start) return (a->start < b->start) ? -1 : 1;
+    if (a->end != b->end) return (a->end < b->end) ? -1 : 1;
+    return 0;
+}
+
+static int zip_check_entries_unique_and_disjoint(const zip_cd_parsed_t *items, size_t count,
+                                                 int check_spans) {
+    if (count < 2U) return 0;
+    zip_name_ref_t *nrefs = (zip_name_ref_t *)malloc(count * sizeof(*nrefs));
+    if (!nrefs) return -3;
+    for (size_t i = 0U; i < count; ++i) nrefs[i].ent = &items[i];
+    qsort(nrefs, count, sizeof(*nrefs), zip_cmp_name_ref);
+
+    int rc = 0;
+    for (size_t i = 1U; i < count; ++i) {
+        const zip_cd_parsed_t *prev = nrefs[i - 1U].ent;
+        const zip_cd_parsed_t *cur = nrefs[i].ent;
+        if (prev->norm_len == cur->norm_len &&
+            memcmp(prev->name, cur->name, prev->norm_len) == 0) {
+            if (!(prev->is_dir && cur->is_dir)) {
+                rc = -8; /* Duplicate file name or file/directory collision */
+                break;
+            }
+        } else if (!prev->is_dir && cur->norm_len > prev->norm_len &&
+                   cur->name[prev->norm_len] == '/' &&
+                   memcmp(prev->name, cur->name, prev->norm_len) == 0) {
+            rc = -8; /* File entry collides with ancestor directory of another entry */
+            break;
+        }
+    }
+    free(nrefs);
+    if (rc != 0 || !check_spans) return rc;
+
+    zip_span_ref_t *srefs = (zip_span_ref_t *)malloc(count * sizeof(*srefs));
+    if (!srefs) return -3;
+    for (size_t i = 0U; i < count; ++i) {
+        srefs[i].start = items[i].lhoff;
+        srefs[i].end = items[i].span_end;
+    }
+    qsort(srefs, count, sizeof(*srefs), zip_cmp_span_ref);
+    for (size_t i = 1U; i < count; ++i) {
+        if (srefs[i].start < srefs[i - 1U].end) {
+            rc = -7; /* Overlapping local entries (Fifield zip-bomb / ambiguous archive) */
+            break;
+        }
+    }
+    free(srefs);
+    return rc;
+}
+
+static int zip_check_data_descriptor(int zfd, uint64_t dd_off, uint64_t cd_off,
+                                     uint32_t cd_crc, uint64_t comp_sz, uint64_t uncomp_sz,
+                                     int lfh_has_z64, int cd_has_z64, uint16_t lfh_ver,
+                                     uint64_t *out_dd_len) {
+    if (dd_off > cd_off || cd_off - dd_off < 12ULL) return -1;
+    uint64_t avail = cd_off - dd_off;
+    size_t to_read = (avail < 24ULL) ? (size_t)avail : 24U;
+    uint8_t dd[24];
+    if (pread_exact_retry(zfd, dd, to_read, dd_off) != 0) return -1;
+
+    int allow_z64 = (lfh_has_z64 || cd_has_z64 || lfh_ver >= 45U ||
+                     comp_sz >= 0xFFFFFFFFULL || uncomp_sz >= 0xFFFFFFFFULL);
+    int allow_32 = (!lfh_has_z64 && comp_sz < 0xFFFFFFFFULL && uncomp_sz < 0xFFFFFFFFULL);
+
+    if (allow_z64 && to_read >= 24U && zip_le32(dd) == 0x08074B50U &&
+        zip_le32(dd + 4U) == cd_crc && zip_le64(dd + 8U) == comp_sz &&
+        zip_le64(dd + 16U) == uncomp_sz) {
+        *out_dd_len = 24ULL;
+        return 0;
+    }
+    if (allow_32 && to_read >= 16U && zip_le32(dd) == 0x08074B50U &&
+        zip_le32(dd + 4U) == cd_crc && (uint64_t)zip_le32(dd + 8U) == comp_sz &&
+        (uint64_t)zip_le32(dd + 12U) == uncomp_sz) {
+        *out_dd_len = 16ULL;
+        return 0;
+    }
+    if (allow_z64 && to_read >= 20U && zip_le32(dd) == cd_crc &&
+        zip_le64(dd + 4U) == comp_sz && zip_le64(dd + 12U) == uncomp_sz) {
+        *out_dd_len = 20ULL;
+        return 0;
+    }
+    if (allow_32 && to_read >= 12U && zip_le32(dd) == cd_crc &&
+        (uint64_t)zip_le32(dd + 4U) == comp_sz && (uint64_t)zip_le32(dd + 8U) == uncomp_sz) {
+        *out_dd_len = 12ULL;
+        return 0;
+    }
+    return -1;
+}
+
+static int zip_parse_and_check_cd_entry(int zfd, uint64_t file_size, uint64_t cd_off,
+                                        uint64_t cd_end, uint64_t *io_cd_pos,
+                                        zip_cd_parsed_t *out) {
+    memset(out, 0, sizeof(*out));
+    uint64_t cpos = *io_cd_pos;
+    if (cpos > cd_end || cd_end - cpos < 46ULL) return -4;
+
+    uint8_t cdh[46];
+    if (pread_exact_retry(zfd, cdh, sizeof(cdh), cpos) != 0) return -4;
+    if (zip_le32(cdh) != 0x02014B50U) return -4;
+
+    uint16_t cd_gpbf   = zip_le16(cdh + 8U);
+    uint16_t cd_method = zip_le16(cdh + 10U);
+    uint32_t cd_crc    = zip_le32(cdh + 16U);
+    uint32_t cd_comp32 = zip_le32(cdh + 20U);
+    uint32_t cd_unc32  = zip_le32(cdh + 24U);
+    uint16_t name_len  = zip_le16(cdh + 28U);
+    uint16_t ext_len   = zip_le16(cdh + 30U);
+    uint16_t cmt_len   = zip_le16(cdh + 32U);
+    uint16_t disk16    = zip_le16(cdh + 34U);
+    uint32_t ext_attr  = zip_le32(cdh + 38U);
+    uint32_t lhoff32   = zip_le32(cdh + 42U);
+
+    uint64_t rec_tail = (uint64_t)name_len + (uint64_t)ext_len + (uint64_t)cmt_len;
+    if (rec_tail > cd_end - (cpos + 46ULL)) return -4;
+    if (name_len == 0U || name_len >= REC_ZIP_MAX_NAME_LEN) return -8;
+
+    if (pread_exact_retry(zfd, (uint8_t *)out->name, name_len, cpos + 46ULL) != 0) return -4;
+    out->name[name_len] = '\0';
+    out->name_len = name_len;
+
+    int is_dir = 0;
+    if (zip_validate_entry_path(out->name, name_len, &is_dir) != 0) return -8;
+    out->norm_len = (out->name[name_len - 1U] == '/') ? (uint16_t)(name_len - 1U) : name_len;
+
+    /* Reject encrypted entries (traditional, strong, or central-dir masking) */
+    if ((cd_gpbf & 0x2041U) != 0U) return -6;
+    if (cd_method != 0U && cd_method != 8U) return -2;
+
+    /* Unconditionally reject symlinks & special files (FIFO/CHR/BLK/SOCK) regardless of host_os */
+    uint16_t unix_mode = (uint16_t)((ext_attr >> 16U) & 0xFFFFU);
+    uint16_t ftype = (uint16_t)(unix_mode & 0xF000U);
+    if (ftype != 0U && ftype != 0x8000U && ftype != 0x4000U) {
+        return -8;
+    }
+    if (is_dir && ftype == 0x8000U) return -8;
+    if (ftype == 0x4000U) is_dir = 1;
+
+    uint64_t comp_sz = (uint64_t)cd_comp32;
+    uint64_t uncomp_sz = (uint64_t)cd_unc32;
+    uint64_t lhoff = (uint64_t)lhoff32;
+    uint32_t disk_no = (uint32_t)disk16;
+    int cd_has_z64 = 0;
+    if (cd_comp32 == 0xFFFFFFFFU || cd_unc32 == 0xFFFFFFFFU ||
+        lhoff32 == 0xFFFFFFFFU || disk16 == 0xFFFFU) {
+        if (parse_zip64_extra_ex(zfd, cpos + 46ULL + (uint64_t)name_len, ext_len,
+                                 file_size, 0, cd_unc32, cd_comp32, lhoff32, disk16,
+                                 &uncomp_sz, &comp_sz, &lhoff, &disk_no) != 0) {
+            return -6;
+        }
+        cd_has_z64 = 1;
+    }
+    if (disk_no != 0U) return -6;
+    if (cd_method == 0U && uncomp_sz != comp_sz) return -6;
+    if (is_dir && uncomp_sz != 0ULL) return -8;
+
+    /* Cross-validate corresponding Local File Header */
+    if (lhoff > cd_off || cd_off - lhoff < 30ULL) return -4;
+    uint8_t lfh[30];
+    if (pread_exact_retry(zfd, lfh, sizeof(lfh), lhoff) != 0) return -4;
+    if (zip_le32(lfh) != 0x04034B50U) return -4;
+
+    uint16_t lfh_ver    = zip_le16(lfh + 4U);
+    uint16_t lfh_gpbf   = zip_le16(lfh + 6U);
+    uint16_t lfh_method = zip_le16(lfh + 8U);
+    uint32_t lfh_crc    = zip_le32(lfh + 14U);
+    uint32_t lfh_comp32 = zip_le32(lfh + 18U);
+    uint32_t lfh_unc32  = zip_le32(lfh + 22U);
+    uint16_t lfh_nlen   = zip_le16(lfh + 26U);
+    uint16_t lfh_elen   = zip_le16(lfh + 28U);
+
+    if ((lfh_gpbf & 0x2041U) != 0U) return -6;
+    if ((lfh_gpbf & 0x0008U) != (cd_gpbf & 0x0008U)) return -6;
+    if (lfh_method != cd_method || lfh_nlen != name_len) return -6;
+
+    uint64_t lfh_hdr_tail = (uint64_t)lfh_nlen + (uint64_t)lfh_elen;
+    if (lfh_hdr_tail > cd_off - (lhoff + 30ULL)) return -4;
+
+    char lfh_name[REC_ZIP_MAX_NAME_LEN];
+    if (pread_exact_retry(zfd, (uint8_t *)lfh_name, lfh_nlen, lhoff + 30ULL) != 0) return -4;
+    if (memcmp(lfh_name, out->name, name_len) != 0) return -6;
+
+    uint64_t lfh_comp_sz = (uint64_t)lfh_comp32;
+    uint64_t lfh_unc_sz = (uint64_t)lfh_unc32;
+    int lfh_has_z64 = 0;
+    if (lfh_comp32 == 0xFFFFFFFFU || lfh_unc32 == 0xFFFFFFFFU) {
+        if (parse_zip64_extra_ex(zfd, lhoff + 30ULL + (uint64_t)lfh_nlen, lfh_elen,
+                                 file_size, 1, lfh_unc32, lfh_comp32, 0U, 0U,
+                                 &lfh_unc_sz, &lfh_comp_sz, NULL, NULL) != 0) {
+            return -6;
+        }
+        lfh_has_z64 = 1;
+    }
+    if ((lfh_gpbf & 0x0008U) == 0U) {
+        if (lfh_crc != cd_crc || lfh_comp_sz != comp_sz || lfh_unc_sz != uncomp_sz) {
+            return -6;
+        }
+    } else {
+        if ((lfh_crc != 0U && lfh_crc != cd_crc) ||
+            (lfh_comp_sz != 0ULL && lfh_comp_sz != comp_sz) ||
+            (lfh_unc_sz != 0ULL && lfh_unc_sz != uncomp_sz)) {
+            return -6;
+        }
+    }
+
+    uint64_t data_off = lhoff + 30ULL + lfh_hdr_tail;
+    if (comp_sz > cd_off - data_off) return -4;
+
+    uint64_t dd_len = 0ULL;
+    if ((lfh_gpbf & 0x0008U) != 0U) {
+        if (zip_check_data_descriptor(zfd, data_off + comp_sz, cd_off,
+                                      cd_crc, comp_sz, uncomp_sz,
+                                      lfh_has_z64, cd_has_z64, lfh_ver,
+                                      &dd_len) != 0) {
+            return -6;
+        }
+    }
+
+    if (is_dir) {
+        int drc = zip_verify_empty_dir_stream(zfd, cd_method, cd_crc,
+                                              data_off, comp_sz, uncomp_sz);
+        if (drc != 0) return drc;
+    }
+
+    out->method = cd_method;
+    out->crc = cd_crc;
+    out->lhoff = lhoff;
+    out->data_off = data_off;
+    out->span_end = data_off + comp_sz + dd_len;
+    out->comp_sz = comp_sz;
+    out->uncomp_sz = uncomp_sz;
+    out->is_dir = is_dir;
+    *io_cd_pos = cpos + 46ULL + rec_tail;
+    return 0;
+}
+
+int rec_storage_extract_zip_fd_ex(int zfd, const char *dest_dir,
+                                  uint64_t max_file_bytes,
+                                  uint64_t max_total_bytes,
+                                  uint32_t max_entries,
+                                  int *out_has_uniohos_mod,
+                                  int *out_has_update_binary,
+                                  char *out_sota_entry, size_t sota_cap) {
+    if (out_has_uniohos_mod) *out_has_uniohos_mod = 0;
+    if (out_has_update_binary) *out_has_update_binary = 0;
+    if (out_sota_entry && sota_cap > 0U) out_sota_entry[0] = '\0';
+    if (zfd < 0 || !dest_dir || !dest_dir[0]) return -1;
+
+    if (max_file_bytes == 0ULL) max_file_bytes = REC_ZIP_DEFAULT_MAX_FILE_BYTES;
+    if (max_total_bytes == 0ULL) max_total_bytes = REC_ZIP_DEFAULT_MAX_TOTAL_BYTES;
+    if (max_entries == 0U) max_entries = REC_ZIP_DEFAULT_MAX_ENTRIES;
+
+    struct stat zst;
+    if (fstat(zfd, &zst) != 0 || !S_ISREG(zst.st_mode) || zst.st_size < 22) {
+        return -4;
+    }
+    uint64_t file_size = (uint64_t)zst.st_size;
+    size_t dest_len = strlen(dest_dir);
+
+    (void)posix_fadvise(zfd, 0, 0, POSIX_FADV_SEQUENTIAL);
+    int root_dfd = open(dest_dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (root_dfd < 0) return -3;
+
+    zip_eocd_info_t eocd;
+    int saw_raw_eocd = 0;
+    int eocd_rc = zip_find_eocd(zfd, file_size, &eocd, &saw_raw_eocd);
+    if (eocd_rc < 0) {
+        close(root_dfd);
+        return -6;
+    }
+
+    size_t buf_sz = 0U;
+    uint8_t *buf = alloc_storage_io_buf(&buf_sz);
+    if (!buf) {
+        close(root_dfd);
+        return -3;
+    }
+
+    int found_mod = 0;
+    int found_ub = 0;
+    char found_sota[512] = {0};
+    uint32_t extracted = 0U;
+    uint64_t total_extracted = 0ULL;
+    zip_cd_parsed_t *items = NULL;
+    size_t item_cnt = 0U;
+    int rc = 0;
+
+    if (eocd_rc == 1) {
+        if (eocd.cd_entries == 0ULL) {
+            rc = -1;
+        } else if (eocd.cd_entries > (uint64_t)max_entries) {
+            rc = -7;
+        } else if (eocd.cd_entries > eocd.cd_sz / 46ULL) {
+            rc = -4;
+        } else {
+            item_cnt = (size_t)eocd.cd_entries;
+            items = (zip_cd_parsed_t *)calloc(item_cnt, sizeof(*items));
+            if (!items) {
+                rc = -3;
+            } else {
+                uint64_t cd_end = eocd.cd_off + eocd.cd_sz;
+                uint64_t cpos = eocd.cd_off;
+                uint64_t declared_total = 0ULL;
+                /* Pass 1: validate ALL CD/LFH headers, Data Descriptors, paths, sizes & limits */
+                for (size_t i = 0U; i < item_cnt; ++i) {
+                    rc = zip_parse_and_check_cd_entry(zfd, file_size, eocd.cd_off, cd_end,
+                                                      &cpos, &items[i]);
+                    if (rc != 0) break;
+                    if (!items[i].is_dir) {
+                        if (dest_len + 1U + (size_t)items[i].name_len >= 512U) {
+                            rc = -6;
+                            break;
+                        }
+                        if (items[i].name_len > 5U &&
+                            strcmp(items[i].name + items[i].name_len - 5U, ".sota") == 0 &&
+                            out_sota_entry && sota_cap > 0U &&
+                            dest_len + 1U + (size_t)items[i].name_len >= sota_cap) {
+                            rc = -6;
+                            break;
+                        }
+                        if (items[i].uncomp_sz > max_file_bytes ||
+                            items[i].uncomp_sz > max_total_bytes - declared_total) {
+                            rc = -7;
+                            break;
+                        }
+                        declared_total += items[i].uncomp_sz;
+                    }
+                }
+                if (rc == 0 && cpos != cd_end) {
+                    rc = -4;
+                }
+                if (rc == 0) {
+                    rc = zip_check_entries_unique_and_disjoint(items, item_cnt, 1);
+                }
+            }
+        }
+    } else {
+        /* Legacy headerless local-entry-only STORED (method=0) ZIP stream (no EOCD):
+         * 2-pass validated, must end EXACTLY at EOF with zero truncated headers, zero
+         * Central Directory remnants, zero bit-3 descriptors, and no method=8 streams
+         * (real deflated ZIPs always carry a Central Directory + EOCD). */
+        uint64_t pos = 0ULL;
+        uint64_t declared_total = 0ULL;
+        size_t item_cap = 0U;
+        while (pos < file_size) {
+            if (file_size - pos < 30ULL) { rc = -4; break; }
+            uint8_t lfh[30];
+            if (pread_exact_retry(zfd, lfh, sizeof(lfh), pos) != 0) { rc = -4; break; }
+            if (zip_le32(lfh) != 0x04034B50U) { rc = -4; break; }
+
+            if (item_cnt >= (size_t)max_entries) { rc = -7; break; }
+
+            uint16_t gpbf     = zip_le16(lfh + 6U);
+            uint16_t method   = zip_le16(lfh + 8U);
+            uint32_t crc_exp  = zip_le32(lfh + 14U);
+            uint32_t comp32   = zip_le32(lfh + 18U);
+            uint32_t uncomp32 = zip_le32(lfh + 22U);
+            uint16_t name_len = zip_le16(lfh + 26U);
+            uint16_t ext_len  = zip_le16(lfh + 28U);
+
+            if ((gpbf & 0x2049U) != 0U) { rc = -6; break; }
+            if (method != 0U) { rc = -2; break; }
+            if (name_len == 0U || name_len >= REC_ZIP_MAX_NAME_LEN) { rc = -8; break; }
+            uint64_t hdr_tail = (uint64_t)name_len + (uint64_t)ext_len;
+            if (hdr_tail > file_size - (pos + 30ULL)) { rc = -4; break; }
+
+            zip_cd_parsed_t ent;
+            memset(&ent, 0, sizeof(ent));
+            if (pread_exact_retry(zfd, (uint8_t *)ent.name, name_len, pos + 30ULL) != 0) {
+                rc = -4;
+                break;
+            }
+            ent.name[name_len] = '\0';
+            ent.name_len = name_len;
+
+            int is_dir = 0;
+            if (zip_validate_entry_path(ent.name, name_len, &is_dir) != 0) {
+                rc = -8;
+                break;
+            }
+            ent.norm_len = (ent.name[name_len - 1U] == '/') ? (uint16_t)(name_len - 1U) : name_len;
+
+            uint64_t comp_sz = (uint64_t)comp32;
+            uint64_t uncomp_sz = (uint64_t)uncomp32;
+            if (comp32 == 0xFFFFFFFFU || uncomp32 == 0xFFFFFFFFU) {
+                if (parse_zip64_extra_ex(zfd, pos + 30ULL + (uint64_t)name_len, ext_len,
+                                         file_size, 1, uncomp32, comp32, 0U, 0U,
+                                         &uncomp_sz, &comp_sz, NULL, NULL) != 0) {
+                    rc = -6;
+                    break;
+                }
+            }
+            if (uncomp_sz != comp_sz) { rc = -6; break; }
+
+            uint64_t data_off = pos + 30ULL + hdr_tail;
+            if (comp_sz > file_size - data_off) { rc = -4; break; }
+
+            if (is_dir) {
+                if (uncomp_sz != 0ULL || comp_sz != 0ULL || crc_exp != 0U) {
+                    rc = (crc_exp != 0U) ? -5 : -8;
+                    break;
+                }
+            } else {
+                if (dest_len + 1U + (size_t)name_len >= 512U) { rc = -6; break; }
+                if (name_len > 5U && strcmp(ent.name + name_len - 5U, ".sota") == 0 &&
+                    out_sota_entry && sota_cap > 0U &&
+                    dest_len + 1U + (size_t)name_len >= sota_cap) {
+                    rc = -6;
+                    break;
+                }
+                if (uncomp_sz > max_file_bytes || uncomp_sz > max_total_bytes - declared_total) {
+                    rc = -7;
+                    break;
+                }
+                declared_total += uncomp_sz;
+            }
+
+            ent.method = method;
+            ent.crc = crc_exp;
+            ent.lhoff = pos;
+            ent.data_off = data_off;
+            ent.span_end = data_off + comp_sz;
+            ent.comp_sz = comp_sz;
+            ent.uncomp_sz = uncomp_sz;
+            ent.is_dir = is_dir;
+            pos = data_off + comp_sz;
+
+            if (item_cnt == item_cap) {
+                size_t ncap = (item_cap == 0U) ? 8U : (item_cap * 2U);
+                if (ncap < item_cap || ncap > SIZE_MAX / sizeof(*items)) { rc = -3; break; }
+                zip_cd_parsed_t *ni = (zip_cd_parsed_t *)realloc(items, ncap * sizeof(*items));
+                if (!ni) { rc = -3; break; }
+                items = ni;
+                item_cap = ncap;
+            }
+            items[item_cnt++] = ent;
+        }
+        if (rc == 0 && pos != file_size) rc = -4;
+        if (rc == 0) {
+            rc = zip_check_entries_unique_and_disjoint(items, item_cnt, 0);
+        }
+        if (rc != 0 && saw_raw_eocd) {
+            rc = -6; /* Malformed EOCD/ZIP64 EOCD rejected fail-closed */
+        }
+    }
+
+    /* Pass 2: extract validated entries with atomic rollback of all created files/dirs on failure */
+    zip_rollback_t rb;
+    memset(&rb, 0, sizeof(rb));
+    for (size_t i = 0U; rc == 0 && i < item_cnt; ++i) {
+        const zip_cd_parsed_t *ent = &items[i];
+        if (ent->is_dir) {
+            if (zip_walk_dirs_nofollow(root_dfd, ent->name, 1, &rb, NULL, 0U) != 0) {
+                rc = -8;
+                break;
+            }
+            continue;
+        }
+        if (ent->uncomp_sz > max_file_bytes ||
+            ent->uncomp_sz > max_total_bytes - total_extracted) {
+            rc = -7;
+            break;
+        }
+        char out_path[512];
+        rc = zip_extract_file_entry(zfd, root_dfd, dest_dir, ent->name,
+                                    ent->method, ent->data_off, ent->comp_sz,
+                                    ent->uncomp_sz, ent->crc, buf, buf_sz, &rb,
+                                    out_path, sizeof(out_path));
+        if (rc != 0) break;
+        total_extracted += ent->uncomp_sz;
+        if (strcmp(ent->name, "uniohos-module/install.sh") == 0) found_mod = 1;
+        if (strcmp(ent->name, "META-INF/com/google/android/update-binary") == 0) found_ub = 1;
+        if (ent->name_len > 5U && strcmp(ent->name + ent->name_len - 5U, ".sota") == 0) {
+            snprintf(found_sota, sizeof(found_sota), "%s", out_path);
         }
         extracted++;
     }
+
+    if (rc == 0 && extracted == 0U) {
+        rc = -1;
+    }
+    zip_rb_cleanup(root_dfd, &rb, rc != 0);
+    free(items);
     free(buf);
-    return extracted > 0 ? 0 : -1;
+    close(root_dfd);
+    if (rc != 0) return rc;
+    if (out_has_uniohos_mod) *out_has_uniohos_mod = found_mod;
+    if (out_has_update_binary) *out_has_update_binary = found_ub;
+    if (out_sota_entry && sota_cap > 0U && found_sota[0] != '\0') {
+        size_t slen = strlen(found_sota);
+        if (slen >= sota_cap) return -6;
+        memcpy(out_sota_entry, found_sota, slen + 1U);
+    }
+    return 0;
+}
+
+static int extract_zip_entries(int zfd, const char *dest_dir,
+                               uint64_t max_total_bytes,
+                               int *out_has_uniohos_mod,
+                               int *out_has_update_binary,
+                               char *out_sota_entry, size_t sota_cap) {
+    return rec_storage_extract_zip_fd_ex(zfd, dest_dir,
+                                         REC_ZIP_DEFAULT_MAX_FILE_BYTES,
+                                         max_total_bytes,
+                                         REC_ZIP_DEFAULT_MAX_ENTRIES,
+                                         out_has_uniohos_mod,
+                                         out_has_update_binary,
+                                         out_sota_entry, sota_cap);
 }
 
 static int run_installer_script(const char *script_path, const char *arg1,
@@ -1646,7 +3684,10 @@ int rec_storage_install_zip_package(const char *pkg_path,
     if (!pkg_path || !pkg_path[0]) return -1;
     int fd = open(pkg_path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) {
-        if (status_out && status_cap) snprintf(status_out, status_cap, "无法读取刷机包: %s", pkg_path);
+        if (status_out && status_cap) {
+            snprintf(status_out, status_cap,
+                     rec_tr(rec_i18n_get_active_lang(), REC_STR_STG_ZIP_READ_FAIL_FMT), pkg_path);
+        }
         return -2;
     }
 
@@ -1666,9 +3707,11 @@ int rec_storage_install_zip_package(const char *pkg_path,
             (by_name_dir && by_name_dir[0]) ? by_name_dir : "/",
             NULL, 0, NULL, NULL, &sum, err, sizeof(err));
         if (rc == 0 && status_out && status_cap) {
-            snprintf(status_out, status_cap, "已完成升级包刷入 (%u 个目标分区)", sum.num_targets);
+            snprintf(status_out, status_cap,
+                     rec_tr(rec_i18n_get_active_lang(), REC_STR_STG_ZIP_OTA_DONE_FMT), sum.num_targets);
         } else if (rc != 0 && status_out && status_cap) {
-            snprintf(status_out, status_cap, "升级包校验拦截: %s", err);
+            snprintf(status_out, status_cap,
+                     rec_tr(rec_i18n_get_active_lang(), REC_STR_STG_ZIP_OTA_FAIL_FMT), err);
         }
         return rc;
     }
@@ -1676,33 +3719,52 @@ int rec_storage_install_zip_package(const char *pkg_path,
     /* Case 2: Standard `.zip` archive (`PK\x03\x04`) */
     if (magic[0] == 'P' && magic[1] == 'K' && magic[2] == 0x03 && magic[3] == 0x04) {
         const char *stage_base = NULL;
+        uint64_t total_cap = REC_ZIP_DEFAULT_MAX_TOTAL_BYTES;
         if (module_stage_root && module_stage_root[0]) {
             stage_base = module_stage_root;
         } else if (is_data_rw_mounted_with_space(128ULL * 1024ULL * 1024ULL)) {
+            uint64_t data_free = query_path_free_bytes("/data");
+            if (data_free > 16ULL * 1024ULL * 1024ULL &&
+                (data_free - 16ULL * 1024ULL * 1024ULL) < total_cap) {
+                total_cap = data_free - 16ULL * 1024ULL * 1024ULL;
+            }
             stage_base = "/data/cache/recovery/rec_zip_stage";
         } else {
             struct stat zst;
             uint64_t need_bytes = (fstat(fd, &zst) == 0 && zst.st_size > 0)
                                       ? ((uint64_t)zst.st_size + 8ULL * 1024ULL * 1024ULL)
                                       : (16ULL * 1024ULL * 1024ULL);
-            if (query_path_free_bytes("/tmp") < need_bytes) {
+            uint64_t tmp_free = query_path_free_bytes("/tmp");
+            if (tmp_free < need_bytes) {
                 close(fd);
                 if (status_out && status_cap) {
-                    snprintf(status_out, status_cap, "临时分区空间不足，请先挂载 /data 后重试");
+                    snprintf(status_out, status_cap, "%s",
+                             rec_tr(rec_i18n_get_active_lang(), REC_STR_STG_ZIP_NO_SPACE));
                 }
                 return -3;
             }
+            if (tmp_free > 8ULL * 1024ULL * 1024ULL &&
+                (tmp_free - 8ULL * 1024ULL * 1024ULL) < total_cap) {
+                total_cap = tmp_free - 8ULL * 1024ULL * 1024ULL;
+            }
             stage_base = "/tmp/rec_zip_stage";
         }
-        (void)mkdir_p_local(stage_base, 0755);
+        if (mkdir_p_local(stage_base, 0755) != 0) {
+            close(fd);
+            return -3;
+        }
 
         int has_mod = 0, has_ub = 0;
         char inner_sota[512] = {0};
-        int xrc = extract_zip_entries_stored(fd, stage_base, &has_mod, &has_ub,
-                                             inner_sota, sizeof(inner_sota));
+        int xrc = extract_zip_entries(fd, stage_base, total_cap,
+                                      &has_mod, &has_ub,
+                                      inner_sota, sizeof(inner_sota));
         close(fd);
         if (xrc < 0) {
-            if (status_out && status_cap) snprintf(status_out, status_cap, "ZIP 包解压或 CRC 校验失败 (%d)", xrc);
+            if (status_out && status_cap) {
+                snprintf(status_out, status_cap,
+                         rec_tr(rec_i18n_get_active_lang(), REC_STR_STG_ZIP_BAD_CRC_FMT), xrc);
+            }
             return -3;
         }
 
@@ -1727,11 +3789,15 @@ int rec_storage_install_zip_package(const char *pkg_path,
             snprintf(sh_p, sizeof(sh_p), "%s/install.sh", mod_dir);
             (void)chmod(sh_p, 0755);
             if (run_installer_script(sh_p, pkg_path, NULL, NULL, mod_dir) != 0) {
-                if (status_out && status_cap) snprintf(status_out, status_cap, "UniOHOS 模块 install.sh 执行失败");
+                if (status_out && status_cap) {
+                    snprintf(status_out, status_cap, "%s",
+                             rec_tr(rec_i18n_get_active_lang(), REC_STR_STG_ZIP_MOD_FAIL));
+                }
                 return -5;
             }
             if (status_out && status_cap) {
-                snprintf(status_out, status_cap, "已成功刷入 UniOHOS 模块包");
+                snprintf(status_out, status_cap, "%s",
+                         rec_tr(rec_i18n_get_active_lang(), REC_STR_STG_ZIP_MOD_DONE));
             }
             return 0;
         }
@@ -1741,29 +3807,49 @@ int rec_storage_install_zip_package(const char *pkg_path,
             snprintf(ub_p, sizeof(ub_p), "%s/META-INF/com/google/android/update-binary", stage_base);
             (void)chmod(ub_p, 0755);
             if (run_installer_script(ub_p, "3", "1", pkg_path, stage_base) != 0) {
-                if (status_out && status_cap) snprintf(status_out, status_cap, "update-binary 脚本执行失败");
+                if (status_out && status_cap) {
+                    snprintf(status_out, status_cap, "%s",
+                             rec_tr(rec_i18n_get_active_lang(), REC_STR_STG_ZIP_SCRIPT_FAIL));
+                }
                 return -6;
             }
             if (status_out && status_cap) {
-                snprintf(status_out, status_cap, "已成功刷入 ZIP 刷机包 (update-binary)");
+                snprintf(status_out, status_cap, "%s",
+                         rec_tr(rec_i18n_get_active_lang(), REC_STR_STG_ZIP_DONE));
             }
             return 0;
         }
 
         if (inner_sota[0]) {
+            /* Guard against recursive nested-ZIP payloads masquerading as `.sota` */
+            uint8_t smagic[4] = {0};
+            int sfd = open(inner_sota, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+            ssize_t sr = (sfd >= 0) ? pread(sfd, smagic, sizeof(smagic), 0) : -1;
+            if (sfd >= 0) close(sfd);
+            if (sr != 4 || memcmp(smagic, DSOT_MAGIC, 4U) != 0) {
+                if (status_out && status_cap) {
+                    snprintf(status_out, status_cap, "%s",
+                             rec_tr(rec_i18n_get_active_lang(), REC_STR_STG_ZIP_UNSUPPORTED));
+                }
+                return -8;
+            }
             return rec_storage_install_zip_package(inner_sota, pub_der_path, verify_signature,
                                                    by_name_dir, module_stage_root,
                                                    status_out, status_cap);
         }
 
         if (status_out && status_cap) {
-            snprintf(status_out, status_cap, "ZIP 包内未发现 install.sh、update-binary 或升级载荷");
+            snprintf(status_out, status_cap, "%s",
+                     rec_tr(rec_i18n_get_active_lang(), REC_STR_STG_ZIP_NO_PAYLOAD));
         }
         return -7;
     }
 
     close(fd);
-    if (status_out && status_cap) snprintf(status_out, status_cap, "不支持的刷机包格式");
+    if (status_out && status_cap) {
+        snprintf(status_out, status_cap, "%s",
+                 rec_tr(rec_i18n_get_active_lang(), REC_STR_STG_ZIP_UNSUPPORTED));
+    }
     return -8;
 }
 
@@ -1997,7 +4083,7 @@ int rec_storage_read_log_tail(const char *path, int is_dir,
     if (!is_dir) {
         int n = read_single_file_tail(path, out_buf, out_cap);
         if (n <= 0) {
-            snprintf(out_buf, out_cap, "(当前日志文件为空或尚未生成: %s)\n", path);
+            snprintf(out_buf, out_cap, "%s\n", rec_tr(rec_i18n_get_active_lang(), REC_STR_LOG_EMPTY));
             return 0;
         }
         return n;
@@ -2005,7 +4091,7 @@ int rec_storage_read_log_tail(const char *path, int is_dir,
 
     DIR *d = opendir(path);
     if (!d) {
-        snprintf(out_buf, out_cap, "(无法打开 pstore 目录: %s)\n", path);
+        snprintf(out_buf, out_cap, "%s\n", rec_tr(rec_i18n_get_active_lang(), REC_STR_LOG_EMPTY_CRASH));
         return 0;
     }
 
@@ -2021,12 +4107,12 @@ int rec_storage_read_log_tail(const char *path, int is_dir,
     closedir(d);
 
     if (!best_file[0]) {
-        snprintf(out_buf, out_cap, "(pstore 目录无历史崩溃记录，上次关机或重启状态正常)\n");
+        snprintf(out_buf, out_cap, "%s\n", rec_tr(rec_i18n_get_active_lang(), REC_STR_LOG_EMPTY_CRASH));
         return 0;
     }
     int n = read_single_file_tail(best_file, out_buf, out_cap);
     if (n <= 0) {
-        snprintf(out_buf, out_cap, "(pstore 记录为空: %s)\n", best_file);
+        snprintf(out_buf, out_cap, "%s\n", rec_tr(rec_i18n_get_active_lang(), REC_STR_LOG_EMPTY_CRASH));
         return 0;
     }
     return n;
@@ -2112,7 +4198,7 @@ int rec_storage_read_dmesg_tail(const char *dmesg_override_path,
         }
     }
 
-    snprintf(out_buf, out_cap, "(当前环境无可读 dmesg 内核缓冲或受限于宿主 kptr/dmesg_restrict)\n");
+    snprintf(out_buf, out_cap, "%s\n", rec_tr(rec_i18n_get_active_lang(), REC_STR_LOG_EMPTY_KERNEL));
     return 0;
 }
 

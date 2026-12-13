@@ -5,7 +5,8 @@
  * Wire constants verified against Xiaomi 15S Pro (`dijun`) OS4 / HarmonyOS `super`:
  *   - LP_METADATA_GEOMETRY_MAGIC = 0x616c4467 (at 0x1000 & backup 0x2000)
  *   - LP_METADATA_HEADER_MAGIC   = 0x414c5030 (at 0x3000 + slot * max_size)
- *   - Ironclad Slot Guard: strictly blocks mutating any `*_a` logical partition.
+ *   - Dual-Slot Partition Guard: permits legal `*_a` and `*_b` dynamic partitions
+ *     while strictly blocking L2 bootchain, GPT, calibration, and `boot_logo`.
  */
 #ifndef UNIOHOS_REC_LIBLP_H
 #define UNIOHOS_REC_LIBLP_H
@@ -19,14 +20,23 @@
 #define LP_METADATA_GEOMETRY_MAGIC  0x616C4467U
 #define LP_METADATA_HEADER_MAGIC    0x414C5030U
 #define LP_TARGET_TYPE_LINEAR       0U
+#define LP_TARGET_TYPE_ZERO         1U
 
 #define LP_ATTR_READONLY            (1U << 0)
 #define LP_ATTR_SLOT_SUFFIXED       (1U << 1)
 #define LP_ATTR_UPDATED             (1U << 2)
 
 #define REC_LP_MAX_PARTITIONS       64U
-#define REC_LP_MAX_EXTENTS          128U
+#define REC_LP_MAX_EXTENTS          256U
 #define REC_LP_MAX_GROUPS           8U
+#define REC_LP_MAX_SLOTS            8U
+
+typedef struct {
+    uint32_t peer_slot_idx;
+    char peer_part_name[37];
+    uint64_t overlap_start_sector;
+    uint64_t overlap_num_sectors;
+} rec_lp_overlap_info_t;
 
 typedef struct {
     uint64_t num_sectors;   /* 512-byte sectors */
@@ -57,6 +67,7 @@ typedef struct {
     uint16_t major_version;
     uint16_t minor_version;
     uint32_t header_size;
+    uint8_t header_extra[128]; /* Preserves v10.2+ header bytes [128..255] incl. flags */
     uint64_t first_logical_sector;
     uint32_t alignment;
     uint32_t alignment_offset;
@@ -84,6 +95,62 @@ int rec_lp_parse_super(const char *super_path, uint32_t slot_idx,
                        rec_lp_metadata_t *out_meta,
                        char *err_buf, size_t err_cap);
 
+/* Load all other valid metadata slots (`slot != active_slot_idx`) from `super_path`.
+ * Corrupt or zero-magic peer slots are skipped and counted in `*out_skipped_invalid_slots`
+ * (with warning text written to `err_buf` if provided). Caller must `free(*out_peers)`.
+ * Returns 0 on success (geometry valid; `*out_peer_count` may be 0), or <0 on error. */
+int rec_lp_load_peer_slots(const char *super_path,
+                           uint32_t active_slot_idx,
+                           rec_lp_metadata_t **out_peers,
+                           uint32_t *out_peer_count,
+                           uint32_t out_peer_slot_indices[REC_LP_MAX_SLOTS],
+                           uint32_t *out_skipped_invalid_slots,
+                           char *err_buf, size_t err_cap);
+
+/* Pure in-memory cross-slot physical sector overlap check.
+ * Verifies whether `target_part_name` in `cur_meta` intersects any non-empty
+ * LP_TARGET_TYPE_LINEAR extent in `peer_metas[0..peer_count-1]`.
+ * Returns:
+ *   0  = safe (zero overlap; also returned when `peer_count == 0` or peer slots are empty)
+ *   1  = overlap detected (populated in `out_info` / `err_buf`)
+ *  <0  = invalid arguments, missing target, or corrupt/overflowing metadata (Fail-Closed) */
+int lp_check_cross_slot_overlap(const rec_lp_metadata_t *cur_meta,
+                                const char *target_part_name,
+                                const rec_lp_metadata_t *peer_metas,
+                                uint32_t peer_count,
+                                const uint32_t *peer_slot_indices,
+                                rec_lp_overlap_info_t *out_info,
+                                char *err_buf, size_t err_cap);
+
+int rec_lp_check_cross_slot_overlap(const rec_lp_metadata_t *cur_meta,
+                                    const char *target_part_name,
+                                    const rec_lp_metadata_t *peer_metas,
+                                    uint32_t peer_count,
+                                    const uint32_t *peer_slot_indices,
+                                    rec_lp_overlap_info_t *out_info,
+                                    char *err_buf, size_t err_cap);
+
+/* Convenience helper: loads all valid peer slots from `super_path` and runs
+ * `lp_check_cross_slot_overlap()` against `cur_meta` / `target_part_name`. */
+int rec_lp_check_super_cross_slot_overlap(const char *super_path,
+                                          uint32_t active_slot_idx,
+                                          const rec_lp_metadata_t *cur_meta,
+                                          const char *target_part_name,
+                                          rec_lp_overlap_info_t *out_info,
+                                          uint32_t *out_skipped_invalid_slots,
+                                          char *err_buf, size_t err_cap);
+
+/* Scan ALL metadata slots in `super_path`. Fails closed (<0) if geometry is invalid,
+ * zero valid slots exist, or a SHA-256-verified slot exceeds static table capacity.
+ * For every valid slot containing `target_part_name`, checks physical sector overlap
+ * against all other valid slots. Returns 0 (safe), 1 (overlap), or <0 (Fail-Closed). */
+int rec_lp_check_super_any_slot_overlap(const char *super_path,
+                                        const char *target_part_name,
+                                        rec_lp_overlap_info_t *out_info,
+                                        uint32_t *out_found_slots,
+                                        uint32_t *out_skipped_invalid_slots,
+                                        char *err_buf, size_t err_cap);
+
 /* Build a valid empty `super` image (geometry + dual-slot metadata) for testing/provisioning */
 int rec_lp_init_empty_super_file(const char *super_path, uint64_t total_bytes,
                                  uint32_t metadata_max_size, uint32_t slot_count);
@@ -93,19 +160,33 @@ int rec_lp_write_super_slot(const char *super_path, uint32_t slot_idx,
                             const rec_lp_metadata_t *meta,
                             char *err_buf, size_t err_cap);
 
+/* Validate metadata bounds, metadata-slot protection, zero extent overlap, and group caps */
+int rec_lp_validate_metadata(const rec_lp_metadata_t *meta,
+                             char *err_buf, size_t err_cap);
+
 /* Find partition by name (returns index >= 0, or -1 if absent) */
 int rec_lp_find_partition(const rec_lp_metadata_t *meta, const char *part_name);
 
-/* Dynamic partition CRUD (strictly blocks `*_a` slot partitions!) */
+/* Dynamic partition CRUD (supports legal `*_a` & `*_b`, multi-extent allocation & atomic rollback) */
 int rec_lp_create_partition(rec_lp_metadata_t *meta, const char *part_name,
                             uint64_t size_bytes, char *err_buf, size_t err_cap);
+int rec_lp_create_partition_ex(rec_lp_metadata_t *meta, const char *part_name,
+                               uint64_t size_bytes,
+                               const rec_lp_metadata_t *peer_metas,
+                               uint32_t peer_count,
+                               char *err_buf, size_t err_cap);
 int rec_lp_delete_partition(rec_lp_metadata_t *meta, const char *part_name,
                             char *err_buf, size_t err_cap);
 int rec_lp_resize_partition(rec_lp_metadata_t *meta, const char *part_name,
                             uint64_t new_size_bytes, char *err_buf, size_t err_cap);
+int rec_lp_resize_partition_ex(rec_lp_metadata_t *meta, const char *part_name,
+                               uint64_t new_size_bytes,
+                               const rec_lp_metadata_t *peer_metas,
+                               uint32_t peer_count,
+                               char *err_buf, size_t err_cap);
 
-/* Map all non-empty logical partitions to `/dev/block/mapper/<name>` via `/dev/mapper/control`
- * (or invoke `test_hook` / create file-backed mapper links when `dm_ctrl_path == NULL`). */
+/* Map all non-empty safe logical partitions (`*_a` & `*_b`) to `/dev/block/mapper/<name>` via
+ * `/dev/mapper/control` (or invoke `test_hook` when `dm_ctrl_path == NULL`). */
 int rec_lp_sync_dm_linear(const rec_lp_metadata_t *meta,
                           const char *super_block_path,
                           const char *dm_ctrl_path,
@@ -115,7 +196,19 @@ int rec_lp_sync_dm_linear(const rec_lp_metadata_t *meta,
                           void *user_ctx,
                           uint32_t *out_mapped_count);
 
-/* Tear down active non-*_a logical dm-linear devices and unlink mapper_dir symlinks
+/* Bounds-checked, metadata-slot-protected multi-extent write into `super_fd` (LINEAR only). */
+int rec_lp_pwrite_extents(int super_fd, const rec_lp_metadata_t *meta,
+                          const rec_lp_partition_t *pt,
+                          uint64_t loff, const uint8_t *buf, size_t len);
+
+/* Remove a single safe logical dm-linear device (`DM_DEV_REMOVE`) and unlink its mapper symlink. */
+int rec_lp_remove_dm_device(const char *part_name,
+                            const char *dm_ctrl_path,
+                            const char *mapper_dir,
+                            rec_dm_teardown_hook_t test_hook,
+                            void *user_ctx);
+
+/* Tear down active safe logical dm-linear devices (`*_a` & `*_b`) and unlink mapper_dir symlinks
  * before flashing or overwriting physical `super` block device. */
 int rec_lp_teardown_dm_devices(const rec_lp_metadata_t *meta,
                                const char *dm_ctrl_path,

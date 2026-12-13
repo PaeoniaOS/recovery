@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0
- * rec_intro_anim.h - True `120fps` (`8.33ms` Step, `3.25s` @ `0.80x` C2-Refined)
+ * rec_intro_anim.h - True `120fps` (`8.33ms` Step, `4.00s` @ `0.65x` Plan C)
  * Multi-Threaded 1:1 Port of `uniohos_scene.c` + `uniohos_shader.h` ("star_wake",
- * HARMONY, zoom=0.74) with Pure-White "UniOHOS" + "Recovery" SDF Wordmarks and
+ * HARMONY, zoom=0.446, 360px boot_logo-matched & dual-axis centered) with Pure-White "UniOHOS" + "Recovery" SDF Wordmarks and
  * Two-Phase Zero-Ghosting Pure-#000000 Optical Dissolution into Recovery UI.
  */
 #ifndef UNIOHOS_REC_INTRO_ANIM_H
@@ -9,7 +9,7 @@
 
 #include <stdint.h>
 
-#define REC_INTRO_DURATION_MS   3250U    /* 0.80x refined cadence (2600ms / 0.80) */
+#define REC_INTRO_DURATION_MS   4000U    /* 1:1 0.65x story_t parity + 0.45s exit + 0.35s UI fade */
 #define REC_INTRO_FRAME_NS      8333333L /* 120.0 fps */
 
 typedef struct rec_intro_pool rec_intro_pool_t;

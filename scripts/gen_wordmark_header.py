@@ -22,7 +22,7 @@ CELL_H = 160
 SPREAD_UPM = 360.0
 Y0_UPM = -720.0
 Y1_UPM = 700.0
-BASELINE_Y_TD = 350.0  # Maps font y=0 (baseline) to +350 UPM top-down, cap ~700 to -350
+BASELINE_Y_TD = 350.0
 OVERSAMPLE = 2
 
 UNI_WORD = "UniOHOS"
@@ -54,7 +54,6 @@ def _sample_cubic(p0, p1, p2, p3, steps: int = 20):
 
 
 def _edt_1d(f: np.ndarray) -> np.ndarray:
-    """Exact 1D squared Euclidean distance transform (Felzenszwalb-Huttenlocher)."""
     n = f.shape[0]
     v = np.zeros(n, dtype=np.int32)
     z = np.empty(n + 1, dtype=np.float64)
@@ -86,7 +85,6 @@ def _edt_1d(f: np.ndarray) -> np.ndarray:
 
 
 def _edt_2d(binary_mask: np.ndarray, scale_x: float, scale_y: float) -> np.ndarray:
-    """Exact 2D Euclidean distance to True pixels in binary_mask (in UPM units)."""
     try:
         from scipy.ndimage import distance_transform_edt
         return distance_transform_edt(~binary_mask, sampling=(scale_y, scale_x))
@@ -166,7 +164,6 @@ def _raster_glyph_sdf(contours: list[list[tuple[float, float]]], x0_upm: float, 
     span_x = x1_upm - x0_upm
     span_y = Y1_UPM - Y0_UPM
 
-    # Even-odd winding via XOR of filled polygons handles outer contours and holes (O, e, o, R, etc.)
     acc = np.zeros((h_hi, w_hi), dtype=np.uint8)
     for c in contours:
         if len(c) < 3:
@@ -188,14 +185,12 @@ def _raster_glyph_sdf(contours: list[list[tuple[float, float]]], x0_upm: float, 
     dist_in = _edt_2d(~inside, step_x, step_y)
     sd_hi = np.where(inside, -dist_in, dist_out)
 
-    # Box-average 4x4 down to CELL_H x CELL_W
     sd_lo = sd_hi.reshape(CELL_H, OVERSAMPLE, CELL_W, OVERSAMPLE).mean(axis=(1, 3))
     enc = np.clip(np.rint((0.5 - sd_lo / (2.0 * SPREAD_UPM)) * 255.0), 0, 255).astype(np.uint8)
     return enc.tobytes()
 
 
 def lz4_compress_block(src: bytes) -> bytes:
-    """Deterministic raw LZ4 block compressor compatible with rec_lz4_decompress_block()."""
     n = len(src)
     if n == 0:
         return b""
@@ -277,7 +272,6 @@ def generate_wordmark_header(font_path: Path, out_header: Path, font_credit: str
     uni_rows = layout_word(UNI_WORD, 42.0)
     rec_rows = layout_word(REC_WORD, 34.0)
 
-    # Delta encode raw_cells and compress as raw LZ4 block
     delta = bytearray(len(raw_cells))
     prev = 0
     for i, b in enumerate(raw_cells):

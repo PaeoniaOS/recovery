@@ -20,7 +20,9 @@
 #define REC_WIFI_SSID_MAX       96
 #define REC_WIFI_BSSID_MAX      20
 #define REC_WIFI_PSK_MAX        96
-#define REC_WIFI_TCP_HDC_PORT   5555
+#define REC_WIFI_TCP_HDC_PORT       5555
+#define REC_WIFI_KMOD_DIR           "/rec_modules/wifi"
+#define REC_WIFI_KMOD_FALLBACK_DIR  "/lib/modules/wifi"
 
 typedef enum {
     REC_WIFI_SEC_OPEN  = 0,
@@ -38,6 +40,29 @@ typedef enum {
     REC_WIFI_CONNECTED     = 6,
     REC_WIFI_ERROR         = 7
 } rec_wifi_state_t;
+
+typedef enum {
+    REC_WSTAT_NONE = 0,
+    REC_WSTAT_OFF,
+    REC_WSTAT_STARTING,
+    REC_WSTAT_SCANNING,
+    REC_WSTAT_SCANNING_FOUND,
+    REC_WSTAT_READY,
+    REC_WSTAT_FOUND_APS,
+    REC_WSTAT_NONE_FOUND,
+    REC_WSTAT_DISCONNECTED,
+    REC_WSTAT_CONNECTING,
+    REC_WSTAT_RETRYING,
+    REC_WSTAT_OBTAINING_IP,
+    REC_WSTAT_CONNECTED,
+    REC_WSTAT_ERR_PASS_SHORT,
+    REC_WSTAT_ERR_PASS_INVALID,
+    REC_WSTAT_ERR_AUTH_FAIL,
+    REC_WSTAT_ERR_DHCP_FAIL,
+    REC_WSTAT_ERR_HW_FAIL,
+    REC_WSTAT_ERR_CFG_FAIL,
+    REC_WSTAT_ERR_SCAN_FAIL
+} rec_wifi_status_code_t;
 
 typedef struct {
     char ssid[REC_WIFI_SSID_MAX];         /* Decoded UTF-8 SSID for display */
@@ -66,6 +91,8 @@ typedef struct {
     int32_t connected_rssi_dbm;
     int32_t connected_link_mbps;
     int32_t connected_bw_mhz;
+    rec_wifi_status_code_t status_code;
+    int32_t status_err;
     char status_msg[128];
     uint32_t ap_count;
     rec_wifi_ap_t aps[REC_WIFI_MAX_APS];
@@ -151,6 +178,10 @@ int rec_wifi_pick_best_bssid(const char *raw_text,
                              const uint8_t *target_raw_ssid,
                              uint8_t target_raw_ssid_len,
                              rec_wifi_ap_t *out_best);
+int rec_wifi_resolve_kmod_path(const char *root_prefix,
+                               const char *ko_name,
+                               char *out_path,
+                               size_t out_cap);
 int rec_wifi_dhcp4_parse_reply(const uint8_t *dhcp_pkt, size_t pkt_len,
                                uint32_t expected_xid,
                                uint8_t *out_msg_type,

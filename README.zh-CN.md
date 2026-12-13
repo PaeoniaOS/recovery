@@ -12,10 +12,10 @@
 
 | 目录 | 许可证 | 核心职责 |
 | :--- | :--- | :--- |
-| [`core/`](core/) | `Apache-2.0` | 跨芯片 LVGL v9.2 恢复界面、120fps 多核入场动效引擎、多协议启动控制（标准 `BCB` / `BCAB` 与可扩展平台一次性控制 `DJBC`）、`HDC Sideload`、流式 Sparse/ZIP64 用户态 `Fastbootd`、`liblp` 逻辑分区解析、全分区挂载与备份还原、文件管理、触屏终端、按需 Wi-Fi 状态机、ARMv8 CRC32/SHA-256 密码原语与 6 位 PBKDF2 密码锁。 |
+| [`core/`](core/) | `Apache-2.0` | 跨芯片 LVGL v9.2 恢复界面、120fps 多核入场动效引擎、多协议启动控制（标准 `BCB` / `BCAB` 与可扩展平台一次性控制 `DJBC`）、离线脱敏日志包导出（`rec_log_export`）、`HDC Sideload`、流式 Sparse/ZIP64 用户态 `Fastbootd`、多 extent `liblp` 逻辑分区解析、全分区挂载与备份还原、文件管理、触屏终端、按需 Wi-Fi 状态机、ARMv8 CRC32/SHA-256 密码原语与 6 位 PBKDF2 密码锁。 |
 | [`third_party/lvgl/`](third_party/lvgl/) | `MIT` | 上游 LVGL v9.2.2 纯 C 子集，支持零联网依赖离线编译与宿主机单测。 |
 | [`scripts/`](scripts/) | `Apache-2.0` | 多核宿主机测试驱动（`run_host_tests.py`）、本地字标 SDF 生成器（`gen_wordmark_header.py`）、上游 `f2fs-tools` 拉取脚本（`fetch_f2fs_tools.sh`）与卫生门禁（`check_hygiene.py`）。 |
-| [`tests/`](tests/) | `Apache-2.0` | 独立宿主机单测，在 `-D_FORTIFY_SOURCE=3` 下以 Normal、ASan+UBSan+LSan 与 TSan 三模校验全部 17 个核心模块。 |
+| [`tests/`](tests/) | `Apache-2.0` | 三套独立宿主机单测（`test_recovery_core.c`、`test_rec_log_export.c` 与 `test_charger_mode.c`），在 `-D_FORTIFY_SOURCE=3` 下以 Normal、ASan+UBSan+LSan 与 TSan 三模校验全部 19 个核心模块。 |
 
 ---
 
@@ -30,7 +30,7 @@ make CC=clang verify
 
 - **重算入场动画字标 SDF**（仓内默认头文件由 SIL OFL 1.1 开源字体 `Noto Sans Medium` 确定性生成，可在本地替换为任意开源字体）：
   ```bash
-  python3 scripts/gen_wordmark_header.py --font /path/to/font.ttf --out core/include/rec_intro_wordmark_data.h
+  python3 -B scripts/gen_wordmark_header.py --font /path/to/font.ttf --out core/include/rec_intro_wordmark_data.h
   ```
 - **按需拉取上游 `f2fs-tools 1.17.0`（`GPL-2.0-only`）**用于真机镜像打包：
   ```bash

@@ -27,6 +27,7 @@
 #define REC_UI_HEIGHT             3200
 #define REC_UI_DPI                640
 #define REC_UI_HOME_ITEMS         12
+#define REC_UI_ADV_ITEMS          4
 
 /* Canonical UniOHOS Color Tokens */
 #define REC_BG_HMOS_LIGHT_RGB24   0x00F1F3F5U
@@ -142,7 +143,7 @@ typedef enum {
     /* Wipe & Maintenance */
     REC_ACT_OPEN_WIPE_MENU              = 33,
     REC_ACT_OPEN_WIPE_YES               = 34,
-    REC_ACT_EXECUTE_WIPE_F2FS_V2        = 35,
+    REC_ACT_EXECUTE_WIPE_F2FS           = 35,
     REC_ACT_RUN_LOSSLESS_FSCK           = 36,
 
     /* Full-Screen Terminal */
@@ -175,7 +176,10 @@ typedef enum {
     REC_ACT_WIFI_SCAN                   = 56,
     REC_ACT_WIFI_CONNECT                = 57,
     REC_ACT_WIFI_DISCONNECT             = 58,
-    REC_ACT_WIFI_TOGGLE_HDC             = 59
+    REC_ACT_WIFI_TOGGLE_HDC             = 59,
+
+    /* Pure-Local Auto-Sanitized Fault Bundle Export */
+    REC_ACT_EXPORT_FAULT_BUNDLE         = 60
 } rec_ui_action_t;
 
 typedef struct {
@@ -223,6 +227,7 @@ struct rec_ui_ctx {
     int32_t pointer_y;
     int pointer_pressed;
     int focused_home_idx;
+    int focused_adv_idx;
 
     /* Settings & Screen Guard */
     rec_screen_guard_t screen_guard;
@@ -354,6 +359,7 @@ struct rec_ui_ctx {
     void *lbl_toast;
     void *box_toast;
     void *home_items[REC_UI_HOME_ITEMS];
+    void *adv_items[REC_UI_ADV_ITEMS];
     void *lbl_wifi_pass_in;
 
     void *lbl_wipe_input;
