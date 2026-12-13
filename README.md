@@ -12,10 +12,10 @@
 
 | Directory | License | Role |
 | :--- | :--- | :--- |
-| [`core/`](core/) | `Apache-2.0` | Cross-silicon LVGL v9.2 UI, 120fps multi-threaded intro renderer, multi-protocol boot control (standard `BCB` / `BCAB` plus extensible platform one-shot control `DJBC`), `HDC Sideload`, streaming Sparse/ZIP64 userspace `Fastbootd`, `liblp` parser, partition mount/backup/restore, file manager, touch terminal, Wi-Fi state machine, ARMv8 CRC32/SHA-256 crypto, and 6-digit PBKDF2 PIN gate. |
+| [`core/`](core/) | `Apache-2.0` | Cross-silicon LVGL v9.2 UI, 120fps multi-threaded intro renderer, multi-protocol boot control (standard `BCB` / `BCAB` plus extensible platform one-shot control `DJBC`), offline sanitized fault-bundle exporter (`rec_log_export`), `HDC Sideload`, streaming Sparse/ZIP64 userspace `Fastbootd`, multi-extent `liblp` parser, partition mount/backup/restore, file manager, touch terminal, Wi-Fi state machine, ARMv8 CRC32/SHA-256 crypto, and 6-digit PBKDF2 PIN gate. |
 | [`third_party/lvgl/`](third_party/lvgl/) | `MIT` | Verbatim LVGL v9.2.2 pure-C subset used for zero-dependency offline compilation. |
 | [`scripts/`](scripts/) | `Apache-2.0` | Parallel host test runner (`run_host_tests.py`), local wordmark SDF generator (`gen_wordmark_header.py`), upstream `f2fs-tools` fetcher (`fetch_f2fs_tools.sh`), and hygiene gate (`check_hygiene.py`). |
-| [`tests/`](tests/) | `Apache-2.0` | Standalone host test suite verifying all 17 `core/` modules under Normal, ASan+UBSan+LSan, and TSan with `-D_FORTIFY_SOURCE=3`. |
+| [`tests/`](tests/) | `Apache-2.0` | Three standalone host test suites (`test_recovery_core.c`, `test_rec_log_export.c`, and `test_charger_mode.c`) verifying all 19 `core/` modules under Normal, ASan+UBSan+LSan, and TSan with `-D_FORTIFY_SOURCE=3`. |
 
 ---
 
@@ -30,7 +30,7 @@ make CC=clang verify
 
 - **Regenerate Intro Wordmark SDF** from any local OpenType/TrueType font (default header ships precomputed from SIL OFL 1.1 `Noto Sans Medium`):
   ```bash
-  python3 scripts/gen_wordmark_header.py --font /path/to/font.ttf --out core/include/rec_intro_wordmark_data.h
+  python3 -B scripts/gen_wordmark_header.py --font /path/to/font.ttf --out core/include/rec_intro_wordmark_data.h
   ```
 - **Fetch Upstream `f2fs-tools 1.17.0` (`GPL-2.0-only`)** outside Git for device image assembly:
   ```bash

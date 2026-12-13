@@ -9,7 +9,8 @@
  *   - Streaming Raw & Android Sparse v1.0 (0xED26FF3A) writer
  *   - `create-logical-partition`, `delete-logical-partition`, `resize-logical-partition`
  *   - `reboot`, `reboot-bootloader`, `reboot-fastboot`, `reboot-recovery`
- *   - Blocks physical GPT, L2 bootchain, 8/8 calibration, and all `*_a` targets!
+ *   - Supports legal dual-slot `*_a` & `*_b` targets; blocks physical GPT,
+ *     L2 bootchain, bootloader relock, unverified `boot_logo`, and calibration!
  */
 #ifndef UNIOHOS_REC_FASTBOOTD_H
 #define UNIOHOS_REC_FASTBOOTD_H
@@ -28,7 +29,7 @@
 #define FB_DL_PRIMARY_BYTES       (512ULL * 1024ULL * 1024ULL)
 #define FB_DL_FALLBACK_BYTES      (256ULL * 1024ULL * 1024ULL)
 #define FB_RESP_CAP               128U
-#define FB_MAX_INFO_LINES         96U
+#define FB_MAX_INFO_LINES         256U
 
 typedef enum {
     FB_EXIT_NONE              = 0,
@@ -61,7 +62,7 @@ typedef struct {
     uint32_t super_dm_teardowns;
 
     int battery_valid;
-    int battery_pct;           /* < 15% blocks large super flashes */
+    int battery_pct;           /* < 15% blocks flash & logical partition CRUD */
 
     /* Multi-packet INFO output buffer for `getvar:all` */
     uint32_t info_count;
@@ -100,6 +101,13 @@ int rec_fastbootd_write_sparse_stream_fd(int src_fd, uint64_t src_size,
                                          uint64_t max_target_bytes,
                                          uint64_t *out_written_bytes,
                                          char *err_buf, size_t err_cap);
+
+int rec_fastbootd_write_sparse_stream_lp_extents(int src_fd, uint64_t src_size,
+                                                 int super_fd,
+                                                 const rec_lp_metadata_t *meta,
+                                                 const rec_lp_partition_t *pt,
+                                                 uint64_t *out_written_bytes,
+                                                 char *err_buf, size_t err_cap);
 
 int rec_fastbootd_handle_cmd(rec_fastbootd_ctx_t *ctx, const char *cmd,
                              char resp_out[FB_RESP_CAP]);

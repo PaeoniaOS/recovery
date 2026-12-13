@@ -353,6 +353,30 @@ static void refresh_home_focus_ring(rec_ui_ctx_t *ui) {
     }
 }
 
+static void refresh_adv_focus_ring(rec_ui_ctx_t *ui) {
+    if (!ui || ui->current_view != REC_VIEW_ADVANCED) return;
+    rec_palette_t p = get_palette(ui->theme);
+    for (int i = 0; i < REC_UI_ADV_ITEMS; ++i) {
+        lv_obj_t *it = (lv_obj_t *)ui->adv_items[i];
+        if (!it) continue;
+        int foc = (i == ui->focused_adv_idx);
+        if (foc) {
+            lv_obj_set_style_bg_color(it, lv_color_hex(p.card_focus), 0);
+            lv_obj_set_style_border_width(it, 4, 0);
+            lv_obj_set_style_border_color(it, lv_color_hex(p.accent_text), 0);
+            lv_obj_set_style_border_opa(it, 255, 0);
+        } else if (ui->theme == REC_THEME_OLED_DARK) {
+            lv_obj_set_style_bg_color(it, lv_color_hex(p.card), 0);
+            lv_obj_set_style_border_width(it, 1, 0);
+            lv_obj_set_style_border_color(it, lv_color_hex(0xFFFFFFU), 0);
+            lv_obj_set_style_border_opa(it, 15, 0);
+        } else {
+            lv_obj_set_style_bg_color(it, lv_color_hex(p.card), 0);
+            lv_obj_set_style_border_width(it, 0, 0);
+        }
+    }
+}
+
 static void queue_action(rec_ui_ctx_t *ui, rec_ui_action_t act, rec_ui_haptic_kind_t hkind) {
     if (!ui || act == REC_ACT_NONE) return;
 
@@ -367,6 +391,7 @@ static void queue_action(rec_ui_ctx_t *ui, rec_ui_action_t act, rec_ui_haptic_ki
     emit_haptic(ui, hkind);
 
     int is_sensitive = (act == REC_ACT_EXPORT_RESCUE_BUNDLE ||
+                        act == REC_ACT_EXPORT_FAULT_BUNDLE ||
                         act == REC_ACT_OPEN_TERMINAL ||
                         act == REC_ACT_OPEN_FILE_MGR);
     if (is_sensitive && ui->pin_state &&
@@ -513,7 +538,9 @@ static lv_obj_t *make_pill_btn(lv_obj_t *parent, rec_ui_ctx_t *ui,
     }
     lv_obj_t *l = lv_label_create(b);
     lv_label_set_long_mode(l, LV_LABEL_LONG_DOT);
-    lv_obj_set_width(l, w > 48 ? (w - 32) : w);
+    int32_t single_h = font ? (lv_font_get_line_height(font) + 6) : 32;
+    if (single_h > h) single_h = h;
+    lv_obj_set_size(l, w > 48 ? (w - 32) : w, single_h);
     lv_obj_set_style_text_align(l, LV_TEXT_ALIGN_CENTER, 0);
     lv_label_set_text(l, txt);
     lv_obj_set_style_text_font(l, font, 0);
@@ -803,7 +830,7 @@ static lv_obj_t *build_home_canvas(rec_ui_ctx_t *ui, int interactive_home) {
     style_elevated_card(toast, ui->theme, p.card_inner, 44);
     lv_obj_t *l_toast = lv_label_create(toast);
     lv_label_set_long_mode(l_toast, LV_LABEL_LONG_DOT);
-    lv_obj_set_width(l_toast, 1180);
+    lv_obj_set_size(l_toast, 1180, 54);
     lv_obj_set_style_text_font(l_toast, f_body, 0);
     lv_obj_set_style_text_color(l_toast, lv_color_hex(p.text_main), 0);
     lv_obj_center(l_toast);
@@ -1022,45 +1049,24 @@ static lv_obj_t *build_power_confirm_sheet(rec_ui_ctx_t *ui) {
                               : ui->power_confirm_return_view;
 
     rec_str_id_t title_id = REC_STR_REBOOT_TITLE;
-    const char *msg = "";
-    const char *ok_txt = "";
-    if (ui->lang == REC_LANG_ZH) {
-        if (pact == REC_ACT_POWER_OFF) {
-            title_id = REC_STR_POWER_OFF;
-            msg = "确认立即关闭设备电源？\n系统将先安全同步并卸载已挂载分区，防止数据损坏。";
-            ok_txt = "确认关机";
-        } else if (pact == REC_ACT_REBOOT_BOOTLOADER) {
-            title_id = REC_STR_REBOOT_BOOTLOADER;
-            msg = "确认重启并进入 Bootloader (Fastboot) 刷机模式？";
-            ok_txt = "确认重启";
-        } else if (pact == REC_ACT_REBOOT_RECOVERY) {
-            title_id = REC_STR_REBOOT_RECOVERY;
-            msg = "确认重启并重新进入 UniOHOS 恢复模式？";
-            ok_txt = "确认重启";
-        } else {
-            title_id = REC_STR_REBOOT_SYSTEM;
-            msg = "确认立即退出恢复模式并正常重启进入 HarmonyOS 系统？";
-            ok_txt = "确认重启";
-        }
+    rec_str_id_t msg_id = REC_STR_PWR_MSG_SYSTEM;
+    rec_str_id_t ok_id = REC_STR_PWR_BTN_REBOOT;
+    if (pact == REC_ACT_POWER_OFF) {
+        title_id = REC_STR_POWER_OFF;
+        msg_id = REC_STR_PWR_MSG_POWEROFF;
+        ok_id = REC_STR_PWR_BTN_POWEROFF;
+    } else if (pact == REC_ACT_REBOOT_BOOTLOADER) {
+        title_id = REC_STR_REBOOT_BOOTLOADER;
+        msg_id = REC_STR_PWR_MSG_BOOTLOADER;
+    } else if (pact == REC_ACT_REBOOT_RECOVERY) {
+        title_id = REC_STR_REBOOT_RECOVERY;
+        msg_id = REC_STR_PWR_MSG_RECOVERY;
     } else {
-        if (pact == REC_ACT_POWER_OFF) {
-            title_id = REC_STR_POWER_OFF;
-            msg = "Power off this device now?\nAll mounted partitions will be synced and unmounted safely.";
-            ok_txt = "Power Off";
-        } else if (pact == REC_ACT_REBOOT_BOOTLOADER) {
-            title_id = REC_STR_REBOOT_BOOTLOADER;
-            msg = "Reboot into Bootloader (Fastboot) mode now?";
-            ok_txt = "Reboot";
-        } else if (pact == REC_ACT_REBOOT_RECOVERY) {
-            title_id = REC_STR_REBOOT_RECOVERY;
-            msg = "Reboot and re-enter UniOHOS Recovery now?";
-            ok_txt = "Reboot";
-        } else {
-            title_id = REC_STR_REBOOT_SYSTEM;
-            msg = "Exit Recovery and reboot normally into HarmonyOS?";
-            ok_txt = "Reboot";
-        }
+        title_id = REC_STR_REBOOT_SYSTEM;
+        msg_id = REC_STR_PWR_MSG_SYSTEM;
     }
+    const char *msg = rec_tr(ui->lang, msg_id);
+    const char *ok_txt = rec_tr(ui->lang, ok_id);
 
     lv_obj_t *sh = NULL;
     lv_obj_t *scr = create_bottom_sheet_screen(ui, 2240, title_id,
@@ -1151,6 +1157,8 @@ static lv_obj_t *build_slot_switch_screen(rec_ui_ctx_t *ui) {
         }
 
         lv_obj_t *ht = lv_label_create(hc);
+        lv_label_set_long_mode(ht, LV_LABEL_LONG_DOT);
+        lv_obj_set_size(ht, 1008, 68);
         lv_label_set_text(ht, htitle);
         lv_obj_set_style_text_font(ht, f_card, 0);
         lv_obj_set_style_text_color(ht, lv_color_hex(hs[i]->all_healthy ? p.ok : p.danger), 0);
@@ -1341,7 +1349,7 @@ static lv_obj_t *build_hdc_sideload_screen(rec_ui_ctx_t *ui) {
 
     lv_obj_t *lstg = lv_label_create(rcard);
     lv_label_set_long_mode(lstg, LV_LABEL_LONG_DOT);
-    lv_obj_set_width(lstg, 1180);
+    lv_obj_set_size(lstg, 1180, 68);
     lv_obj_set_style_text_align(lstg, LV_TEXT_ALIGN_CENTER, 0);
     lv_label_set_text(lstg, title_s);
     lv_obj_set_style_text_font(lstg, f_card, 0);
@@ -1409,9 +1417,7 @@ static lv_obj_t *build_hdc_sideload_screen(rec_ui_ctx_t *ui) {
     lv_obj_set_width(llog, 1220);
     lv_label_set_text(llog, ui->hdc_log_text[0]
                                 ? ui->hdc_log_text
-                                : (ui->lang == REC_LANG_EN
-                                       ? "[ffs.hdc] Ready, run host command: hdc sideload update.zip"
-                                       : "[ffs.hdc] 通道已就绪，请在电脑端执行: hdc sideload update.zip"));
+                                : rec_tr(ui->lang, REC_STR_HDC_LOG_READY));
     lv_obj_set_style_text_font(llog, f_mono, 0);
     lv_obj_set_style_text_color(llog, lv_color_hex(0xE2E8F0U), 0);
     ui->lbl_hdc_log = llog;
@@ -1469,9 +1475,9 @@ static lv_obj_t *build_fastbootd_screen(rec_ui_ctx_t *ui) {
     const char *run_s = effective_running_slot(ui);
     const char *nxt_s = effective_next_slot(ui);
     if (strcmp(run_s, nxt_s) != 0) {
-        snprintf(slot_val, sizeof(slot_val), "Slot %s (Next %s)", run_s, nxt_s);
+        snprintf(slot_val, sizeof(slot_val), rec_tr(ui->lang, REC_STR_FB_SLOT_NEXT_FMT), run_s, nxt_s);
     } else {
-        snprintf(slot_val, sizeof(slot_val), "Slot %s", run_s);
+        snprintf(slot_val, sizeof(slot_val), rec_tr(ui->lang, REC_STR_FB_SLOT_ONLY_FMT), run_s);
     }
     snprintf(buf_val, sizeof(buf_val), "%llu MiB",
              (unsigned long long)(ui->fastbootd_dl_mib ? ui->fastbootd_dl_mib : 512ULL));
@@ -1503,7 +1509,7 @@ static lv_obj_t *build_fastbootd_screen(rec_ui_ctx_t *ui) {
 
         lv_obj_t *cv = lv_label_create(c);
         lv_label_set_long_mode(cv, LV_LABEL_LONG_DOT);
-        lv_obj_set_width(cv, 564);
+        lv_obj_set_size(cv, 564, 68);
         lv_label_set_text(cv, c_vals[i]);
         lv_obj_set_style_text_font(cv, f_card, 0);
         lv_obj_set_style_text_color(cv, lv_color_hex(i == 3 ? p.ok : p.text_main), 0);
@@ -1538,9 +1544,7 @@ static lv_obj_t *build_fastbootd_screen(rec_ui_ctx_t *ui) {
 
     char fb_txt[512];
     snprintf(fb_txt, sizeof(fb_txt),
-             "[fastbootd] transport=ffs.fastboot  pool=%s  flashed=%u\n"
-             "[guard] physical GPT, xloader, bl2, uefi, tee, persist write-protected\n"
-             "> %s",
+             rec_tr(ui->lang, REC_STR_FB_LOG_HEADER_FMT),
              buf_val, ui->fastbootd_flashed_count,
              ui->fastbootd_last_cmd[0] ? ui->fastbootd_last_cmd : rec_tr(ui->lang, REC_STR_FB_WAITING_CMD));
 
@@ -1734,10 +1738,10 @@ static void sync_fm_mount_guard(rec_ui_ctx_t *ui) {
     }
 }
 
-static void prepare_task_confirm(rec_ui_ctx_t *ui, rec_task_kind_t kind) {
+static void format_task_summary(rec_ui_ctx_t *ui) {
     if (!ui) return;
-    ui->pending_task_kind = kind;
-    ui->return_view = ui->current_view;
+    rec_task_kind_t kind = ui->pending_task_kind;
+    const char *sep = (ui->lang == REC_LANG_EN) ? ": " : "：";
 
     if (kind == REC_TASK_FLASH_IMG) {
         uint32_t tidx = ui->selected_flash_target_idx;
@@ -1749,31 +1753,35 @@ static void prepare_task_confirm(rec_ui_ctx_t *ui, rec_task_kind_t kind) {
             else slot_lbl = rec_tr(ui->lang, REC_STR_FLASH_SLOT_B);
         }
         snprintf(ui->task_summary_lines, sizeof(ui->task_summary_lines),
-                 "%s: %s\n%s: %s (%s)\n%s: %s",
-                 rec_tr(ui->lang, REC_STR_SEG_IMG),
+                 "%s%s%s\n%s%s%s (%s)\n%s%s%s",
+                 rec_tr(ui->lang, REC_STR_SEG_IMG), sep,
                  ui->selected_flash_file[0] ? ui->selected_flash_file : "-",
-                 rec_tr(ui->lang, REC_STR_SELECT_TARGET_PART), tname, slot_lbl,
-                 rec_tr(ui->lang, REC_STR_VERIFY_BEFORE_FLASH),
-                 ui->flash_verify_enabled ? "ON (SHA-256)" : "OFF");
+                 rec_tr(ui->lang, REC_STR_SELECT_TARGET_PART), sep, tname, slot_lbl,
+                 rec_tr(ui->lang, REC_STR_VERIFY_BEFORE_FLASH), sep,
+                 rec_tr(ui->lang, ui->flash_verify_enabled ? REC_STR_TASK_ON_SHA256 : REC_STR_TASK_OFF));
     } else if (kind == REC_TASK_FLASH_ZIP) {
         snprintf(ui->task_summary_lines, sizeof(ui->task_summary_lines),
-                 "%s: %s\n%s: %s",
-                 rec_tr(ui->lang, REC_STR_SEG_ZIP),
+                 "%s%s%s\n%s%s%s",
+                 rec_tr(ui->lang, REC_STR_SEG_ZIP), sep,
                  ui->selected_flash_file[0] ? ui->selected_flash_file : "-",
-                 rec_tr(ui->lang, REC_STR_VERIFY_BEFORE_FLASH),
-                 ui->flash_verify_enabled ? "ON" : "OFF");
+                 rec_tr(ui->lang, REC_STR_VERIFY_BEFORE_FLASH), sep,
+                 rec_tr(ui->lang, ui->flash_verify_enabled ? REC_STR_TASK_ON : REC_STR_TASK_OFF));
     } else if (kind == REC_TASK_BACKUP) {
         uint32_t cnt = 0U;
         for (uint32_t i = 0; i < REC_BK_PART_COUNT; ++i) {
             if (ui->backup_part_mask & (1U << i)) cnt++;
         }
+        char parts_txt[64];
+        snprintf(parts_txt, sizeof(parts_txt),
+                 rec_tr(ui->lang, REC_STR_TASK_PARTS_OF_FMT),
+                 cnt, (unsigned)REC_BK_PART_COUNT);
         snprintf(ui->task_summary_lines, sizeof(ui->task_summary_lines),
-                 "%s: %u / %u (mask=0x%03X)\n%s: %s\n%s: %s",
-                 rec_tr(ui->lang, REC_STR_SELECT_BACKUP_PARTS), cnt, (unsigned)REC_BK_PART_COUNT, ui->backup_part_mask,
-                 ui->lang == REC_LANG_EN ? "Destination" : "保存位置",
+                 "%s%s%s\n%s%s%s\n%s%s%s",
+                 rec_tr(ui->lang, REC_STR_SELECT_BACKUP_PARTS), sep, parts_txt,
+                 rec_tr(ui->lang, REC_STR_TASK_DEST_LABEL), sep,
                  rec_tr(ui->lang, ui->backup_use_otg ? REC_STR_DEST_OTG : REC_STR_DEST_INTERNAL),
-                 rec_tr(ui->lang, REC_STR_BK_VERIFY_SWITCH),
-                 ui->backup_verify_enabled ? "ON (SHA256SUMS)" : "OFF");
+                 rec_tr(ui->lang, REC_STR_BK_VERIFY_SWITCH), sep,
+                 rec_tr(ui->lang, ui->backup_verify_enabled ? REC_STR_TASK_ON_SHA256 : REC_STR_TASK_OFF));
     } else if (kind == REC_TASK_RESTORE) {
         uint32_t cnt = 0U;
         for (uint32_t i = 0; i < REC_BK_PART_COUNT; ++i) {
@@ -1782,13 +1790,23 @@ static void prepare_task_confirm(rec_ui_ctx_t *ui, rec_task_kind_t kind) {
         const char *bdir = (ui->selected_backup_set_idx < ui->backup_set_count)
                                ? ui->backup_sets[ui->selected_backup_set_idx].dir_path
                                : "-";
+        char parts_txt[64];
+        snprintf(parts_txt, sizeof(parts_txt),
+                 rec_tr(ui->lang, REC_STR_TASK_PARTS_CNT_FMT), cnt);
         snprintf(ui->task_summary_lines, sizeof(ui->task_summary_lines),
-                 "%s: %s\n%s: %u (mask=0x%03X)\n%s: %s",
-                 rec_tr(ui->lang, REC_STR_RESTORE_LIST_TITLE), bdir,
-                 rec_tr(ui->lang, REC_STR_RESTORE_PARTS_TITLE), cnt, ui->restore_part_mask,
-                 rec_tr(ui->lang, REC_STR_RESTORE_VERIFY_SWITCH),
-                 ui->restore_verify_enabled ? "ON (SHA256SUMS)" : "OFF");
+                 "%s%s%s\n%s%s%s\n%s%s%s",
+                 rec_tr(ui->lang, REC_STR_RESTORE_LIST_TITLE), sep, bdir,
+                 rec_tr(ui->lang, REC_STR_RESTORE_PARTS_TITLE), sep, parts_txt,
+                 rec_tr(ui->lang, REC_STR_RESTORE_VERIFY_SWITCH), sep,
+                 rec_tr(ui->lang, ui->restore_verify_enabled ? REC_STR_TASK_ON_SHA256 : REC_STR_TASK_OFF));
     }
+}
+
+static void prepare_task_confirm(rec_ui_ctx_t *ui, rec_task_kind_t kind) {
+    if (!ui) return;
+    ui->pending_task_kind = kind;
+    ui->return_view = ui->current_view;
+    format_task_summary(ui);
     rec_ui_show_view(ui, REC_VIEW_TASK_CONFIRM);
 }
 
@@ -1981,11 +1999,11 @@ static lv_obj_t *build_file_mgr_screen(rec_ui_ctx_t *ui) {
 
     char dir_lbl[300];
     snprintf(dir_lbl, sizeof(dir_lbl), "%s%s",
-             ui->fm_current_is_ro ? "[RO] " : "",
+             ui->fm_current_is_ro ? rec_tr(ui->lang, REC_STR_FM_RO_PREFIX) : "",
              ui->file_mgr.current_dir);
     lv_obj_t *ldir = lv_label_create(pbar);
     lv_label_set_long_mode(ldir, LV_LABEL_LONG_DOT);
-    lv_obj_set_width(ldir, 956);
+    lv_obj_set_size(ldir, 956, 46);
     lv_label_set_text(ldir, dir_lbl);
     lv_obj_set_style_text_font(ldir, f_mono, 0);
     lv_obj_set_style_text_color(ldir, lv_color_hex(p.accent_text), 0);
@@ -2066,7 +2084,7 @@ static lv_obj_t *build_file_mgr_screen(rec_ui_ctx_t *ui) {
 
             lv_obj_t *enm = lv_label_create(er);
             lv_label_set_long_mode(enm, LV_LABEL_LONG_DOT);
-            lv_obj_set_width(enm, 880);
+            lv_obj_set_size(enm, 880, 64);
             lv_label_set_text(enm, ent->name);
             lv_obj_set_style_text_font(enm, f_card, 0);
             lv_obj_set_style_text_color(enm, lv_color_hex(p.text_main), 0);
@@ -2074,7 +2092,8 @@ static lv_obj_t *build_file_mgr_screen(rec_ui_ctx_t *ui) {
 
             char meta[96];
             if (ent->is_dir) {
-                snprintf(meta, sizeof(meta), "DIR  |  0%03o", ent->mode & 0777U);
+                snprintf(meta, sizeof(meta), "%s  |  0%03o",
+                         rec_tr(ui->lang, REC_STR_FM_DIR_TAG), ent->mode & 0777U);
             } else if (ent->size_bytes >= 1024ULL * 1024ULL) {
                 snprintf(meta, sizeof(meta), "%llu MiB  |  0%03o",
                          (unsigned long long)(ent->size_bytes / (1024ULL * 1024ULL)),
@@ -2186,7 +2205,7 @@ static lv_obj_t *build_file_mgr_screen(rec_ui_ctx_t *ui) {
         style_elevated_card(tb, ui->theme, p.danger_soft, 44);
         lv_obj_t *ltb = lv_label_create(tb);
         lv_label_set_long_mode(ltb, LV_LABEL_LONG_DOT);
-        lv_obj_set_width(ltb, 800);
+        lv_obj_set_size(ltb, 800, 54);
         lv_label_set_text(ltb, ui->status_banner);
         lv_obj_set_style_text_font(ltb, f_body, 0);
         lv_obj_set_style_text_color(ltb, lv_color_hex(p.danger), 0);
@@ -2235,7 +2254,7 @@ static lv_obj_t *build_fm_rename_sheet(rec_ui_ctx_t *ui) {
 
     lv_obj_t *lin = lv_label_create(ibox);
     lv_label_set_long_mode(lin, LV_LABEL_LONG_DOT);
-    lv_obj_set_width(lin, 796);
+    lv_obj_set_size(lin, 796, 46);
     lv_label_set_text(lin, ui->fm_rename_buf);
     lv_obj_set_style_text_font(lin, f_mono, 0);
     lv_obj_set_style_text_color(lin, lv_color_hex(p.text_main), 0);
@@ -2571,7 +2590,7 @@ static lv_obj_t *build_backup_flash_screen(rec_ui_ctx_t *ui) {
 
         lv_obj_t *fnm = lv_label_create(fcard);
         lv_label_set_long_mode(fnm, LV_LABEL_LONG_DOT);
-        lv_obj_set_width(fnm, 920);
+        lv_obj_set_size(fnm, 920, 64);
         lv_label_set_text(fnm, ui->selected_flash_name[0]
                                    ? ui->selected_flash_name
                                    : rec_tr(ui->lang, REC_STR_FLASH_NO_FILE));
@@ -2581,8 +2600,10 @@ static lv_obj_t *build_backup_flash_screen(rec_ui_ctx_t *ui) {
 
         lv_obj_t *fpth = lv_label_create(fcard);
         lv_label_set_long_mode(fpth, LV_LABEL_LONG_DOT);
-        lv_obj_set_width(fpth, 920);
-        lv_label_set_text(fpth, ui->selected_flash_file[0] ? ui->selected_flash_file : "/data/media/0 , /mnt/otg");
+        lv_obj_set_size(fpth, 920, 46);
+        lv_label_set_text(fpth, ui->selected_flash_file[0]
+                                    ? ui->selected_flash_file
+                                    : rec_tr(ui->lang, REC_STR_FLASH_PICK_HINT));
         lv_obj_set_style_text_font(fpth, f_mono, 0);
         lv_obj_set_style_text_color(fpth, lv_color_hex(p.text_sub), 0);
         lv_obj_set_pos(fpth, 44, 120);
@@ -2906,10 +2927,10 @@ static lv_obj_t *build_restore_select_screen(rec_ui_ctx_t *ui) {
             lv_obj_set_pos(ln, 112, 34);
 
             char meta[192];
-            snprintf(meta, sizeof(meta), "%u parts  |  %llu MiB  |  %s  |  %s",
+            snprintf(meta, sizeof(meta), rec_tr(ui->lang, REC_STR_RESTORE_META_FMT),
                      bs->part_count,
                      (unsigned long long)(bs->total_bytes / (1024ULL * 1024ULL)),
-                     bs->has_sha256sums ? "SHA256SUMS" : "RAW",
+                     rec_tr(ui->lang, bs->has_sha256sums ? REC_STR_RESTORE_HASH_OK : REC_STR_RESTORE_HASH_NONE),
                      bs->dir_path);
             lv_obj_t *lm = lv_label_create(r);
             lv_label_set_long_mode(lm, LV_LABEL_LONG_DOT);
@@ -3048,6 +3069,9 @@ static lv_obj_t *build_task_confirm_sheet(rec_ui_ctx_t *ui) {
     lv_obj_set_size(sbox, 1272, 680);
     style_elevated_card(sbox, ui->theme, p.card, 64);
 
+    if (ui->pending_task_kind != REC_TASK_NONE) {
+        format_task_summary(ui);
+    }
     lv_obj_t *ls = lv_label_create(sbox);
     lv_label_set_long_mode(ls, LV_LABEL_LONG_WRAP);
     lv_obj_set_width(ls, 1176);
@@ -3110,7 +3134,7 @@ static lv_obj_t *build_task_progress_screen(rec_ui_ctx_t *ui) {
 
     lv_obj_t *lstg = lv_label_create(pcard);
     lv_label_set_long_mode(lstg, LV_LABEL_LONG_DOT);
-    lv_obj_set_width(lstg, 1184);
+    lv_obj_set_size(lstg, 1184, 68);
     lv_obj_set_style_text_align(lstg, LV_TEXT_ALIGN_CENTER, 0);
     lv_label_set_text(lstg, ui->task_stage_text[0] ? ui->task_stage_text : rec_tr(ui->lang, hdr_id));
     lv_obj_set_style_text_font(lstg, f_card, 0);
@@ -3250,7 +3274,7 @@ static void on_wipe_confirm_clicked(lv_event_t *e) {
         emit_haptic(ui, REC_HAPTIC_CLICK);
         return;
     }
-    queue_action(ui, REC_ACT_EXECUTE_WIPE_F2FS_V2, REC_HAPTIC_UNLOCK);
+    queue_action(ui, REC_ACT_EXECUTE_WIPE_F2FS, REC_HAPTIC_UNLOCK);
 }
 
 static lv_obj_t *build_wipe_yes_sheet(rec_ui_ctx_t *ui) {
@@ -3492,8 +3516,9 @@ static lv_obj_t *build_terminal_screen(rec_ui_ctx_t *ui) {
     ui->lbl_term_cwd = lcwd;
 
     uint8_t h_lvl = ui->term_kb_height_lvl > 2U ? 1U : ui->term_kb_height_lvl;
-    static const char *const kHeightZh[3] = { "紧凑", "标准", "加高" };
-    static const char *const kHeightEn[3] = { "Low",  "Mid",  "High" };
+    static const rec_str_id_t kHeightIds[3] = {
+        REC_STR_TERM_KB_COMPACT, REC_STR_TERM_KB_STANDARD, REC_STR_TERM_KB_TALL
+    };
 
     lv_obj_t *hbar = lv_obj_create(scr);
     lv_obj_remove_flag(hbar, LV_OBJ_FLAG_SCROLLABLE);
@@ -3516,7 +3541,7 @@ static lv_obj_t *build_terminal_screen(rec_ui_ctx_t *ui) {
     lv_obj_center(l_hmin);
 
     lv_obj_t *l_hlvl = lv_label_create(hbar);
-    lv_label_set_text(l_hlvl, ui->lang == REC_LANG_EN ? kHeightEn[h_lvl] : kHeightZh[h_lvl]);
+    lv_label_set_text(l_hlvl, rec_tr(ui->lang, kHeightIds[h_lvl]));
     lv_obj_set_style_text_font(l_hlvl, f_body, 0);
     lv_obj_set_style_text_color(l_hlvl, lv_color_hex(p.accent_text), 0);
     lv_obj_center(l_hlvl);
@@ -4170,7 +4195,7 @@ static lv_obj_t *build_settings_screen(rec_ui_ctx_t *ui) {
     (void)make_pill_btn(
         tl_card, ui, 684, 108, 608, 132, 56,
         p.accent_soft, p.accent_text,
-        ui->lang == REC_LANG_ZH ? "简体中文" : "English",
+        rec_tr(ui->lang, REC_STR_SET_LANG_VALUE),
         f_card, REC_ACT_TOGGLE_LANG);
 
     return scr;
@@ -4341,18 +4366,18 @@ static lv_obj_t *build_advanced_screen(rec_ui_ctx_t *ui) {
     lv_obj_set_pos(lgt, 176, 58);
 
     lv_obj_t *lgs = lv_label_create(lg_card);
-    lv_label_set_text(lgs, "pstore  |  dmesg  |  recovery.log");
+    lv_label_set_text(lgs, rec_tr(ui->lang, REC_STR_ADV_LOG_SUB));
     lv_obj_set_style_text_font(lgs, f_body, 0);
     lv_obj_set_style_text_color(lgs, lv_color_hex(p.text_sub), 0);
     lv_obj_set_pos(lgs, 176, 140);
     (void)add_sdf_icon(lg_card, ui, REC_ICON_CHEVRON_R, 1244, 110);
 
-    /* 4. Export Full Rescue Diagnostics Bundle */
+    /* 4. Export Auto-Sanitized Fault Bundle */
     lv_obj_t *ex_card = lv_button_create(scr);
     lv_obj_set_pos(ex_card, 56, 1168);
     lv_obj_set_size(ex_card, 1328, 256);
     style_elevated_card(ex_card, ui->theme, p.card, 68);
-    lv_obj_set_user_data(ex_card, (void *)(uintptr_t)REC_ACT_EXPORT_RESCUE_BUNDLE);
+    lv_obj_set_user_data(ex_card, (void *)(uintptr_t)REC_ACT_EXPORT_FAULT_BUNDLE);
     lv_obj_add_event_cb(ex_card, on_action_clicked, LV_EVENT_CLICKED, ui);
     (void)add_sdf_icon(ex_card, ui, REC_ICON_TILE_UPDATE, 44, 80);
 
@@ -4367,6 +4392,13 @@ static lv_obj_t *build_advanced_screen(rec_ui_ctx_t *ui) {
     lv_obj_set_style_text_font(es, f_body, 0);
     lv_obj_set_style_text_color(es, lv_color_hex(p.text_sub), 0);
     lv_obj_set_pos(es, 176, 140);
+    (void)add_sdf_icon(ex_card, ui, REC_ICON_CHEVRON_R, 1244, 110);
+
+    ui->adv_items[0] = se_card;
+    ui->adv_items[1] = pin_card;
+    ui->adv_items[2] = lg_card;
+    ui->adv_items[3] = ex_card;
+    refresh_adv_focus_ring(ui);
 
     return scr;
 }
@@ -4487,10 +4519,13 @@ static lv_obj_t *build_log_viewer_screen(rec_ui_ctx_t *ui) {
     lv_obj_set_style_border_width(box, 0, 0);
     lv_obj_set_style_pad_all(box, 36, 0);
 
+    rec_str_id_t empty_log_id = (ui->log_tab == 0)
+                                    ? REC_STR_LOG_EMPTY_CRASH
+                                    : (ui->log_tab == 1 ? REC_STR_LOG_EMPTY_KERNEL : REC_STR_LOG_EMPTY);
     lv_obj_t *lb = lv_label_create(box);
     lv_label_set_long_mode(lb, LV_LABEL_LONG_WRAP);
     lv_obj_set_width(lb, 1236);
-    lv_label_set_text(lb, ui->log_text[0] ? ui->log_text : "(clean)");
+    lv_label_set_text(lb, ui->log_text[0] ? ui->log_text : rec_tr(ui->lang, empty_log_id));
     lv_obj_set_style_text_font(lb, f_mono, 0);
     lv_obj_set_style_text_color(lb, lv_color_hex(0xE2E8F0U), 0);
     ui->lbl_log_body = lb;
@@ -4530,9 +4565,9 @@ static void refresh_pin_widgets(rec_ui_ctx_t *ui) {
         } else if (ui->pin_pad_mode == REC_PIN_MODE_VERIFY_FOR_CLEAR) {
             hid = REC_STR_PIN_VERIFY_CUR_CLEAR_MSG;
         } else if (ui->pin_pad_mode == REC_PIN_MODE_SET_FIRST) {
-            hid = REC_STR_PIN_SET_NEW_TITLE;
+            hid = REC_STR_PIN_SET_NEW_MSG;
         } else if (ui->pin_pad_mode == REC_PIN_MODE_CONFIRM_SECOND) {
-            hid = REC_STR_PIN_CONFIRM_NEW_TITLE;
+            hid = REC_STR_PIN_CONFIRM_NEW_MSG;
         } else if (!ui->pin_gate_locked && ui->pin_state && ui->pin_state->unlocked) {
             hid = REC_STR_PIN_UNLOCKED_MSG;
         }
@@ -4779,7 +4814,7 @@ static lv_obj_t *build_pin_screen(rec_ui_ctx_t *ui) {
     return scr;
 }
 
-/* === On-Demand Wi-Fi Networking & Parallel Wireless HDC Page === */
+/* === On-Demand WLAN & Parallel Wireless HDC Page === */
 static void on_wifi_master_sw_clicked(lv_event_t *e) {
     if (lv_event_get_code(e) != LV_EVENT_CLICKED) return;
     rec_ui_ctx_t *ui = (rec_ui_ctx_t *)lv_event_get_user_data(e);
@@ -4788,9 +4823,10 @@ static void on_wifi_master_sw_clicked(lv_event_t *e) {
     ui->wifi_req_enable = on;
     ui->wifi_snap.enabled = on;
     ui->wifi_snap.state = on ? REC_WIFI_STARTING : REC_WIFI_OFF;
-    snprintf(ui->wifi_snap.status_msg, sizeof(ui->wifi_snap.status_msg),
-             on ? (ui->lang == REC_LANG_EN ? "Loading MT6639 driver..." : "正在按需加载无线驱动...")
-                : (ui->lang == REC_LANG_EN ? "WLAN Off" : "WLAN 已关闭"));
+    ui->wifi_snap.status_code = on ? REC_WSTAT_STARTING : REC_WSTAT_OFF;
+    ui->wifi_snap.status_err = 0;
+    snprintf(ui->wifi_snap.status_msg, sizeof(ui->wifi_snap.status_msg), "%s",
+             rec_tr(ui->lang, on ? REC_STR_WIFI_ST_STARTING : REC_STR_WIFI_ST_OFF));
     queue_action(ui, REC_ACT_WIFI_TOGGLE, REC_HAPTIC_TOGGLE);
     rec_ui_show_view(ui, REC_VIEW_WIFI);
 }
@@ -4833,6 +4869,102 @@ static const char *wifi_band_label(int32_t freq_mhz) {
     return "WLAN";
 }
 
+static void format_wifi_status_text(const rec_ui_ctx_t *ui, const rec_wifi_snapshot_t *ws,
+                                    char *out, size_t cap) {
+    if (!out || cap == 0U) return;
+    if (!ui || !ws) {
+        out[0] = '\0';
+        return;
+    }
+    rec_lang_t lang = ui->lang;
+    switch (ws->status_code) {
+        case REC_WSTAT_OFF:
+            snprintf(out, cap, "%s", rec_tr(lang, REC_STR_WIFI_ST_OFF));
+            return;
+        case REC_WSTAT_STARTING:
+            snprintf(out, cap, "%s", rec_tr(lang, REC_STR_WIFI_ST_STARTING));
+            return;
+        case REC_WSTAT_SCANNING:
+            snprintf(out, cap, "%s", rec_tr(lang, REC_STR_WIFI_ST_SCANNING));
+            return;
+        case REC_WSTAT_SCANNING_FOUND:
+            snprintf(out, cap, rec_tr(lang, REC_STR_WIFI_ST_SCANNING_FOUND_FMT),
+                     (unsigned)ws->ap_count);
+            return;
+        case REC_WSTAT_READY:
+            snprintf(out, cap, "%s", rec_tr(lang, REC_STR_WIFI_ST_READY));
+            return;
+        case REC_WSTAT_FOUND_APS:
+            if (ws->ap_count == 1U) {
+                snprintf(out, cap, "%s", rec_tr(lang, REC_STR_WIFI_ST_FOUND_ONE));
+            } else if (ws->ap_count > 1U) {
+                snprintf(out, cap, rec_tr(lang, REC_STR_WIFI_ST_FOUND_MANY_FMT),
+                         (unsigned)ws->ap_count);
+            } else {
+                snprintf(out, cap, "%s", rec_tr(lang, REC_STR_WIFI_ST_NONE_FOUND));
+            }
+            return;
+        case REC_WSTAT_NONE_FOUND:
+            snprintf(out, cap, "%s", rec_tr(lang, REC_STR_WIFI_ST_NONE_FOUND));
+            return;
+        case REC_WSTAT_DISCONNECTED:
+            snprintf(out, cap, "%s", rec_tr(lang, REC_STR_WIFI_ST_DISCONNECTED));
+            return;
+        case REC_WSTAT_CONNECTING:
+            snprintf(out, cap, "%s", rec_tr(lang, REC_STR_WIFI_ST_CONNECTING));
+            return;
+        case REC_WSTAT_RETRYING:
+            snprintf(out, cap, "%s", rec_tr(lang, REC_STR_WIFI_ST_RETRYING));
+            return;
+        case REC_WSTAT_OBTAINING_IP:
+            snprintf(out, cap, "%s", rec_tr(lang, REC_STR_WIFI_ST_OBTAINING_IP));
+            return;
+        case REC_WSTAT_CONNECTED:
+            snprintf(out, cap, "%s", rec_tr(lang, REC_STR_WIFI_CONNECTED_TAG));
+            return;
+        case REC_WSTAT_ERR_PASS_SHORT:
+            snprintf(out, cap, "%s", rec_tr(lang, REC_STR_WIFI_ST_ERR_PASS_SHORT));
+            return;
+        case REC_WSTAT_ERR_PASS_INVALID:
+            snprintf(out, cap, "%s", rec_tr(lang, REC_STR_WIFI_ST_ERR_PASS_INVALID));
+            return;
+        case REC_WSTAT_ERR_AUTH_FAIL:
+            snprintf(out, cap, "%s", rec_tr(lang, REC_STR_WIFI_ST_ERR_AUTH_FAIL));
+            return;
+        case REC_WSTAT_ERR_DHCP_FAIL:
+            snprintf(out, cap, "%s", rec_tr(lang, REC_STR_WIFI_ST_ERR_DHCP_FAIL));
+            return;
+        case REC_WSTAT_ERR_HW_FAIL:
+            snprintf(out, cap, rec_tr(lang, REC_STR_WIFI_ST_ERR_HW_FAIL_FMT),
+                     (int)ws->status_err);
+            return;
+        case REC_WSTAT_ERR_CFG_FAIL:
+            snprintf(out, cap, "%s", rec_tr(lang, REC_STR_WIFI_ST_ERR_CFG_FAIL));
+            return;
+        case REC_WSTAT_ERR_SCAN_FAIL:
+            snprintf(out, cap, "%s", rec_tr(lang, REC_STR_WIFI_ST_ERR_SCAN_FAIL));
+            return;
+        case REC_WSTAT_NONE:
+        default:
+            break;
+    }
+    if (ws->status_msg[0]) {
+        snprintf(out, cap, "%s", ws->status_msg);
+        return;
+    }
+    if (ws->state == REC_WIFI_OFF) {
+        snprintf(out, cap, "%s", rec_tr(lang, REC_STR_WIFI_ST_OFF));
+    } else if (ws->state == REC_WIFI_STARTING) {
+        snprintf(out, cap, "%s", rec_tr(lang, REC_STR_WIFI_ST_STARTING));
+    } else if (ws->state == REC_WIFI_SCANNING) {
+        snprintf(out, cap, "%s", rec_tr(lang, REC_STR_WIFI_ST_SCANNING));
+    } else if (ws->state == REC_WIFI_CONNECTED) {
+        snprintf(out, cap, "%s", rec_tr(lang, REC_STR_WIFI_CONNECTED_TAG));
+    } else {
+        snprintf(out, cap, "%s", rec_tr(lang, REC_STR_WIFI_ST_READY));
+    }
+}
+
 static lv_obj_t *build_wifi_screen(rec_ui_ctx_t *ui) {
     rec_palette_t p = get_palette(ui->theme);
     const lv_font_t *f_card = font_or(ui->font_card, LV_FONT_DEFAULT);
@@ -4847,12 +4979,15 @@ static lv_obj_t *build_wifi_screen(rec_ui_ctx_t *ui) {
     int is_conn = (is_on && ws->state == REC_WIFI_CONNECTED && ws->ip_addr[0] != '\0');
 
     if (is_on) {
-        int busy = (ws->state == REC_WIFI_STARTING || ws->state == REC_WIFI_SCANNING);
-        (void)make_pill_btn(scr, ui, 1148, 178, 236, 88, 44,
+        int starting = (ws->state == REC_WIFI_STARTING);
+        int scanning = (ws->state == REC_WIFI_SCANNING);
+        int busy = (starting || scanning);
+        rec_str_id_t btn_sid = starting ? REC_STR_WIFI_STARTING_BTN
+                                        : (scanning ? REC_STR_WIFI_SCANNING_BTN : REC_STR_WIFI_SCAN_BTN);
+        (void)make_pill_btn(scr, ui, 1100, 178, 284, 88, 44,
                             busy ? p.card_inner : p.accent_soft,
                             busy ? p.text_sub : p.accent_text,
-                            busy ? (ui->lang == REC_LANG_EN ? "Busy..." : "扫描中...")
-                                 : rec_tr(ui->lang, REC_STR_WIFI_SCAN_BTN),
+                            rec_tr(ui->lang, btn_sid),
                             f_body, REC_ACT_WIFI_SCAN);
     }
 
@@ -4884,7 +5019,7 @@ static lv_obj_t *build_wifi_screen(rec_ui_ctx_t *ui) {
     lv_obj_center(sw1);
     style_hmos_switch(sw1, ui->theme, p.accent, is_on, 0);
 
-    if (!is_on) {
+    if (!is_on && ws->state != REC_WIFI_ERROR) {
         lv_obj_t *lh = lv_label_create(c1);
         lv_label_set_long_mode(lh, LV_LABEL_LONG_WRAP);
         lv_obj_set_width(lh, 1224);
@@ -4893,10 +5028,12 @@ static lv_obj_t *build_wifi_screen(rec_ui_ctx_t *ui) {
         lv_obj_set_style_text_color(lh, lv_color_hex(p.text_sub), 0);
         lv_obj_set_pos(lh, 48, 136);
     } else if (!is_conn) {
+        char st_line[128];
+        format_wifi_status_text(ui, ws, st_line, sizeof(st_line));
         lv_obj_t *ls = lv_label_create(c1);
         lv_label_set_long_mode(ls, LV_LABEL_LONG_DOT);
         lv_obj_set_size(ls, 1224, 56);
-        lv_label_set_text(ls, ws->status_msg[0] ? ws->status_msg : "WLAN 就绪");
+        lv_label_set_text(ls, st_line);
         lv_obj_set_style_text_font(ls, f_body, 0);
         lv_obj_set_style_text_color(
             ls, lv_color_hex(ws->state == REC_WIFI_ERROR ? p.danger : p.accent_text), 0);
@@ -4942,7 +5079,7 @@ static lv_obj_t *build_wifi_screen(rec_ui_ctx_t *ui) {
 
         char gw_line[128];
         snprintf(gw_line, sizeof(gw_line), "%s %s   DNS %s   %d dBm",
-                 ui->lang == REC_LANG_EN ? "GW" : "网关",
+                 rec_tr(ui->lang, REC_STR_WIFI_GW_LABEL),
                  ws->gateway[0] ? ws->gateway : "-",
                  ws->dns_addr[0] ? ws->dns_addr : "-",
                  (int)ws->connected_rssi_dbm);
@@ -5009,10 +5146,7 @@ static lv_obj_t *build_wifi_screen(rec_ui_ctx_t *ui) {
         lv_obj_set_width(lsub2, 1224);
         lv_label_set_text(
             lsub2,
-            !ws->pin_allowed
-                ? (ui->lang == REC_LANG_EN ? "Unlock 6-digit PIN first to enable Wireless HDC"
-                                           : "需先解锁 6 位恢复密码后方可启用无线 HDC")
-                : rec_tr(ui->lang, REC_STR_WIFI_WHDC_SUB));
+            rec_tr(ui->lang, !ws->pin_allowed ? REC_STR_WIFI_WHDC_PIN_LOCKED : REC_STR_WIFI_WHDC_SUB));
         lv_obj_set_style_text_font(lsub2, f_body, 0);
         lv_obj_set_style_text_color(lsub2, lv_color_hex(p.text_sub), 0);
         lv_obj_set_pos(lsub2, 48, 140);
@@ -5046,9 +5180,10 @@ static lv_obj_t *build_wifi_screen(rec_ui_ctx_t *ui) {
 
         if (ws->ap_count == 0U) {
             lv_obj_t *le = lv_label_create(list);
-            lv_label_set_text(le, ws->state == REC_WIFI_SCANNING || ws->state == REC_WIFI_STARTING
-                                      ? (ui->lang == REC_LANG_EN ? "Searching nearby networks..." : "正在搜索周边无线网络...")
-                                      : (ui->lang == REC_LANG_EN ? "No networks found, tap Scan" : "暂未发现网络，可点击右上角刷新"));
+            lv_label_set_text(le, rec_tr(ui->lang,
+                                         (ws->state == REC_WIFI_SCANNING || ws->state == REC_WIFI_STARTING)
+                                             ? REC_STR_WIFI_SEARCHING_EMPTY
+                                             : REC_STR_WIFI_NO_NET_EMPTY));
             lv_obj_set_style_text_font(le, f_body, 0);
             lv_obj_set_style_text_color(le, lv_color_hex(p.text_sub), 0);
             lv_obj_center(le);
@@ -5072,7 +5207,7 @@ static lv_obj_t *build_wifi_screen(rec_ui_ctx_t *ui) {
 
                 const char *sec_s = (ap->sec == REC_WIFI_SEC_WPA3) ? "WPA3"
                                   : (ap->sec == REC_WIFI_SEC_WPA2) ? "WPA2"
-                                  : (ui->lang == REC_LANG_EN ? "Open" : "开放");
+                                  : rec_tr(ui->lang, REC_STR_WIFI_SEC_OPEN);
                 char meta[96];
                 snprintf(meta, sizeof(meta), "%s   %s   %d dBm",
                          wifi_band_label(ap->freq_mhz), sec_s, (int)ap->rssi_dbm);
@@ -5093,7 +5228,7 @@ static lv_obj_t *build_wifi_screen(rec_ui_ctx_t *ui) {
                 style_elevated_card(badge, ui->theme, ap->connected ? ok_bg : p.card, 32);
                 lv_obj_t *lb = lv_label_create(badge);
                 lv_label_set_text(lb, ap->connected
-                                          ? (ui->lang == REC_LANG_EN ? "Connected" : "已连接")
+                                          ? rec_tr(ui->lang, REC_STR_WIFI_CONNECTED_TAG)
                                           : sec_s);
                 lv_obj_set_style_text_font(lb, f_mono, 0);
                 lv_obj_set_style_text_color(lb, lv_color_hex(ap->connected ? ok_fg : p.text_sub), 0);
@@ -5341,7 +5476,7 @@ static lv_obj_t *build_wifi_pass_sheet(rec_ui_ctx_t *ui) {
     lv_obj_set_user_data(bdel, (void *)(intptr_t)WPASS_K_BS);
     lv_obj_add_event_cb(bdel, on_wifi_pass_key_clicked, LV_EVENT_CLICKED, ui);
     lv_obj_t *ldel = lv_label_create(bdel);
-    lv_label_set_text(ldel, ui->lang == REC_LANG_EN ? "DEL" : "退格");
+    lv_label_set_text(ldel, rec_tr(ui->lang, REC_STR_KEY_DEL));
     lv_obj_set_style_text_font(ldel, f_body, 0);
     lv_obj_set_style_text_color(ldel, lv_color_hex(p.text_main), 0);
     lv_obj_center(ldel);
@@ -5361,7 +5496,7 @@ static lv_obj_t *build_wifi_pass_sheet(rec_ui_ctx_t *ui) {
         const char *lbl = "";
         if (i == 0) lbl = ui->wifi_pass_sym ? "ABC" : "?123";
         else if (i == 1) lbl = rec_tr(ui->lang, REC_STR_TERM_SPACE);
-        else if (i == 2) lbl = ui->lang == REC_LANG_EN ? "Clear" : "清空";
+        else if (i == 2) lbl = rec_tr(ui->lang, REC_STR_KEY_CLEAR);
         else lbl = rec_tr(ui->lang, REC_STR_WIFI_CONNECT_BTN);
 
         lv_obj_t *bb = lv_button_create(sh);
@@ -5553,6 +5688,7 @@ static void clear_widget_refs(rec_ui_ctx_t *ui) {
     ui->lbl_toast = NULL;
     ui->box_toast = NULL;
     memset(ui->home_items, 0, sizeof(ui->home_items));
+    memset(ui->adv_items, 0, sizeof(ui->adv_items));
     ui->lbl_wifi_pass_in = NULL;
     ui->lbl_wipe_input = NULL;
     ui->lbl_wipe_hint = NULL;
@@ -5704,6 +5840,7 @@ int rec_ui_init(rec_ui_ctx_t *ui,
 
     ui->theme = initial_theme;
     ui->lang = REC_LANG_ZH;
+    rec_i18n_set_active_lang(ui->lang);
     ui->return_view = REC_VIEW_HOME;
     ui->pin_state = pin_state;
     if (pin_state && pin_state->configured && !pin_state->unlocked) {
@@ -5743,6 +5880,7 @@ int rec_ui_init(rec_ui_ctx_t *ui,
     rec_term_init(&ui->terminal, "/");
     ui->term_kb_height_lvl = 1U; /* Standard normal-IME horizontal keycap height */
     ui->wifi_snap.state = REC_WIFI_OFF;
+    ui->wifi_snap.status_code = REC_WSTAT_OFF;
     ui->wifi_snap.wireless_hdc_enabled = 1;
     ui->wifi_snap.wireless_hdc_port = REC_WIFI_TCP_HDC_PORT;
     ui->wifi_snap.pin_allowed = 1;
@@ -5857,7 +5995,11 @@ void rec_ui_set_theme(rec_ui_ctx_t *ui, rec_ui_theme_t theme) {
 
 void rec_ui_set_lang(rec_ui_ctx_t *ui, rec_lang_t lang) {
     if (!ui) return;
+    if (ui->lang != lang) {
+        ui->status_banner[0] = '\0';
+    }
     ui->lang = lang;
+    rec_i18n_set_active_lang(lang);
     rebuild_active_screen(ui);
 }
 
@@ -6133,14 +6275,14 @@ void rec_ui_update_fastbootd_info(rec_ui_ctx_t *ui, uint64_t dl_mib,
     ui->fastbootd_flashed_count = flashed_count;
     if (last_cmd) snprintf(ui->fastbootd_last_cmd, sizeof(ui->fastbootd_last_cmd), "%s", last_cmd);
     if (ui->current_view == REC_VIEW_FASTBOOTD && ui->lbl_fb_stats) {
-        char st[512];
+        char buf_val[48], st[512];
+        snprintf(buf_val, sizeof(buf_val), "%llu MiB",
+                 (unsigned long long)(ui->fastbootd_dl_mib ? ui->fastbootd_dl_mib : 512ULL));
         snprintf(st, sizeof(st),
-                 "[fastbootd] transport=ffs.fastboot  pool=%llu MiB  flashed=%u\n"
-                 "[guard] physical GPT, xloader, bl2, uefi, tee, persist write-protected\n"
-                 "> %s",
-                 (unsigned long long)(ui->fastbootd_dl_mib ? ui->fastbootd_dl_mib : 512ULL),
+                 rec_tr(ui->lang, REC_STR_FB_LOG_HEADER_FMT),
+                 buf_val,
                  ui->fastbootd_flashed_count,
-                 ui->fastbootd_last_cmd);
+                 ui->fastbootd_last_cmd[0] ? ui->fastbootd_last_cmd : rec_tr(ui->lang, REC_STR_FB_WAITING_CMD));
         lv_label_set_text((lv_obj_t *)ui->lbl_fb_stats, st);
     }
 }
@@ -6155,16 +6297,37 @@ void rec_ui_set_log_content(rec_ui_ctx_t *ui, int log_tab, const char *text) {
 void rec_ui_focus_step(rec_ui_ctx_t *ui, int delta) {
     if (!ui || ui->pin_gate_locked || ui->screen_guard.state != REC_SCR_ACTIVE_UNLOCKED) return;
     emit_haptic(ui, REC_HAPTIC_CLICK);
-    if (ui->current_view != REC_VIEW_HOME) return;
-    int next = ui->focused_home_idx + delta;
-    while (next < 0) next += REC_UI_HOME_ITEMS;
-    next %= REC_UI_HOME_ITEMS;
-    ui->focused_home_idx = next;
-    refresh_home_focus_ring(ui);
+    if (ui->current_view == REC_VIEW_HOME) {
+        int next = ui->focused_home_idx + delta;
+        while (next < 0) next += REC_UI_HOME_ITEMS;
+        next %= REC_UI_HOME_ITEMS;
+        ui->focused_home_idx = next;
+        refresh_home_focus_ring(ui);
+    } else if (ui->current_view == REC_VIEW_ADVANCED) {
+        int next = ui->focused_adv_idx + delta;
+        while (next < 0) next += REC_UI_ADV_ITEMS;
+        next %= REC_UI_ADV_ITEMS;
+        ui->focused_adv_idx = next;
+        refresh_adv_focus_ring(ui);
+    }
 }
 
 void rec_ui_activate_focused(rec_ui_ctx_t *ui) {
     if (!ui || ui->pin_gate_locked || ui->screen_guard.state != REC_SCR_ACTIVE_UNLOCKED) return;
+    if (ui->current_view == REC_VIEW_ADVANCED) {
+        int aidx = ui->focused_adv_idx;
+        if (aidx == 0) {
+            emit_haptic(ui, REC_HAPTIC_CLICK);
+            rec_ui_show_view(ui, REC_VIEW_SELINUX_PICKER);
+        } else if (aidx == 1) {
+            queue_action(ui, REC_ACT_OPEN_PIN_PAD, REC_HAPTIC_CLICK);
+        } else if (aidx == 2) {
+            queue_action(ui, REC_ACT_OPEN_LOG_VIEWER, REC_HAPTIC_CLICK);
+        } else if (aidx == 3) {
+            queue_action(ui, REC_ACT_EXPORT_FAULT_BUNDLE, REC_HAPTIC_CLICK);
+        }
+        return;
+    }
     if (ui->current_view != REC_VIEW_HOME) {
         queue_action(ui, REC_ACT_BACK_HOME, REC_HAPTIC_CLICK);
         return;

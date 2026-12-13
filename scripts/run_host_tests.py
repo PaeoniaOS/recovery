@@ -23,10 +23,24 @@ LVGL_KEEP_PREFIXES = (
 )
 
 CORE_SRC_NAMES = [
-    "rec_lz4.c", "rec_crypto.c", "rec_boot_ctrl.c", "rec_pin_auth.c",
-    "rec_liblp.c", "rec_fastbootd.c", "rec_ota_engine.c", "rec_storage_box.c",
-    "rec_file_mgr.c", "rec_hdc_sideload.c", "rec_i18n.c", "rec_intro_anim.c",
-    "rec_screen_guard.c", "rec_sdf_icons.c", "rec_terminal.c", "rec_wifi.c",
+    "rec_lz4.c",
+    "rec_crypto.c",
+    "rec_boot_ctrl.c",
+    "rec_pin_auth.c",
+    "rec_liblp.c",
+    "rec_fastbootd.c",
+    "rec_ota_engine.c",
+    "rec_storage_box.c",
+    "rec_log_export.c",
+    "rec_file_mgr.c",
+    "rec_hdc_sideload.c",
+    "rec_i18n.c",
+    "rec_intro_anim.c",
+    "rec_screen_guard.c",
+    "rec_sdf_icons.c",
+    "rec_terminal.c",
+    "rec_wifi.c",
+    "rec_charger.c",
     "rec_ui.c",
 ]
 
@@ -51,7 +65,7 @@ def run_mode(
     test_src: Path,
     workers: int,
 ) -> None:
-    mode_dir = build_dir / mode
+    mode_dir = build_dir / f"{mode}_{test_src.stem}"
     (mode_dir / "lvgl").mkdir(parents=True, exist_ok=True)
     (mode_dir / "own").mkdir(parents=True, exist_ok=True)
 
@@ -115,8 +129,8 @@ def run_mode(
     sys.stdout.write(rr.stdout)
     sys.stderr.write(rr.stderr)
     if rr.returncode != 0:
-        raise RuntimeError(f"Test run failed ({mode}) exit={rr.returncode}")
-    print(f"[PASS] mode={mode}")
+        raise RuntimeError(f"Test run failed ({mode}, {test_src.name}) exit={rr.returncode}")
+    print(f"[PASS] suite={test_src.name} mode={mode}")
 
 
 def main() -> int:

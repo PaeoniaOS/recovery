@@ -6,6 +6,7 @@
 #include "rec_crypto.h"
 #include "rec_liblp.h"
 
+#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -251,9 +252,139 @@ int djbc_unpack_block(const uint8_t raw[DJBC_BLOCK_SIZE], djbc_block_t *out) {
     return 1;
 }
 
-int djbc_write_oneshot(const char *misc_path, uint32_t target_mode,
-                       const char *ota_pkg_path, uint32_t nonce,
-                       char *err_buf, size_t err_cap) {
+static int parse_proc_slot_token(const char *txt, char out_slot[4]) {
+    if (!txt || !txt[0] || !out_slot) return 0;
+    const char *key = "androidboot.slot_suffix";
+    const size_t klen = strlen(key);
+    int found = 0;
+    char chosen[4] = {0};
+
+    const char *p = txt;
+    while ((p = strstr(p, key)) != NULL) {
+        if (p != txt && !isspace((unsigned char)p[-1]) && p[-1] != ';') {
+            p += klen;
+            continue;
+        }
+        const char *q = p + klen;
+        while (*q == ' ' || *q == '\t') q++;
+        if (*q != '=') {
+            p += klen;
+            continue;
+        }
+        q++;
+        while (*q == ' ' || *q == '\t') q++;
+        char quote_ch = 0;
+        if (*q == '"' || *q == '\'') {
+            quote_ch = *q;
+            q++;
+        }
+        if ((q[0] == '_' && (q[1] == 'a' || q[1] == 'b')) &&
+            ((quote_ch != 0 && q[2] == quote_ch &&
+              (q[3] == '\0' || isspace((unsigned char)q[3]) || q[3] == ';')) ||
+             (quote_ch == 0 &&
+              (q[2] == '\0' || isspace((unsigned char)q[2]) || q[2] == ';')))) {
+            if (found && (chosen[1] != q[1])) {
+                return -1; /* conflicting slot tokens */
+            }
+            chosen[0] = '_';
+            chosen[1] = q[1];
+            chosen[2] = '\0';
+            chosen[3] = '\0';
+            found = 1;
+        } else {
+            return -1; /* malformed or non-whitelisted slot_suffix */
+        }
+        p = q + 2;
+    }
+    if (found) {
+        memcpy(out_slot, chosen, 4U);
+        return 1;
+    }
+    return 0;
+}
+
+static int read_small_proc_file(const char *path, char *out, size_t cap) {
+    if (!path || !out || cap < 2U) return -1;
+    out[0] = '\0';
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    size_t got = 0U;
+    while (got < cap - 1U) {
+        ssize_t n = read(fd, out + got, cap - 1U - got);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (n == 0) break;
+        got += (size_t)n;
+    }
+    close(fd);
+    if (got == 0U) return -1;
+    out[got] = '\0';
+    return 0;
+}
+
+int rec_boot_ctrl_resolve_slot_sources(const char *misc_path,
+                                       const char *explicit_slot,
+                                       const char *cmdline_text,
+                                       const char *bootconfig_text,
+                                       char out_slot[4]) {
+    if (!out_slot) return -1;
+    memset(out_slot, 0, 4U);
+    if (explicit_slot && explicit_slot[0]) {
+        if (strcmp(explicit_slot, "_a") != 0 && strcmp(explicit_slot, "_b") != 0) {
+            return -1;
+        }
+        memcpy(out_slot, explicit_slot, 3U);
+        return 0;
+    }
+    /* Priority 1: valid BCAB active slot already recorded in misc+0x0800 */
+    char bcab_slot[4] = {0};
+    if (misc_path && misc_path[0] &&
+        rec_bcab_read_active_slot(misc_path, bcab_slot) == 0 &&
+        (strcmp(bcab_slot, "_a") == 0 || strcmp(bcab_slot, "_b") == 0)) {
+        memcpy(out_slot, bcab_slot, 3U);
+        return 0;
+    }
+    /* Priority 2: active kernel /proc/cmdline or /proc/bootconfig slot_suffix */
+    char cmd_slot[4] = {0};
+    char bc_slot[4] = {0};
+    int has_cmd = (cmdline_text && cmdline_text[0]) ? parse_proc_slot_token(cmdline_text, cmd_slot) : 0;
+    int has_bc  = (bootconfig_text && bootconfig_text[0]) ? parse_proc_slot_token(bootconfig_text, bc_slot) : 0;
+    if (has_cmd == 1 && has_bc == 1 && strcmp(cmd_slot, bc_slot) == 0) {
+        memcpy(out_slot, cmd_slot, 3U);
+        return 0;
+    }
+    if (has_cmd == 1 && has_bc == 0) {
+        memcpy(out_slot, cmd_slot, 3U);
+        return 0;
+    }
+    if (has_bc == 1 && has_cmd == 0) {
+        memcpy(out_slot, bc_slot, 3U);
+        return 0;
+    }
+    /* Priority 3: safe default fallback "_b" */
+    memcpy(out_slot, "_b", 3U);
+    return 0;
+}
+
+static int djbc_resolve_slot_hint(const char *misc_path, const char *explicit_slot,
+                                  char out_slot[4]) {
+    if (explicit_slot && explicit_slot[0]) {
+        return rec_boot_ctrl_resolve_slot_sources(NULL, explicit_slot, NULL, NULL, out_slot);
+    }
+    char cmd_buf[4096];
+    char bc_buf[8192];
+    const char *cmd_p = (read_small_proc_file("/proc/cmdline", cmd_buf, sizeof(cmd_buf)) == 0)
+                            ? cmd_buf : NULL;
+    const char *bc_p  = (read_small_proc_file("/proc/bootconfig", bc_buf, sizeof(bc_buf)) == 0)
+                            ? bc_buf : NULL;
+    return rec_boot_ctrl_resolve_slot_sources(misc_path, NULL, cmd_p, bc_p, out_slot);
+}
+
+int djbc_write_oneshot_slot(const char *misc_path, const char *slot_suffix,
+                            uint32_t target_mode, const char *ota_pkg_path,
+                            uint32_t nonce, char *err_buf, size_t err_cap) {
     const char *path = (misc_path && misc_path[0]) ? misc_path : REC_MISC_DEFAULT_PATH;
     if (target_mode > DJBC_MODE_WIPE_DATA) {
         bc_set_err(err_buf, err_cap, "invalid DJBC target_mode");
@@ -265,6 +396,12 @@ int djbc_write_oneshot(const char *misc_path, uint32_t target_mode,
             bc_set_err(err_buf, err_cap, "invalid or overlong AUTO_OTA package path");
             return -2;
         }
+    }
+
+    char resolved_slot[4] = {0};
+    if (djbc_resolve_slot_hint(path, slot_suffix, resolved_slot) != 0) {
+        bc_set_err(err_buf, err_cap, "invalid DJBC slot_suffix (only _a or _b allowed)");
+        return -1;
     }
 
     int fd = open(path, O_RDWR | O_CLOEXEC);
@@ -292,7 +429,7 @@ int djbc_write_oneshot(const char *misc_path, uint32_t target_mode,
     blk.version = DJBC_VERSION_V1;
     blk.flags = DJBC_FLAG_ONESHOT | DJBC_FLAG_SAFE_BRI25;
     blk.target_mode = target_mode;
-    memcpy(blk.slot_hint, "_b", 3U);
+    memcpy(blk.slot_hint, resolved_slot, 3U);
     blk.nonce = nonce;
     if (ota_pkg_path && ota_pkg_path[0]) {
         snprintf(blk.ota_pkg_path, sizeof(blk.ota_pkg_path), "%s", ota_pkg_path);
@@ -313,6 +450,13 @@ int djbc_write_oneshot(const char *misc_path, uint32_t target_mode,
     close(fd);
     bc_set_err(err_buf, err_cap, "");
     return 0;
+}
+
+int djbc_write_oneshot(const char *misc_path, uint32_t target_mode,
+                       const char *ota_pkg_path, uint32_t nonce,
+                       char *err_buf, size_t err_cap) {
+    return djbc_write_oneshot_slot(misc_path, NULL, target_mode, ota_pkg_path,
+                                   nonce, err_buf, err_cap);
 }
 
 int djbc_peek_oneshot(const char *misc_path, djbc_block_t *out_cmd) {

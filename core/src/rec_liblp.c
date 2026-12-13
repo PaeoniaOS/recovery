@@ -1,10 +1,12 @@
 /* SPDX-License-Identifier: Apache-2.0
- * rec_liblp.c - Clean-Room Android `liblp` v10.x Parser, Writer & `dm-linear` Mapper
+ * rec_liblp.c - Independent Android `liblp` v10.x Parser, Writer & `dm-linear` Mapper
  */
 #define _GNU_SOURCE
 #include "rec_liblp.h"
 #include "rec_crypto.h"
+#include "rec_ota_engine.h"
 
+#include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -91,39 +93,267 @@ static int verify_zeroed_sha256(const uint8_t *blob, size_t len, size_t sha_off)
     return rec_ct_memeq(calc, blob + sha_off, 32U);
 }
 
-static int is_slot_a_name(const char *name) {
-    if (!name) return 1;
+static char lp_slot_suffix_char(const char *name) {
+    if (!name) return '\0';
     size_t n = strlen(name);
-    return (n >= 2U && name[n - 2U] == '_' && name[n - 1U] == 'a') ? 1 : 0;
+    if (n >= 2U && name[n - 2U] == '_' && (name[n - 1U] == 'a' || name[n - 1U] == 'b')) {
+        return name[n - 1U];
+    }
+    return '\0';
+}
+
+static int lp_has_double_slot_suffix(const char *name) {
+    if (!name) return 0;
+    size_t n = strlen(name);
+    if (n < 4U) return 0;
+    char c1 = (char)tolower((unsigned char)name[n - 3U]);
+    char c2 = (char)tolower((unsigned char)name[n - 1U]);
+    return (name[n - 4U] == '_' && (c1 == 'a' || c1 == 'b') &&
+            name[n - 2U] == '_' && (c2 == 'a' || c2 == 'b')) ? 1 : 0;
 }
 
 static int is_safe_lp_name(const char *name) {
     if (!name || name[0] == '\0') return 0;
     size_t n = strlen(name);
     if (n > 36U) return 0;
-    if (is_slot_a_name(name)) return 0;
+    if (lp_has_double_slot_suffix(name)) return 0;
+    char lower[37];
     for (size_t i = 0; i < n; ++i) {
         char c = name[i];
         if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
               (c >= '0' && c <= '9') || c == '_' || c == '-')) {
             return 0;
         }
+        lower[i] = (char)tolower((unsigned char)c);
     }
+    lower[n] = '\0';
+    if (strcmp(lower, "control") == 0) return 0;
+    char base[37];
+    memcpy(base, lower, n + 1U);
+    if (n >= 2U && base[n - 2U] == '_' && (base[n - 1U] == 'a' || base[n - 1U] == 'b')) {
+        base[n - 2U] = '\0';
+    }
+    if (base[0] == '\0') return 0;
+    /* Block unslotted container names & physical boot-chain names from shadowing inside super */
+    static const char *const kNonLogicalReserved[] = {
+        "super", "dijun_ext",
+        "boot", "init_boot", "vendor_boot", "recovery", "dtbo",
+        "vbmeta", "vbmeta_system", "vbmeta_vendor"
+    };
+    for (size_t i = 0; i < sizeof(kNonLogicalReserved) / sizeof(kNonLogicalReserved[0]); ++i) {
+        if (strcmp(base, kNonLogicalReserved[i]) == 0) return 0;
+    }
+    if (ota_is_partition_blacklisted(name)) return 0;
     return 1;
 }
 
-int rec_lp_parse_super(const char *super_path, uint32_t slot_idx,
-                       rec_lp_metadata_t *out_meta,
-                       char *err_buf, size_t err_cap) {
-    if (!super_path || !out_meta) return -1;
-    memset(out_meta, 0, sizeof(*out_meta));
+static uint64_t lp_align_sectors(const rec_lp_metadata_t *meta) {
+    uint32_t lbs = (meta && meta->logical_block_size) ? meta->logical_block_size : 4096U;
+    if (lbs < 4096U || (lbs % LP_SECTOR_BYTES) != 0U) return 8ULL;
+    return (uint64_t)lbs / LP_SECTOR_BYTES;
+}
 
-    int fd = open(super_path, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) {
-        lp_err(err_buf, err_cap, "cannot open super device/image");
+static uint64_t lp_align_down_u64(uint64_t v, uint64_t a) {
+    if (a <= 1ULL) return v;
+    return (v / a) * a;
+}
+
+static uint64_t lp_align_up_u64(uint64_t v, uint64_t a) {
+    if (a <= 1ULL) return v;
+    uint64_t rem = v % a;
+    if (rem == 0ULL) return v;
+    uint64_t add = a - rem;
+    if (v > UINT64_MAX - add) return UINT64_MAX;
+    return v + add;
+}
+
+static uint64_t lp_raw_meta_end_sector(const rec_lp_metadata_t *meta) {
+    uint64_t base = (uint64_t)LP_PARTITION_RESERVED_BYTES +
+                    2ULL * (uint64_t)LP_METADATA_GEOMETRY_SIZE;
+    uint64_t slot_span = (uint64_t)meta->metadata_max_size *
+                         (uint64_t)meta->metadata_slot_count * 2ULL;
+    uint64_t total = base + slot_span;
+    return (total + LP_SECTOR_BYTES - 1ULL) / LP_SECTOR_BYTES;
+}
+
+static uint32_t lp_effective_header_size(const rec_lp_metadata_t *meta) {
+    if (meta->minor_version >= 2U) {
+        return 256U; /* AOSP liblp v10.2 requires sizeof(LpMetadataHeaderV1_2) == 256 */
+    }
+    return 128U;     /* AOSP liblp v10.0 / v10.1 strictly requires header_size == 128 */
+}
+
+static uint64_t lp_serialized_size(const rec_lp_metadata_t *meta) {
+    uint32_t hs = lp_effective_header_size(meta);
+    return (uint64_t)hs +
+           (uint64_t)meta->num_partitions * 52ULL +
+           (uint64_t)meta->num_extents * 24ULL +
+           (uint64_t)meta->num_groups * 48ULL +
+           64ULL;
+}
+
+typedef struct {
+    uint64_t start;
+    uint64_t end;
+} lp_interval_t;
+
+static int cmp_interval_asc(const void *a, const void *b) {
+    const lp_interval_t *ia = (const lp_interval_t *)a;
+    const lp_interval_t *ib = (const lp_interval_t *)b;
+    if (ia->start < ib->start) return -1;
+    if (ia->start > ib->start) return 1;
+    if (ia->end < ib->end) return -1;
+    if (ia->end > ib->end) return 1;
+    return 0;
+}
+
+static void sort_intervals_asc(lp_interval_t *arr, uint32_t n) {
+    if (!arr || n < 2U) return;
+    qsort(arr, (size_t)n, sizeof(lp_interval_t), cmp_interval_asc);
+}
+
+static void sort_extents_by_lba_asc(rec_lp_extent_t *arr, uint32_t n) {
+    for (uint32_t i = 1U; i < n; ++i) {
+        rec_lp_extent_t key = arr[i];
+        uint32_t j = i;
+        while (j > 0U && arr[j - 1U].target_data > key.target_data) {
+            arr[j] = arr[j - 1U];
+            j--;
+        }
+        arr[j] = key;
+    }
+}
+
+int rec_lp_validate_metadata(const rec_lp_metadata_t *meta,
+                             char *err_buf, size_t err_cap) {
+    if (!meta) {
+        lp_err(err_buf, err_cap, "null lp metadata");
+        return -1;
+    }
+    if (meta->num_partitions > REC_LP_MAX_PARTITIONS ||
+        meta->num_extents > REC_LP_MAX_EXTENTS ||
+        meta->num_groups < 1U || meta->num_groups > REC_LP_MAX_GROUPS) {
+        lp_err(err_buf, err_cap, "metadata table counts out of bounds");
         return -2;
     }
+    if (meta->metadata_max_size < 128U || meta->metadata_max_size > 1048576U ||
+        meta->metadata_slot_count < 1U || meta->metadata_slot_count > 8U) {
+        lp_err(err_buf, err_cap, "metadata slot geometry invalid");
+        return -3;
+    }
+    if (lp_serialized_size(meta) > (uint64_t)meta->metadata_max_size) {
+        lp_err(err_buf, err_cap, "serialized metadata exceeds metadata_max_size");
+        return -4;
+    }
+    uint64_t total_sec = meta->super_total_bytes / LP_SECTOR_BYTES;
+    uint64_t meta_end_sec = lp_raw_meta_end_sector(meta);
+    if (meta->first_logical_sector < meta_end_sec || meta->first_logical_sector > total_sec) {
+        lp_err(err_buf, err_cap, "first_logical_sector overlaps metadata slots or exceeds super");
+        return -5;
+    }
 
+    uint8_t ext_owner[REC_LP_MAX_EXTENTS];
+    memset(ext_owner, 0, sizeof(ext_owner));
+
+    lp_interval_t used[REC_LP_MAX_EXTENTS];
+    uint32_t used_cnt = 0U;
+    uint64_t group_used[REC_LP_MAX_GROUPS];
+    memset(group_used, 0, sizeof(group_used));
+
+    for (uint32_t p = 0U; p < meta->num_partitions; ++p) {
+        const rec_lp_partition_t *pt = &meta->partitions[p];
+        size_t nlen = strnlen(pt->name, sizeof(pt->name));
+        if (nlen == 0U || nlen > 36U) {
+            lp_err(err_buf, err_cap, "invalid partition name length");
+            return -6;
+        }
+        for (uint32_t q = 0U; q < p; ++q) {
+            if (strcmp(meta->partitions[q].name, pt->name) == 0) {
+                lp_err(err_buf, err_cap, "duplicate logical partition name");
+                return -7;
+            }
+        }
+        if (pt->group_index >= meta->num_groups) {
+            lp_err(err_buf, err_cap, "partition group_index out of bounds");
+            return -8;
+        }
+        if (pt->first_extent_index > meta->num_extents ||
+            pt->num_extents > meta->num_extents - pt->first_extent_index) {
+            lp_err(err_buf, err_cap, "partition extent slice out of bounds");
+            return -9;
+        }
+        uint64_t pbytes = 0ULL;
+        for (uint32_t k = 0U; k < pt->num_extents; ++k) {
+            uint32_t eidx = pt->first_extent_index + k;
+            if (ext_owner[eidx]) {
+                lp_err(err_buf, err_cap, "shared extent index between partitions");
+                return -10;
+            }
+            ext_owner[eidx] = 1U;
+            const rec_lp_extent_t *ex = &meta->extents[eidx];
+            if (ex->num_sectors > UINT64_MAX / LP_SECTOR_BYTES) {
+                lp_err(err_buf, err_cap, "extent byte size overflow");
+                return -11;
+            }
+            uint64_t eb = ex->num_sectors * LP_SECTOR_BYTES;
+            if (pbytes > UINT64_MAX - eb) {
+                lp_err(err_buf, err_cap, "partition total_bytes overflow");
+                return -11;
+            }
+            pbytes += eb;
+            if (ex->target_type == LP_TARGET_TYPE_LINEAR && ex->num_sectors > 0ULL) {
+                if (ex->target_source != 0U) {
+                    lp_err(err_buf, err_cap, "unsupported extent target_source");
+                    return -12;
+                }
+                if (ex->target_data < meta->first_logical_sector ||
+                    ex->target_data < meta_end_sec ||
+                    ex->num_sectors > total_sec ||
+                    ex->target_data > total_sec - ex->num_sectors) {
+                    lp_err(err_buf, err_cap, "extent out of super logical range");
+                    return -13;
+                }
+                used[used_cnt].start = ex->target_data;
+                used[used_cnt].end = ex->target_data + ex->num_sectors;
+                used_cnt++;
+            } else if (ex->target_type != LP_TARGET_TYPE_LINEAR &&
+                       ex->target_type != LP_TARGET_TYPE_ZERO) {
+                lp_err(err_buf, err_cap, "unsupported extent target_type");
+                return -14;
+            }
+        }
+        if (pbytes != pt->total_bytes) {
+            lp_err(err_buf, err_cap, "partition total_bytes mismatch with extents");
+            return -15;
+        }
+        if (group_used[pt->group_index] > UINT64_MAX - pbytes) {
+            lp_err(err_buf, err_cap, "partition group byte sum overflow");
+            return -16;
+        }
+        group_used[pt->group_index] += pbytes;
+    }
+
+    sort_intervals_asc(used, used_cnt);
+    for (uint32_t i = 1U; i < used_cnt; ++i) {
+        if (used[i].start < used[i - 1U].end) {
+            lp_err(err_buf, err_cap, "overlapping linear extents detected in super");
+            return -17;
+        }
+    }
+
+    for (uint32_t g = 0U; g < meta->num_groups; ++g) {
+        if (meta->groups[g].maximum_size > 0ULL &&
+            group_used[g] > meta->groups[g].maximum_size) {
+            lp_err(err_buf, err_cap, "exceeds partition group maximum_size");
+            return -18;
+        }
+    }
+    return 0;
+}
+
+static int parse_geometry_from_fd(int fd, uint32_t *out_max_sz,
+                                  uint32_t *out_slot_cnt, uint32_t *out_blk_sz,
+                                  char *err_buf, size_t err_cap) {
     uint8_t geom[LP_METADATA_GEOMETRY_SIZE];
     int geom_ok = 0;
     for (int copy = 0; copy < 2; ++copy) {
@@ -139,7 +369,6 @@ int rec_lp_parse_super(const char *super_path, uint32_t slot_idx,
         }
     }
     if (!geom_ok) {
-        close(fd);
         lp_err(err_buf, err_cap, "invalid LpMetadataGeometry magic or SHA-256");
         return -3;
     }
@@ -147,8 +376,192 @@ int rec_lp_parse_super(const char *super_path, uint32_t slot_idx,
     uint32_t max_sz = rd32(geom + 40);
     uint32_t slot_cnt = rd32(geom + 44);
     uint32_t blk_sz = rd32(geom + 48);
-    if (max_sz < 128U || max_sz > 1048576U || slot_cnt < 1U || slot_cnt > 8U ||
-        slot_idx >= slot_cnt) {
+    if (max_sz < 128U || max_sz > 1048576U || slot_cnt < 1U || slot_cnt > REC_LP_MAX_SLOTS) {
+        lp_err(err_buf, err_cap, "geometry max_size or slot_count out of bounds");
+        return -4;
+    }
+    if (out_max_sz) *out_max_sz = max_sz;
+    if (out_slot_cnt) *out_slot_cnt = slot_cnt;
+    if (out_blk_sz) *out_blk_sz = blk_sz;
+    return 0;
+}
+
+static int parse_slot_from_fd(int fd, uint32_t max_sz, uint32_t slot_cnt,
+                              uint32_t blk_sz, uint32_t slot_idx,
+                              uint8_t *mbuf, rec_lp_metadata_t *out_meta,
+                              char *err_buf, size_t err_cap) {
+    if (!mbuf || !out_meta || slot_idx >= slot_cnt) {
+        lp_err(err_buf, err_cap, "geometry max_size or slot_idx out of bounds");
+        return -4;
+    }
+
+    int last_rc = -6;
+    char last_err[128] = "invalid LpMetadataHeader magic or checksum";
+
+    for (int backup = 0; backup < 2; ++backup) {
+        off_t moff = (off_t)LP_PARTITION_RESERVED_BYTES +
+                     2 * (off_t)LP_METADATA_GEOMETRY_SIZE +
+                     (off_t)max_sz * (off_t)(slot_idx + (backup ? slot_cnt : 0U));
+        if (pread_full(fd, mbuf, max_sz, moff) != 0) continue;
+        if (rd32(mbuf + 0) != LP_METADATA_HEADER_MAGIC) continue;
+        uint16_t maj = rd16(mbuf + 4);
+        uint32_t hs = rd32(mbuf + 8);
+        uint32_t ts = rd32(mbuf + 44);
+        if (maj != 10U || hs < 128U || hs > 4096U || hs > max_sz || ts > max_sz - hs) {
+            continue;
+        }
+        uint8_t tsha[32];
+        rec_sha256_oneshot(mbuf + hs, ts, tsha);
+        if (!verify_zeroed_sha256(mbuf, hs, 12U) || !rec_ct_memeq(tsha, mbuf + 48U, 32U)) {
+            continue;
+        }
+
+        uint32_t p_off = rd32(mbuf + 80),  p_num = rd32(mbuf + 84),  p_es = rd32(mbuf + 88);
+        uint32_t e_off = rd32(mbuf + 92),  e_num = rd32(mbuf + 96),  e_es = rd32(mbuf + 100);
+        uint32_t g_off = rd32(mbuf + 104), g_num = rd32(mbuf + 108), g_es = rd32(mbuf + 112);
+        uint32_t b_off = rd32(mbuf + 116), b_num = rd32(mbuf + 120), b_es = rd32(mbuf + 124);
+
+        if ((p_num > 0 && p_es < 52U) || (e_num > 0 && e_es < 24U) ||
+            g_num < 1U || g_es < 48U || b_num < 1U || b_es < 64U ||
+            (uint64_t)p_off + (uint64_t)p_num * p_es > ts ||
+            (uint64_t)e_off + (uint64_t)e_num * e_es > ts ||
+            (uint64_t)g_off + (uint64_t)g_num * g_es > ts ||
+            (uint64_t)b_off + (uint64_t)b_num * b_es > ts) {
+            last_rc = -7;
+            snprintf(last_err, sizeof(last_err), "LpMetadata table descriptor bounds invalid");
+            continue;
+        }
+        if (p_num > REC_LP_MAX_PARTITIONS || e_num > REC_LP_MAX_EXTENTS ||
+            g_num > REC_LP_MAX_GROUPS) {
+            last_rc = -10;
+            snprintf(last_err, sizeof(last_err),
+                     "verified LpMetadata slot exceeds static table capacity");
+            continue;
+        }
+
+        memset(out_meta, 0, sizeof(*out_meta));
+        const uint8_t *tbl = mbuf + hs;
+        out_meta->metadata_max_size = max_sz;
+        out_meta->metadata_slot_count = slot_cnt;
+        out_meta->logical_block_size = blk_sz ? blk_sz : 4096U;
+        out_meta->major_version = maj;
+        out_meta->minor_version = rd16(mbuf + 6);
+        out_meta->header_size = hs;
+        if (hs > 128U) {
+            size_t xlen = (hs - 128U <= sizeof(out_meta->header_extra))
+                              ? (size_t)(hs - 128U)
+                              : sizeof(out_meta->header_extra);
+            memcpy(out_meta->header_extra, mbuf + 128U, xlen);
+        }
+
+        const uint8_t *bd = tbl + b_off;
+        out_meta->first_logical_sector = rd64(bd + 0);
+        out_meta->alignment = rd32(bd + 8);
+        out_meta->alignment_offset = rd32(bd + 12);
+        out_meta->super_total_bytes = rd64(bd + 16);
+        memcpy(out_meta->super_part_name, bd + 24, 36U);
+        out_meta->super_part_name[36] = '\0';
+        out_meta->super_flags = rd32(bd + 60);
+
+        out_meta->num_extents = e_num;
+        for (uint32_t i = 0; i < e_num; ++i) {
+            const uint8_t *ep = tbl + e_off + (size_t)i * e_es;
+            out_meta->extents[i].num_sectors = rd64(ep + 0);
+            out_meta->extents[i].target_type = rd32(ep + 8);
+            out_meta->extents[i].target_data = rd64(ep + 12);
+            out_meta->extents[i].target_source = rd32(ep + 20);
+        }
+
+        out_meta->num_groups = g_num;
+        for (uint32_t i = 0; i < g_num; ++i) {
+            const uint8_t *gp = tbl + g_off + (size_t)i * g_es;
+            memcpy(out_meta->groups[i].name, gp + 0, 36U);
+            out_meta->groups[i].name[36] = '\0';
+            out_meta->groups[i].flags = rd32(gp + 36);
+            out_meta->groups[i].maximum_size = rd64(gp + 40);
+        }
+
+        out_meta->num_partitions = p_num;
+        int part_bad = 0;
+        for (uint32_t i = 0; i < p_num; ++i) {
+            const uint8_t *pp = tbl + p_off + (size_t)i * p_es;
+            rec_lp_partition_t *dst = &out_meta->partitions[i];
+            memcpy(dst->name, pp + 0, 36U);
+            dst->name[36] = '\0';
+            dst->attributes = rd32(pp + 36);
+            dst->first_extent_index = rd32(pp + 40);
+            dst->num_extents = rd32(pp + 44);
+            dst->group_index = rd32(pp + 48);
+
+            if (dst->first_extent_index > e_num ||
+                dst->num_extents > e_num - dst->first_extent_index) {
+                last_rc = -8;
+                snprintf(last_err, sizeof(last_err), "partition extent range out of bounds");
+                part_bad = 1;
+                break;
+            }
+            if (dst->group_index >= g_num) {
+                last_rc = -8;
+                snprintf(last_err, sizeof(last_err), "partition group_index out of bounds");
+                part_bad = 1;
+                break;
+            }
+            uint64_t pbytes = 0;
+            for (uint32_t k = 0; k < dst->num_extents; ++k) {
+                const rec_lp_extent_t *ex = &out_meta->extents[dst->first_extent_index + k];
+                if (ex->num_sectors > UINT64_MAX / LP_SECTOR_BYTES) {
+                    last_rc = -8;
+                    snprintf(last_err, sizeof(last_err), "partition extent size overflow");
+                    part_bad = 1;
+                    break;
+                }
+                uint64_t eb = ex->num_sectors * LP_SECTOR_BYTES;
+                if (pbytes > UINT64_MAX - eb) {
+                    last_rc = -8;
+                    snprintf(last_err, sizeof(last_err), "partition total_bytes overflow");
+                    part_bad = 1;
+                    break;
+                }
+                pbytes += eb;
+            }
+            if (part_bad) break;
+            dst->total_bytes = pbytes;
+        }
+        if (part_bad) continue;
+
+        if (rec_lp_validate_metadata(out_meta, last_err, sizeof(last_err)) != 0) {
+            last_rc = -9;
+            continue;
+        }
+
+        lp_err(err_buf, err_cap, "");
+        return 0;
+    }
+
+    memset(out_meta, 0, sizeof(*out_meta));
+    lp_err(err_buf, err_cap, last_err);
+    return last_rc;
+}
+
+int rec_lp_parse_super(const char *super_path, uint32_t slot_idx,
+                       rec_lp_metadata_t *out_meta,
+                       char *err_buf, size_t err_cap) {
+    if (!super_path || !out_meta) return -1;
+    memset(out_meta, 0, sizeof(*out_meta));
+
+    int fd = open(super_path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        lp_err(err_buf, err_cap, "cannot open super device/image");
+        return -2;
+    }
+
+    uint32_t max_sz = 0U, slot_cnt = 0U, blk_sz = 0U;
+    int grc = parse_geometry_from_fd(fd, &max_sz, &slot_cnt, &blk_sz, err_buf, err_cap);
+    if (grc != 0) {
+        close(fd);
+        return grc;
+    }
+    if (slot_idx >= slot_cnt) {
         close(fd);
         lp_err(err_buf, err_cap, "geometry max_size or slot_idx out of bounds");
         return -4;
@@ -160,122 +573,376 @@ int rec_lp_parse_super(const char *super_path, uint32_t slot_idx,
         return -5;
     }
 
-    int meta_ok = 0;
-    uint32_t hs = 0, ts = 0;
-    for (int backup = 0; backup < 2; ++backup) {
-        off_t moff = (off_t)LP_PARTITION_RESERVED_BYTES +
-                     2 * (off_t)LP_METADATA_GEOMETRY_SIZE +
-                     (off_t)max_sz * (off_t)(slot_idx + (backup ? slot_cnt : 0U));
-        if (pread_full(fd, mbuf, max_sz, moff) != 0) continue;
-        if (rd32(mbuf + 0) != LP_METADATA_HEADER_MAGIC) continue;
-        uint16_t maj = rd16(mbuf + 4);
-        hs = rd32(mbuf + 8);
-        ts = rd32(mbuf + 44);
-        if (maj != 10U || hs < 128U || hs > 4096U || hs > max_sz || ts > max_sz - hs) {
-            continue;
-        }
-        uint8_t tsha[32];
-        rec_sha256_oneshot(mbuf + hs, ts, tsha);
-        if (verify_zeroed_sha256(mbuf, hs, 12U) && rec_ct_memeq(tsha, mbuf + 48U, 32U)) {
-            meta_ok = 1;
-            break;
-        }
-    }
+    int rc = parse_slot_from_fd(fd, max_sz, slot_cnt, blk_sz, slot_idx,
+                                mbuf, out_meta, err_buf, err_cap);
     close(fd);
-    if (!meta_ok) {
+    free(mbuf);
+    return rc;
+}
+
+int rec_lp_load_peer_slots(const char *super_path,
+                           uint32_t active_slot_idx,
+                           rec_lp_metadata_t **out_peers,
+                           uint32_t *out_peer_count,
+                           uint32_t out_peer_slot_indices[REC_LP_MAX_SLOTS],
+                           uint32_t *out_skipped_invalid_slots,
+                           char *err_buf, size_t err_cap) {
+    if (out_peers) *out_peers = NULL;
+    if (out_peer_count) *out_peer_count = 0U;
+    if (out_skipped_invalid_slots) *out_skipped_invalid_slots = 0U;
+    if (!super_path || !super_path[0] || !out_peers || !out_peer_count) {
+        lp_err(err_buf, err_cap, "invalid peer slot loader arguments");
+        return -1;
+    }
+
+    int fd = open(super_path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        lp_err(err_buf, err_cap, "cannot open super device/image for cross-slot scan");
+        return -2;
+    }
+
+    uint32_t max_sz = 0U, slot_cnt = 0U, blk_sz = 0U;
+    int grc = parse_geometry_from_fd(fd, &max_sz, &slot_cnt, &blk_sz, err_buf, err_cap);
+    if (grc != 0) {
+        close(fd);
+        return grc;
+    }
+    if (active_slot_idx >= slot_cnt) {
+        close(fd);
+        lp_err(err_buf, err_cap, "active_slot_idx exceeds super metadata_slot_count");
+        return -4;
+    }
+    if (slot_cnt <= 1U) {
+        close(fd);
+        lp_err(err_buf, err_cap, "");
+        return 0;
+    }
+
+    uint8_t *mbuf = (uint8_t *)malloc(max_sz);
+    rec_lp_metadata_t *peers = (rec_lp_metadata_t *)calloc((size_t)(slot_cnt - 1U), sizeof(*peers));
+    if (!mbuf || !peers) {
         free(mbuf);
-        lp_err(err_buf, err_cap, "invalid LpMetadataHeader magic or checksum");
-        return -6;
+        free(peers);
+        close(fd);
+        lp_err(err_buf, err_cap, "out of memory loading peer super slots");
+        return -5;
     }
 
-    uint32_t p_off = rd32(mbuf + 80),  p_num = rd32(mbuf + 84),  p_es = rd32(mbuf + 88);
-    uint32_t e_off = rd32(mbuf + 92),  e_num = rd32(mbuf + 96),  e_es = rd32(mbuf + 100);
-    uint32_t g_off = rd32(mbuf + 104), g_num = rd32(mbuf + 108), g_es = rd32(mbuf + 112);
-    uint32_t b_off = rd32(mbuf + 116), b_num = rd32(mbuf + 120), b_es = rd32(mbuf + 124);
-
-    if ((p_num > 0 && p_es < 52U) || (e_num > 0 && e_es < 24U) ||
-        (g_num > 0 && g_es < 48U) || b_num < 1U || b_es < 64U ||
-        p_num > REC_LP_MAX_PARTITIONS || e_num > REC_LP_MAX_EXTENTS ||
-        g_num > REC_LP_MAX_GROUPS ||
-        (uint64_t)p_off + (uint64_t)p_num * p_es > ts ||
-        (uint64_t)e_off + (uint64_t)e_num * e_es > ts ||
-        (uint64_t)g_off + (uint64_t)g_num * g_es > ts ||
-        (uint64_t)b_off + (uint64_t)b_num * b_es > ts) {
-        free(mbuf);
-        lp_err(err_buf, err_cap, "LpMetadata table descriptor bounds invalid");
-        return -7;
-    }
-
-    const uint8_t *tbl = mbuf + hs;
-    out_meta->metadata_max_size = max_sz;
-    out_meta->metadata_slot_count = slot_cnt;
-    out_meta->logical_block_size = blk_sz ? blk_sz : 4096U;
-    out_meta->major_version = rd16(mbuf + 4);
-    out_meta->minor_version = rd16(mbuf + 6);
-    out_meta->header_size = hs;
-
-    const uint8_t *bd = tbl + b_off;
-    out_meta->first_logical_sector = rd64(bd + 0);
-    out_meta->alignment = rd32(bd + 8);
-    out_meta->alignment_offset = rd32(bd + 12);
-    out_meta->super_total_bytes = rd64(bd + 16);
-    memcpy(out_meta->super_part_name, bd + 24, 36U);
-    out_meta->super_part_name[36] = '\0';
-    out_meta->super_flags = rd32(bd + 60);
-
-    out_meta->num_extents = e_num;
-    for (uint32_t i = 0; i < e_num; ++i) {
-        const uint8_t *ep = tbl + e_off + (size_t)i * e_es;
-        out_meta->extents[i].num_sectors = rd64(ep + 0);
-        out_meta->extents[i].target_type = rd32(ep + 8);
-        out_meta->extents[i].target_data = rd64(ep + 12);
-        out_meta->extents[i].target_source = rd32(ep + 20);
-    }
-
-    out_meta->num_groups = g_num;
-    for (uint32_t i = 0; i < g_num; ++i) {
-        const uint8_t *gp = tbl + g_off + (size_t)i * g_es;
-        memcpy(out_meta->groups[i].name, gp + 0, 36U);
-        out_meta->groups[i].name[36] = '\0';
-        out_meta->groups[i].flags = rd32(gp + 36);
-        out_meta->groups[i].maximum_size = rd64(gp + 40);
-    }
-
-    out_meta->num_partitions = p_num;
-    for (uint32_t i = 0; i < p_num; ++i) {
-        const uint8_t *pp = tbl + p_off + (size_t)i * p_es;
-        rec_lp_partition_t *dst = &out_meta->partitions[i];
-        memcpy(dst->name, pp + 0, 36U);
-        dst->name[36] = '\0';
-        dst->attributes = rd32(pp + 36);
-        dst->first_extent_index = rd32(pp + 40);
-        dst->num_extents = rd32(pp + 44);
-        dst->group_index = rd32(pp + 48);
-
-        if (dst->first_extent_index > e_num ||
-            dst->num_extents > e_num - dst->first_extent_index) {
+    uint32_t loaded = 0U;
+    uint32_t skipped = 0U;
+    for (uint32_t s = 0U; s < slot_cnt; ++s) {
+        if (s == active_slot_idx) continue;
+        char slot_err[96] = "";
+        int src = parse_slot_from_fd(fd, max_sz, slot_cnt, blk_sz, s,
+                                     mbuf, &peers[loaded], slot_err, sizeof(slot_err));
+        if (src == 0) {
+            if (out_peer_slot_indices) out_peer_slot_indices[loaded] = s;
+            loaded++;
+        } else if (src == -10) {
             free(mbuf);
-            lp_err(err_buf, err_cap, "partition extent range out of bounds");
-            return -8;
+            free(peers);
+            close(fd);
+            lp_err(err_buf, err_cap,
+                   "peer slot exceeds static table capacity; refusing cross-slot bypass");
+            return -10;
+        } else {
+            skipped++;
         }
-        uint64_t pbytes = 0;
-        for (uint32_t k = 0; k < dst->num_extents; ++k) {
-            const rec_lp_extent_t *ex = &out_meta->extents[dst->first_extent_index + k];
-            pbytes += ex->num_sectors * LP_SECTOR_BYTES;
-        }
-        dst->total_bytes = pbytes;
     }
 
     free(mbuf);
+    close(fd);
+
+    if (loaded == 0U) {
+        free(peers);
+        peers = NULL;
+    }
+    *out_peers = peers;
+    *out_peer_count = loaded;
+    if (out_skipped_invalid_slots) *out_skipped_invalid_slots = skipped;
+    if (skipped > 0U && err_buf && err_cap > 0U) {
+        snprintf(err_buf, err_cap, "warning: skipped %u invalid/empty peer slot(s)", skipped);
+    } else {
+        lp_err(err_buf, err_cap, "");
+    }
+    return 0;
+}
+
+int lp_check_cross_slot_overlap(const rec_lp_metadata_t *cur_meta,
+                                const char *target_part_name,
+                                const rec_lp_metadata_t *peer_metas,
+                                uint32_t peer_count,
+                                const uint32_t *peer_slot_indices,
+                                rec_lp_overlap_info_t *out_info,
+                                char *err_buf, size_t err_cap) {
+    if (out_info) memset(out_info, 0, sizeof(*out_info));
+    if (!cur_meta || !target_part_name || !target_part_name[0] ||
+        peer_count > REC_LP_MAX_SLOTS || (peer_count > 0U && !peer_metas)) {
+        lp_err(err_buf, err_cap, "invalid cross-slot overlap check arguments");
+        return -1;
+    }
+    if (cur_meta->num_partitions > REC_LP_MAX_PARTITIONS ||
+        cur_meta->num_extents > REC_LP_MAX_EXTENTS) {
+        lp_err(err_buf, err_cap, "current metadata table counts out of bounds");
+        return -2;
+    }
+
+    int tidx = rec_lp_find_partition(cur_meta, target_part_name);
+    if (tidx < 0) {
+        lp_err(err_buf, err_cap, "target logical partition not found");
+        return -3;
+    }
+    const rec_lp_partition_t *tpt = &cur_meta->partitions[tidx];
+    if (tpt->first_extent_index > cur_meta->num_extents ||
+        tpt->num_extents > cur_meta->num_extents - tpt->first_extent_index) {
+        lp_err(err_buf, err_cap, "target partition extent slice out of bounds");
+        return -2;
+    }
+
+    uint32_t t_linear_cnt = 0U;
+    for (uint32_t k = 0U; k < tpt->num_extents; ++k) {
+        const rec_lp_extent_t *tex = &cur_meta->extents[tpt->first_extent_index + k];
+        if (tex->target_type == LP_TARGET_TYPE_LINEAR && tex->num_sectors > 0ULL) {
+            if (tex->target_data > UINT64_MAX - tex->num_sectors) {
+                lp_err(err_buf, err_cap, "target extent 64-bit sector overflow");
+                return -4;
+            }
+            t_linear_cnt++;
+        }
+    }
+    if (t_linear_cnt == 0U || peer_count == 0U) {
+        lp_err(err_buf, err_cap, "");
+        return 0;
+    }
+
+    for (uint32_t pi = 0U; pi < peer_count; ++pi) {
+        const rec_lp_metadata_t *pm = &peer_metas[pi];
+        if (pm->num_partitions == 0U && pm->num_extents == 0U) continue;
+        if (pm->num_partitions > REC_LP_MAX_PARTITIONS ||
+            pm->num_extents > REC_LP_MAX_EXTENTS) {
+            lp_err(err_buf, err_cap, "peer metadata table counts out of bounds");
+            return -2;
+        }
+        uint8_t peer_ext_owner[REC_LP_MAX_EXTENTS];
+        memset(peer_ext_owner, 0, sizeof(peer_ext_owner));
+        for (uint32_t pp = 0U; pp < pm->num_partitions; ++pp) {
+            const rec_lp_partition_t *ppt = &pm->partitions[pp];
+            if (ppt->num_extents == 0U) continue;
+            if (ppt->first_extent_index > pm->num_extents ||
+                ppt->num_extents > pm->num_extents - ppt->first_extent_index) {
+                lp_err(err_buf, err_cap, "peer partition extent slice out of bounds");
+                return -2;
+            }
+            for (uint32_t pk = 0U; pk < ppt->num_extents; ++pk) {
+                uint32_t peidx = ppt->first_extent_index + pk;
+                if (peer_ext_owner[peidx]) {
+                    lp_err(err_buf, err_cap, "corrupt shared extent index in peer metadata");
+                    return -2;
+                }
+                peer_ext_owner[peidx] = 1U;
+                const rec_lp_extent_t *pex = &pm->extents[peidx];
+                if (pex->target_type == LP_TARGET_TYPE_LINEAR && pex->num_sectors > 0ULL &&
+                    pex->target_data > UINT64_MAX - pex->num_sectors) {
+                    lp_err(err_buf, err_cap, "peer extent 64-bit sector overflow");
+                    return -4;
+                }
+            }
+        }
+        for (uint32_t pp = 0U; pp < pm->num_partitions; ++pp) {
+            const rec_lp_partition_t *ppt = &pm->partitions[pp];
+            if (ppt->num_extents == 0U) continue;
+            for (uint32_t pk = 0U; pk < ppt->num_extents; ++pk) {
+                const rec_lp_extent_t *pex = &pm->extents[ppt->first_extent_index + pk];
+                if (pex->target_type != LP_TARGET_TYPE_LINEAR || pex->num_sectors == 0ULL) continue;
+                uint64_t ps = pex->target_data;
+                uint64_t pe = ps + pex->num_sectors;
+                for (uint32_t tk = 0U; tk < tpt->num_extents; ++tk) {
+                    const rec_lp_extent_t *tex = &cur_meta->extents[tpt->first_extent_index + tk];
+                    if (tex->target_type != LP_TARGET_TYPE_LINEAR || tex->num_sectors == 0ULL) continue;
+                    uint64_t ts = tex->target_data;
+                    uint64_t te = ts + tex->num_sectors;
+                    uint64_t ov_s = (ts > ps) ? ts : ps;
+                    uint64_t ov_e = (te < pe) ? te : pe;
+                    if (ov_s < ov_e) {
+                        uint32_t pslot = peer_slot_indices ? peer_slot_indices[pi] : pi;
+                        if (out_info) {
+                            out_info->peer_slot_idx = pslot;
+                            snprintf(out_info->peer_part_name, sizeof(out_info->peer_part_name),
+                                     "%s", ppt->name);
+                            out_info->overlap_start_sector = ov_s;
+                            out_info->overlap_num_sectors = ov_e - ov_s;
+                        }
+                        if (err_buf && err_cap > 0U) {
+                            snprintf(err_buf, err_cap,
+                                     "cross-slot overlap: %s shares sectors [%llu..%llu) with slot%u:%s; "
+                                     "delete+create or realloc super",
+                                     target_part_name,
+                                     (unsigned long long)ov_s,
+                                     (unsigned long long)ov_e,
+                                     pslot, ppt->name);
+                        }
+                        return 1;
+                    }
+                }
+            }
+        }
+    }
+
     lp_err(err_buf, err_cap, "");
     return 0;
 }
 
+int rec_lp_check_cross_slot_overlap(const rec_lp_metadata_t *cur_meta,
+                                    const char *target_part_name,
+                                    const rec_lp_metadata_t *peer_metas,
+                                    uint32_t peer_count,
+                                    const uint32_t *peer_slot_indices,
+                                    rec_lp_overlap_info_t *out_info,
+                                    char *err_buf, size_t err_cap) {
+    return lp_check_cross_slot_overlap(cur_meta, target_part_name, peer_metas, peer_count,
+                                       peer_slot_indices, out_info, err_buf, err_cap);
+}
+
+int rec_lp_check_super_cross_slot_overlap(const char *super_path,
+                                          uint32_t active_slot_idx,
+                                          const rec_lp_metadata_t *cur_meta,
+                                          const char *target_part_name,
+                                          rec_lp_overlap_info_t *out_info,
+                                          uint32_t *out_skipped_invalid_slots,
+                                          char *err_buf, size_t err_cap) {
+    if (out_info) memset(out_info, 0, sizeof(*out_info));
+    if (out_skipped_invalid_slots) *out_skipped_invalid_slots = 0U;
+    if (!super_path || !super_path[0] || !cur_meta || !target_part_name || !target_part_name[0]) {
+        lp_err(err_buf, err_cap, "invalid super cross-slot check arguments");
+        return -1;
+    }
+    rec_lp_metadata_t *peers = NULL;
+    uint32_t peer_cnt = 0U;
+    uint32_t peer_slots[REC_LP_MAX_SLOTS];
+    memset(peer_slots, 0, sizeof(peer_slots));
+    char load_msg[128] = "";
+    uint32_t skipped = 0U;
+    int lrc = rec_lp_load_peer_slots(super_path, active_slot_idx,
+                                     &peers, &peer_cnt, peer_slots, &skipped,
+                                     load_msg, sizeof(load_msg));
+    if (lrc != 0) {
+        lp_err(err_buf, err_cap, load_msg);
+        return lrc;
+    }
+    if (out_skipped_invalid_slots) *out_skipped_invalid_slots = skipped;
+
+    int rc = lp_check_cross_slot_overlap(cur_meta, target_part_name,
+                                         peers, peer_cnt, peer_slots,
+                                         out_info, err_buf, err_cap);
+    free(peers);
+    if (rc == 0 && skipped > 0U && err_buf && err_cap > 0U) {
+        lp_err(err_buf, err_cap, load_msg);
+    }
+    return rc;
+}
+
+int rec_lp_check_super_any_slot_overlap(const char *super_path,
+                                        const char *target_part_name,
+                                        rec_lp_overlap_info_t *out_info,
+                                        uint32_t *out_found_slots,
+                                        uint32_t *out_skipped_invalid_slots,
+                                        char *err_buf, size_t err_cap) {
+    if (out_info) memset(out_info, 0, sizeof(*out_info));
+    if (out_found_slots) *out_found_slots = 0U;
+    if (out_skipped_invalid_slots) *out_skipped_invalid_slots = 0U;
+    if (!super_path || !super_path[0] || !target_part_name || !target_part_name[0]) {
+        lp_err(err_buf, err_cap, "invalid super cross-slot scan arguments");
+        return -1;
+    }
+
+    int fd = open(super_path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        lp_err(err_buf, err_cap, "cannot open super device/image for cross-slot scan");
+        return -2;
+    }
+
+    uint32_t max_sz = 0U, slot_cnt = 0U, blk_sz = 0U;
+    int grc = parse_geometry_from_fd(fd, &max_sz, &slot_cnt, &blk_sz, err_buf, err_cap);
+    if (grc != 0) {
+        close(fd);
+        return grc;
+    }
+
+    uint8_t *mbuf = (uint8_t *)malloc(max_sz);
+    rec_lp_metadata_t *slots = (rec_lp_metadata_t *)calloc((size_t)slot_cnt, sizeof(*slots));
+    uint32_t slot_ids[REC_LP_MAX_SLOTS];
+    memset(slot_ids, 0, sizeof(slot_ids));
+    if (!mbuf || !slots) {
+        free(mbuf);
+        free(slots);
+        close(fd);
+        lp_err(err_buf, err_cap, "out of memory scanning super metadata slots");
+        return -5;
+    }
+
+    uint32_t loaded = 0U;
+    uint32_t skipped = 0U;
+    for (uint32_t s = 0U; s < slot_cnt; ++s) {
+        char slot_err[96] = "";
+        int src = parse_slot_from_fd(fd, max_sz, slot_cnt, blk_sz, s,
+                                     mbuf, &slots[loaded], slot_err, sizeof(slot_err));
+        if (src == 0) {
+            slot_ids[loaded] = s;
+            loaded++;
+        } else if (src == -10) {
+            free(mbuf);
+            free(slots);
+            close(fd);
+            lp_err(err_buf, err_cap,
+                   "peer slot exceeds static table capacity; refusing cross-slot bypass");
+            return -10;
+        } else {
+            skipped++;
+        }
+    }
+    free(mbuf);
+    close(fd);
+
+    if (out_skipped_invalid_slots) *out_skipped_invalid_slots = skipped;
+    if (loaded == 0U) {
+        free(slots);
+        lp_err(err_buf, err_cap, "no valid LpMetadata slots found in super");
+        return -6;
+    }
+
+    uint32_t found = 0U;
+    int rc = 0;
+    for (uint32_t i = 0U; i < loaded; ++i) {
+        if (rec_lp_find_partition(&slots[i], target_part_name) < 0) continue;
+        found++;
+        for (uint32_t j = 0U; j < loaded; ++j) {
+            if (j == i) continue;
+            int ov_rc = lp_check_cross_slot_overlap(&slots[i], target_part_name,
+                                                    &slots[j], 1U, &slot_ids[j],
+                                                    out_info, err_buf, err_cap);
+            if (ov_rc != 0) {
+                rc = ov_rc;
+                break;
+            }
+        }
+        if (rc != 0) break;
+    }
+
+    free(slots);
+    if (out_found_slots) *out_found_slots = found;
+    if (rc == 0) {
+        if (skipped > 0U && err_buf && err_cap > 0U) {
+            snprintf(err_buf, err_cap, "warning: skipped %u invalid/empty peer slot(s)", skipped);
+        } else {
+            lp_err(err_buf, err_cap, "");
+        }
+    }
+    return rc;
+}
+
 static size_t serialize_slot_metadata(const rec_lp_metadata_t *meta,
                                       uint8_t *out_buf, size_t cap) {
-    uint32_t hs = (meta->header_size >= 128U && meta->header_size <= 256U)
-                      ? meta->header_size
-                      : 128U;
+    uint32_t hs = lp_effective_header_size(meta);
     uint32_t p_bytes = meta->num_partitions * 52U;
     uint32_t e_bytes = meta->num_extents * 24U;
     uint32_t g_bytes = meta->num_groups * 48U;
@@ -284,6 +951,9 @@ static size_t serialize_slot_metadata(const rec_lp_metadata_t *meta,
     if ((size_t)hs + (size_t)ts > cap) return 0;
 
     memset(out_buf, 0, cap);
+    if (hs > 128U) {
+        memcpy(out_buf + 128U, meta->header_extra, (size_t)(hs - 128U));
+    }
     uint8_t *tbl = out_buf + hs;
     uint32_t cur = 0;
 
@@ -393,15 +1063,17 @@ int rec_lp_init_empty_super_file(const char *super_path, uint64_t total_bytes,
     meta.logical_block_size = 4096U;
     meta.major_version = 10U;
     meta.minor_version = 2U;
-    meta.header_size = 128U;
+    meta.header_size = 256U; /* AOSP liblp v10.2 compliant header size */
     meta.first_logical_sector = first_sec;
     meta.alignment = 65536U;
     meta.super_total_bytes = total_bytes;
     snprintf(meta.super_part_name, sizeof(meta.super_part_name), "super");
-    meta.num_groups = 2U;
+    meta.num_groups = 3U;
     snprintf(meta.groups[0].name, sizeof(meta.groups[0].name), "default");
-    snprintf(meta.groups[1].name, sizeof(meta.groups[1].name), "xring_dynamic_partitions_b");
+    snprintf(meta.groups[1].name, sizeof(meta.groups[1].name), "xring_dynamic_partitions_a");
     meta.groups[1].maximum_size = total_bytes - first_sec * LP_SECTOR_BYTES;
+    snprintf(meta.groups[2].name, sizeof(meta.groups[2].name), "xring_dynamic_partitions_b");
+    meta.groups[2].maximum_size = total_bytes - first_sec * LP_SECTOR_BYTES;
 
     char err[64];
     for (uint32_t s = 0; s < slot_count; ++s) {
@@ -412,10 +1084,32 @@ int rec_lp_init_empty_super_file(const char *super_path, uint64_t total_bytes,
     return 0;
 }
 
+static void restore_region_best_effort(int fd, const uint8_t *orig, size_t len, off_t off) {
+    if (!orig || len == 0U) return;
+    if (pwrite_full(fd, orig, len, off) == 0) return;
+    /* If a full write failed (e.g. RLIMIT_FSIZE / EIO partway through), restore writable prefix
+     * in 512-byte sector granularity so any partially overwritten blocks revert cleanly. */
+    size_t pos = 0U;
+    while (pos < len) {
+        size_t step = (len - pos < LP_SECTOR_BYTES) ? (len - pos) : (size_t)LP_SECTOR_BYTES;
+        ssize_t w = pwrite(fd, orig + pos, step, off + (off_t)pos);
+        if (w < 0 && errno == EINTR) continue;
+        if (w <= 0) break;
+        pos += (size_t)w;
+    }
+}
+
 int rec_lp_write_super_slot(const char *super_path, uint32_t slot_idx,
                             const rec_lp_metadata_t *meta,
                             char *err_buf, size_t err_cap) {
-    if (!super_path || !meta || slot_idx >= meta->metadata_slot_count) return -1;
+    if (!super_path || !meta || slot_idx >= meta->metadata_slot_count) {
+        lp_err(err_buf, err_cap, "invalid super write arguments or slot_idx");
+        return -1;
+    }
+    if (rec_lp_validate_metadata(meta, err_buf, err_cap) != 0) {
+        return -3;
+    }
+
     uint8_t *mbuf = (uint8_t *)malloc(meta->metadata_max_size);
     if (!mbuf) return -2;
 
@@ -432,21 +1126,44 @@ int rec_lp_write_super_slot(const char *super_path, uint32_t slot_idx,
         return -4;
     }
 
+    off_t pri_off = (off_t)LP_PARTITION_RESERVED_BYTES +
+                    2 * (off_t)LP_METADATA_GEOMETRY_SIZE +
+                    (off_t)meta->metadata_max_size * (off_t)slot_idx;
+    off_t bak_off = (off_t)LP_PARTITION_RESERVED_BYTES +
+                    2 * (off_t)LP_METADATA_GEOMETRY_SIZE +
+                    (off_t)meta->metadata_max_size *
+                        (off_t)(slot_idx + meta->metadata_slot_count);
+
+    uint8_t *old_pri = (uint8_t *)malloc(meta->metadata_max_size);
+    uint8_t *old_bak = (uint8_t *)malloc(meta->metadata_max_size);
+    int have_old_pri = (old_pri != NULL &&
+                        pread_full(fd, old_pri, meta->metadata_max_size, pri_off) == 0);
+    int have_old_bak = (old_bak != NULL &&
+                        pread_full(fd, old_bak, meta->metadata_max_size, bak_off) == 0);
+
     int rc = 0;
-    for (int backup = 0; backup < 2; ++backup) {
-        off_t moff = (off_t)LP_PARTITION_RESERVED_BYTES +
-                     2 * (off_t)LP_METADATA_GEOMETRY_SIZE +
-                     (off_t)meta->metadata_max_size *
-                         (off_t)(slot_idx + (backup ? meta->metadata_slot_count : 0U));
-        if (pwrite_full(fd, mbuf, meta->metadata_max_size, moff) != 0) {
-            rc = -5;
-            break;
+    if (pwrite_full(fd, mbuf, meta->metadata_max_size, pri_off) != 0 || fsync(fd) != 0) {
+        rc = -5;
+        if (have_old_pri) {
+            restore_region_best_effort(fd, old_pri, meta->metadata_max_size, pri_off);
+            (void)fsync(fd);
         }
+    } else if (pwrite_full(fd, mbuf, meta->metadata_max_size, bak_off) != 0 || fsync(fd) != 0) {
+        rc = -6;
+        if (have_old_bak) {
+            restore_region_best_effort(fd, old_bak, meta->metadata_max_size, bak_off);
+        }
+        if (have_old_pri) {
+            restore_region_best_effort(fd, old_pri, meta->metadata_max_size, pri_off);
+        }
+        (void)fsync(fd);
     }
-    if (rc == 0 && fsync(fd) != 0) rc = -6;
+
     close(fd);
+    free(old_bak);
+    free(old_pri);
     free(mbuf);
-    if (rc != 0) lp_err(err_buf, err_cap, "failed writing super metadata slot");
+    if (rc != 0) lp_err(err_buf, err_cap, "failed writing super metadata slot (rolled back)");
     return rc;
 }
 
@@ -458,95 +1175,330 @@ int rec_lp_find_partition(const rec_lp_metadata_t *meta, const char *part_name) 
     return -1;
 }
 
-static uint64_t find_free_contiguous_sector(const rec_lp_metadata_t *meta,
-                                            uint64_t need_sectors,
-                                            int ignore_part_idx) {
-    const uint64_t align_sec = 8ULL; /* 4096B = 8 * 512B sectors */
-    uint64_t total_sec = meta->super_total_bytes / LP_SECTOR_BYTES;
-    uint64_t cand = (meta->first_logical_sector + align_sec - 1ULL) & ~(align_sec - 1ULL);
-    if (cand < 64ULL) cand = 64ULL;
-
-    for (uint32_t guard = 0; guard <= meta->num_extents + 4U; ++guard) {
-        if (need_sectors > total_sec || cand > total_sec - need_sectors) return 0ULL;
-        uint64_t cand_end = cand + need_sectors;
-        int bumped = 0;
-
-        for (uint32_t p = 0; p < meta->num_partitions; ++p) {
-            if ((int)p == ignore_part_idx) continue;
-            const rec_lp_partition_t *pt = &meta->partitions[p];
-            for (uint32_t k = 0; k < pt->num_extents; ++k) {
-                const rec_lp_extent_t *ex = &meta->extents[pt->first_extent_index + k];
-                if (ex->num_sectors == 0 || ex->target_type != LP_TARGET_TYPE_LINEAR) continue;
-                uint64_t ex_start = ex->target_data;
-                uint64_t ex_end = ex_start + ex->num_sectors;
-                if (cand < ex_end && cand_end > ex_start) {
-                    cand = (ex_end + align_sec - 1ULL) & ~(align_sec - 1ULL);
-                    bumped = 1;
-                    break;
-                }
-            }
-            if (bumped) break;
+static uint32_t pick_group_for_partition(const rec_lp_metadata_t *meta, const char *part_name) {
+    if (!meta || meta->num_groups <= 1U) return 0U;
+    char suf = lp_slot_suffix_char(part_name);
+    if (suf == 'a' || suf == 'b') {
+        const char *preferred = (suf == 'a') ? "xring_dynamic_partitions_a"
+                                             : "xring_dynamic_partitions_b";
+        for (uint32_t g = 0U; g < meta->num_groups; ++g) {
+            if (strcmp(meta->groups[g].name, preferred) == 0) return g;
         }
-        if (!bumped) return cand;
+        for (uint32_t g = 0U; g < meta->num_groups; ++g) {
+            if (lp_slot_suffix_char(meta->groups[g].name) == suf) return g;
+        }
+        return 0U;
     }
-    return 0ULL;
+    for (uint32_t g = 0U; g < meta->num_groups; ++g) {
+        if (strcmp(meta->groups[g].name, "default") == 0) return g;
+    }
+    return 0U;
 }
 
-int rec_lp_create_partition(rec_lp_metadata_t *meta, const char *part_name,
-                            uint64_t size_bytes, char *err_buf, size_t err_cap) {
-    if (!meta || !is_safe_lp_name(part_name)) {
-        lp_err(err_buf, err_cap, "BLOCKED: invalid or protected _a partition name");
+static int allocate_extents_for_size_ex(const rec_lp_metadata_t *meta,
+                                        uint64_t need_sectors,
+                                        int ignore_part_idx,
+                                        uint32_t max_extents_allowed,
+                                        const rec_lp_metadata_t *peer_metas,
+                                        uint32_t peer_count,
+                                        rec_lp_extent_t out_exts[REC_LP_MAX_EXTENTS],
+                                        uint32_t *out_count,
+                                        char *err_buf, size_t err_cap) {
+    if (out_count) *out_count = 0U;
+    if (!meta || !out_exts || !out_count || need_sectors == 0ULL ||
+        peer_count > REC_LP_MAX_SLOTS || (peer_count > 0U && !peer_metas)) {
+        lp_err(err_buf, err_cap, "invalid extent allocation arguments");
         return -1;
     }
-    if (rec_lp_find_partition(meta, part_name) >= 0) {
-        lp_err(err_buf, err_cap, "logical partition already exists");
-        return -2;
+    if (max_extents_allowed == 0U || max_extents_allowed > REC_LP_MAX_EXTENTS) {
+        lp_err(err_buf, err_cap, "extent table full");
+        return -4;
     }
-    if (meta->num_partitions >= REC_LP_MAX_PARTITIONS) {
-        lp_err(err_buf, err_cap, "partition table full");
-        return -3;
+    if (meta->num_partitions > REC_LP_MAX_PARTITIONS ||
+        meta->num_extents > REC_LP_MAX_EXTENTS) {
+        lp_err(err_buf, err_cap, "metadata table counts out of bounds");
+        return -6;
     }
 
-    uint64_t aligned_bytes = (size_bytes + 4095ULL) & ~4095ULL;
-    uint64_t need_sec = aligned_bytes / LP_SECTOR_BYTES;
-    uint32_t first_ext = meta->num_extents;
-    uint32_t num_ext = 0U;
+    const uint64_t align_sec = lp_align_sectors(meta);
+    uint64_t total_sec = lp_align_down_u64(meta->super_total_bytes / LP_SECTOR_BYTES, align_sec);
+    uint64_t meta_end_sec = lp_raw_meta_end_sector(meta);
+    uint64_t floor_sec = (meta->first_logical_sector > meta_end_sec)
+                             ? meta->first_logical_sector
+                             : meta_end_sec;
+    floor_sec = lp_align_up_u64(floor_sec, align_sec);
+    if (floor_sec < 64ULL) floor_sec = lp_align_up_u64(64ULL, align_sec);
 
-    if (need_sec > 0ULL) {
-        if (meta->num_extents >= REC_LP_MAX_EXTENTS) {
-            lp_err(err_buf, err_cap, "extent table full");
-            return -4;
+    if (floor_sec == UINT64_MAX || floor_sec >= total_sec || need_sectors > total_sec - floor_sec) {
+        lp_err(err_buf, err_cap, "insufficient space in super");
+        return -5;
+    }
+
+    /* Compute dynamic capacity for occupied intervals across current slot + all peer slots */
+    size_t occ_cap = (size_t)meta->num_extents;
+    for (uint32_t pi = 0U; pi < peer_count; ++pi) {
+        const rec_lp_metadata_t *pm = &peer_metas[pi];
+        if (pm->num_partitions == 0U && pm->num_extents == 0U) continue;
+        if (pm->num_partitions > REC_LP_MAX_PARTITIONS ||
+            pm->num_extents > REC_LP_MAX_EXTENTS) {
+            lp_err(err_buf, err_cap, "peer metadata table counts out of bounds");
+            return -6;
         }
-        uint64_t start_sec = find_free_contiguous_sector(meta, need_sec, -1);
-        if (start_sec == 0ULL) {
-            lp_err(err_buf, err_cap, "insufficient contiguous space in super");
-            return -5;
+        if (occ_cap > SIZE_MAX - (size_t)pm->num_extents) {
+            lp_err(err_buf, err_cap, "occupied extent count overflow");
+            return -6;
         }
-        meta->extents[first_ext].num_sectors = need_sec;
-        meta->extents[first_ext].target_type = LP_TARGET_TYPE_LINEAR;
-        meta->extents[first_ext].target_data = start_sec;
-        meta->extents[first_ext].target_source = 0U;
-        meta->num_extents++;
-        num_ext = 1U;
+        occ_cap += (size_t)pm->num_extents;
     }
 
-    rec_lp_partition_t *pt = &meta->partitions[meta->num_partitions++];
-    memset(pt, 0, sizeof(*pt));
-    snprintf(pt->name, sizeof(pt->name), "%s", part_name);
-    pt->attributes = LP_ATTR_READONLY | LP_ATTR_UPDATED;
-    pt->first_extent_index = first_ext;
-    pt->num_extents = num_ext;
-    pt->group_index = (meta->num_groups > 1U) ? 1U : 0U;
-    pt->total_bytes = need_sec * LP_SECTOR_BYTES;
-    lp_err(err_buf, err_cap, "");
-    return 0;
+    lp_interval_t *occ = NULL;
+    lp_interval_t *gaps = NULL;
+    uint32_t *order = NULL;
+    int rc = 0;
+
+    if (occ_cap > 0U) {
+        occ = (lp_interval_t *)malloc(occ_cap * sizeof(lp_interval_t));
+        if (!occ) {
+            lp_err(err_buf, err_cap, "out of memory building occupied extent table");
+            return -6;
+        }
+    }
+
+    /* Phase A: Collect current-slot occupied linear extents and enforce intra-slot disjointness */
+    uint8_t cur_ext_owner[REC_LP_MAX_EXTENTS];
+    memset(cur_ext_owner, 0, sizeof(cur_ext_owner));
+    uint32_t cur_occ_cnt = 0U;
+    for (uint32_t p = 0U; p < meta->num_partitions; ++p) {
+        if ((int)p == ignore_part_idx) continue;
+        const rec_lp_partition_t *pt = &meta->partitions[p];
+        if (pt->first_extent_index > meta->num_extents ||
+            pt->num_extents > meta->num_extents - pt->first_extent_index) {
+            lp_err(err_buf, err_cap, "corrupt extent index in metadata");
+            rc = -6;
+            goto cleanup;
+        }
+        for (uint32_t k = 0U; k < pt->num_extents; ++k) {
+            uint32_t eidx = pt->first_extent_index + k;
+            if (cur_ext_owner[eidx]) {
+                lp_err(err_buf, err_cap, "corrupt shared extent index in metadata");
+                rc = -6;
+                goto cleanup;
+            }
+            cur_ext_owner[eidx] = 1U;
+            const rec_lp_extent_t *ex = &meta->extents[eidx];
+            if (ex->num_sectors == 0ULL || ex->target_type != LP_TARGET_TYPE_LINEAR) continue;
+            if (ex->target_data > UINT64_MAX - ex->num_sectors) {
+                lp_err(err_buf, err_cap, "existing extent sector overflow");
+                rc = -6;
+                goto cleanup;
+            }
+            uint64_t es = ex->target_data;
+            uint64_t ee = es + ex->num_sectors;
+            if (ee <= floor_sec || es >= total_sec) continue;
+            if ((size_t)cur_occ_cnt >= occ_cap) {
+                lp_err(err_buf, err_cap, "corrupt duplicate/overflowing extents in metadata");
+                rc = -6;
+                goto cleanup;
+            }
+            occ[cur_occ_cnt].start = es;
+            occ[cur_occ_cnt].end = ee;
+            cur_occ_cnt++;
+        }
+    }
+
+    sort_intervals_asc(occ, cur_occ_cnt);
+    for (uint32_t i = 1U; i < cur_occ_cnt; ++i) {
+        if (occ[i].start < occ[i - 1U].end) {
+            lp_err(err_buf, err_cap, "existing super extents overlap");
+            rc = -6;
+            goto cleanup;
+        }
+    }
+
+    /* Phase B: Merge ALL valid peer-slot occupied linear extents to prevent cross-slot clobber */
+    uint32_t occ_cnt = cur_occ_cnt;
+    for (uint32_t pi = 0U; pi < peer_count; ++pi) {
+        const rec_lp_metadata_t *pm = &peer_metas[pi];
+        if (pm->num_partitions == 0U && pm->num_extents == 0U) continue;
+        uint8_t peer_ext_owner[REC_LP_MAX_EXTENTS];
+        memset(peer_ext_owner, 0, sizeof(peer_ext_owner));
+        for (uint32_t p = 0U; p < pm->num_partitions; ++p) {
+            const rec_lp_partition_t *pt = &pm->partitions[p];
+            if (pt->num_extents == 0U) continue;
+            if (pt->first_extent_index > pm->num_extents ||
+                pt->num_extents > pm->num_extents - pt->first_extent_index) {
+                lp_err(err_buf, err_cap, "corrupt extent index in peer metadata");
+                rc = -6;
+                goto cleanup;
+            }
+            for (uint32_t k = 0U; k < pt->num_extents; ++k) {
+                uint32_t eidx = pt->first_extent_index + k;
+                if (peer_ext_owner[eidx]) {
+                    lp_err(err_buf, err_cap, "corrupt shared extent index in peer metadata");
+                    rc = -6;
+                    goto cleanup;
+                }
+                peer_ext_owner[eidx] = 1U;
+                const rec_lp_extent_t *ex = &pm->extents[eidx];
+                if (ex->num_sectors == 0ULL || ex->target_type != LP_TARGET_TYPE_LINEAR) continue;
+                if (ex->target_data > UINT64_MAX - ex->num_sectors) {
+                    lp_err(err_buf, err_cap, "peer extent 64-bit sector overflow");
+                    rc = -6;
+                    goto cleanup;
+                }
+                uint64_t es = ex->target_data;
+                uint64_t ee = es + ex->num_sectors;
+                if (ee <= floor_sec || es >= total_sec) continue;
+                if (es < floor_sec) es = floor_sec;
+                if (ee > total_sec) ee = total_sec;
+                if ((size_t)occ_cnt >= occ_cap) {
+                    lp_err(err_buf, err_cap, "corrupt duplicate/overflowing peer extents");
+                    rc = -6;
+                    goto cleanup;
+                }
+                occ[occ_cnt].start = es;
+                occ[occ_cnt].end = ee;
+                occ_cnt++;
+            }
+        }
+    }
+
+    /* Sort and union-merge cross-slot occupied intervals (peer slots may legitimately share
+     * read-only physical sectors with untouched current-slot partitions in factory layouts). */
+    sort_intervals_asc(occ, occ_cnt);
+    uint32_t merged_cnt = 0U;
+    for (uint32_t i = 0U; i < occ_cnt; ++i) {
+        if (merged_cnt == 0U || occ[i].start > occ[merged_cnt - 1U].end) {
+            occ[merged_cnt++] = occ[i];
+        } else if (occ[i].end > occ[merged_cnt - 1U].end) {
+            occ[merged_cnt - 1U].end = occ[i].end;
+        }
+    }
+
+    /* Build aligned free gaps across [floor_sec, total_sec) */
+    gaps = (lp_interval_t *)malloc(((size_t)merged_cnt + 2U) * sizeof(lp_interval_t));
+    if (!gaps) {
+        lp_err(err_buf, err_cap, "out of memory building free gap list");
+        rc = -6;
+        goto cleanup;
+    }
+    uint32_t gap_cnt = 0U;
+    uint64_t cursor = floor_sec;
+    uint64_t total_free = 0ULL;
+
+    for (uint32_t i = 0U; i < merged_cnt; ++i) {
+        uint64_t os = lp_align_down_u64(occ[i].start, align_sec);
+        uint64_t oe = lp_align_up_u64(occ[i].end, align_sec);
+        if (oe > total_sec) oe = total_sec;
+        if (os > cursor) {
+            gaps[gap_cnt].start = cursor;
+            gaps[gap_cnt].end = os;
+            total_free += (os - cursor);
+            gap_cnt++;
+        }
+        if (oe > cursor) {
+            cursor = oe;
+        }
+    }
+    if (total_sec > cursor) {
+        gaps[gap_cnt].start = cursor;
+        gaps[gap_cnt].end = total_sec;
+        total_free += (total_sec - cursor);
+        gap_cnt++;
+    }
+
+    if (total_free < need_sectors) {
+        lp_err(err_buf, err_cap, "insufficient space in super");
+        rc = -5;
+        goto cleanup;
+    }
+
+    /* Pass 1: Prefer a single contiguous extent (first-fit ascending LBA) when available */
+    for (uint32_t g = 0U; g < gap_cnt; ++g) {
+        uint64_t glen = gaps[g].end - gaps[g].start;
+        if (glen >= need_sectors) {
+            out_exts[0].num_sectors = need_sectors;
+            out_exts[0].target_type = LP_TARGET_TYPE_LINEAR;
+            out_exts[0].target_data = gaps[g].start;
+            out_exts[0].target_source = 0U;
+            *out_count = 1U;
+            rc = 0;
+            goto cleanup;
+        }
+    }
+
+    /* Pass 2: Fragmented multi-extent allocation -- pick largest gaps first to minimize
+     * extent count (tie-break by lowest LBA for determinism), then sort ascending by LBA. */
+    order = (uint32_t *)malloc((size_t)gap_cnt * sizeof(uint32_t));
+    if (!order) {
+        lp_err(err_buf, err_cap, "out of memory sorting free gaps");
+        rc = -6;
+        goto cleanup;
+    }
+    for (uint32_t g = 0U; g < gap_cnt; ++g) order[g] = g;
+    for (uint32_t i = 1U; i < gap_cnt; ++i) {
+        uint32_t key = order[i];
+        uint64_t klen = gaps[key].end - gaps[key].start;
+        uint32_t j = i;
+        while (j > 0U) {
+            uint32_t prev = order[j - 1U];
+            uint64_t plen = gaps[prev].end - gaps[prev].start;
+            if (plen > klen || (plen == klen && gaps[prev].start <= gaps[key].start)) {
+                break;
+            }
+            order[j] = prev;
+            j--;
+        }
+        order[j] = key;
+    }
+
+    uint64_t rem = need_sectors;
+    uint32_t chosen = 0U;
+    for (uint32_t i = 0U; i < gap_cnt && rem > 0ULL; ++i) {
+        if (chosen >= max_extents_allowed) {
+            lp_err(err_buf, err_cap, "extent table full for multi-extent allocation");
+            rc = -4;
+            goto cleanup;
+        }
+        const lp_interval_t *gp = &gaps[order[i]];
+        uint64_t glen = gp->end - gp->start;
+        uint64_t take = (glen < rem) ? glen : rem;
+        out_exts[chosen].num_sectors = take;
+        out_exts[chosen].target_type = LP_TARGET_TYPE_LINEAR;
+        out_exts[chosen].target_data = gp->start;
+        out_exts[chosen].target_source = 0U;
+        chosen++;
+        rem -= take;
+    }
+    if (rem != 0ULL) {
+        lp_err(err_buf, err_cap, "insufficient space in super");
+        rc = -5;
+        goto cleanup;
+    }
+
+    sort_extents_by_lba_asc(out_exts, chosen);
+    *out_count = chosen;
+    rc = 0;
+
+cleanup:
+    free(order);
+    free(gaps);
+    free(occ);
+    return rc;
 }
 
 static void remove_partition_extents(rec_lp_metadata_t *meta, uint32_t pidx) {
     rec_lp_partition_t *pt = &meta->partitions[pidx];
     uint32_t first = pt->first_extent_index;
     uint32_t cnt = pt->num_extents;
-    if (cnt == 0U) return;
+    if (cnt == 0U) {
+        pt->first_extent_index = 0U;
+        pt->total_bytes = 0ULL;
+        return;
+    }
+    if (first > meta->num_extents || cnt > meta->num_extents - first) {
+        return;
+    }
 
     uint32_t tail = meta->num_extents - (first + cnt);
     if (tail > 0U) {
@@ -560,18 +1512,116 @@ static void remove_partition_extents(rec_lp_metadata_t *meta, uint32_t pidx) {
 
     for (uint32_t i = 0; i < meta->num_partitions; ++i) {
         if (i == pidx) continue;
-        if (meta->partitions[i].num_extents > 0U &&
-            meta->partitions[i].first_extent_index > first) {
+        if (meta->partitions[i].num_extents == 0U) {
+            /* AOSP lpmake sets first_extent_index = num_extents on 0-byte partitions;
+             * canonicalize to 0 so shrinking num_extents never leaves it out of bounds. */
+            meta->partitions[i].first_extent_index = 0U;
+        } else if (meta->partitions[i].first_extent_index > first) {
             meta->partitions[i].first_extent_index -= cnt;
         }
     }
 }
 
+int rec_lp_create_partition_ex(rec_lp_metadata_t *meta, const char *part_name,
+                               uint64_t size_bytes,
+                               const rec_lp_metadata_t *peer_metas,
+                               uint32_t peer_count,
+                               char *err_buf, size_t err_cap) {
+    if (!meta || !is_safe_lp_name(part_name)) {
+        lp_err(err_buf, err_cap, "BLOCKED: invalid or protected partition name");
+        return -1;
+    }
+    if (peer_count > REC_LP_MAX_SLOTS || (peer_count > 0U && !peer_metas)) {
+        lp_err(err_buf, err_cap, "invalid peer slot arguments");
+        return -6;
+    }
+    if (rec_lp_validate_metadata(meta, err_buf, err_cap) != 0) {
+        return -6;
+    }
+    if (rec_lp_find_partition(meta, part_name) >= 0) {
+        lp_err(err_buf, err_cap, "logical partition already exists");
+        return -2;
+    }
+    if (meta->num_partitions >= REC_LP_MAX_PARTITIONS) {
+        lp_err(err_buf, err_cap, "partition table full");
+        return -3;
+    }
+
+    uint64_t align_bytes = lp_align_sectors(meta) * LP_SECTOR_BYTES;
+    if (size_bytes > UINT64_MAX - (align_bytes - 1ULL)) {
+        lp_err(err_buf, err_cap, "partition size overflow");
+        return -5;
+    }
+    uint64_t aligned_bytes = lp_align_up_u64(size_bytes, align_bytes);
+    if (aligned_bytes > meta->super_total_bytes) {
+        lp_err(err_buf, err_cap, "partition size exceeds super");
+        return -5;
+    }
+    uint64_t need_sec = aligned_bytes / LP_SECTOR_BYTES;
+
+    rec_lp_metadata_t *staged = (rec_lp_metadata_t *)malloc(sizeof(*staged));
+    if (!staged) {
+        lp_err(err_buf, err_cap, "out of memory staging lp metadata");
+        return -6;
+    }
+    *staged = *meta;
+
+    uint32_t first_ext = 0U;
+    uint32_t num_ext = 0U;
+    if (need_sec > 0ULL) {
+        rec_lp_extent_t new_exts[REC_LP_MAX_EXTENTS];
+        uint32_t avail_ext = REC_LP_MAX_EXTENTS - staged->num_extents;
+        int arc = allocate_extents_for_size_ex(staged, need_sec, -1, avail_ext,
+                                               peer_metas, peer_count,
+                                               new_exts, &num_ext, err_buf, err_cap);
+        if (arc != 0) {
+            free(staged);
+            return arc;
+        }
+        first_ext = staged->num_extents;
+        memcpy(&staged->extents[first_ext], new_exts, (size_t)num_ext * sizeof(rec_lp_extent_t));
+        staged->num_extents += num_ext;
+    }
+
+    rec_lp_partition_t *pt = &staged->partitions[staged->num_partitions++];
+    memset(pt, 0, sizeof(*pt));
+    snprintf(pt->name, sizeof(pt->name), "%s", part_name);
+    pt->attributes = LP_ATTR_READONLY | ((staged->minor_version >= 1U) ? LP_ATTR_UPDATED : 0U);
+    pt->first_extent_index = first_ext;
+    pt->num_extents = num_ext;
+    pt->group_index = pick_group_for_partition(staged, part_name);
+    pt->total_bytes = need_sec * LP_SECTOR_BYTES;
+
+    if (rec_lp_validate_metadata(staged, err_buf, err_cap) != 0) {
+        free(staged);
+        return -7;
+    }
+    if (peer_count > 0U && need_sec > 0ULL &&
+        lp_check_cross_slot_overlap(staged, part_name, peer_metas, peer_count,
+                                    NULL, NULL, err_buf, err_cap) != 0) {
+        free(staged);
+        return -8;
+    }
+
+    *meta = *staged;
+    free(staged);
+    lp_err(err_buf, err_cap, "");
+    return 0;
+}
+
+int rec_lp_create_partition(rec_lp_metadata_t *meta, const char *part_name,
+                            uint64_t size_bytes, char *err_buf, size_t err_cap) {
+    return rec_lp_create_partition_ex(meta, part_name, size_bytes, NULL, 0U, err_buf, err_cap);
+}
+
 int rec_lp_delete_partition(rec_lp_metadata_t *meta, const char *part_name,
                             char *err_buf, size_t err_cap) {
     if (!meta || !is_safe_lp_name(part_name)) {
-        lp_err(err_buf, err_cap, "BLOCKED: invalid or protected _a partition name");
+        lp_err(err_buf, err_cap, "BLOCKED: invalid or protected partition name");
         return -1;
+    }
+    if (rec_lp_validate_metadata(meta, err_buf, err_cap) != 0) {
+        return -4;
     }
     int idx = rec_lp_find_partition(meta, part_name);
     if (idx < 0) {
@@ -579,60 +1629,184 @@ int rec_lp_delete_partition(rec_lp_metadata_t *meta, const char *part_name,
         return -2;
     }
 
-    remove_partition_extents(meta, (uint32_t)idx);
-    uint32_t tail = meta->num_partitions - 1U - (uint32_t)idx;
+    rec_lp_metadata_t *staged = (rec_lp_metadata_t *)malloc(sizeof(*staged));
+    if (!staged) {
+        lp_err(err_buf, err_cap, "out of memory staging lp metadata");
+        return -3;
+    }
+    *staged = *meta;
+
+    remove_partition_extents(staged, (uint32_t)idx);
+    uint32_t tail = staged->num_partitions - 1U - (uint32_t)idx;
     if (tail > 0U) {
-        memmove(&meta->partitions[idx], &meta->partitions[idx + 1],
+        memmove(&staged->partitions[idx], &staged->partitions[idx + 1],
                 (size_t)tail * sizeof(rec_lp_partition_t));
     }
-    meta->num_partitions--;
+    staged->num_partitions--;
+
+    if (rec_lp_validate_metadata(staged, err_buf, err_cap) != 0) {
+        free(staged);
+        return -4;
+    }
+
+    *meta = *staged;
+    free(staged);
+    lp_err(err_buf, err_cap, "");
+    return 0;
+}
+
+int rec_lp_resize_partition_ex(rec_lp_metadata_t *meta, const char *part_name,
+                               uint64_t new_size_bytes,
+                               const rec_lp_metadata_t *peer_metas,
+                               uint32_t peer_count,
+                               char *err_buf, size_t err_cap) {
+    if (!meta || !is_safe_lp_name(part_name)) {
+        lp_err(err_buf, err_cap, "BLOCKED: invalid or protected partition name");
+        return -1;
+    }
+    if (peer_count > REC_LP_MAX_SLOTS || (peer_count > 0U && !peer_metas)) {
+        lp_err(err_buf, err_cap, "invalid peer slot arguments");
+        return -6;
+    }
+    if (rec_lp_validate_metadata(meta, err_buf, err_cap) != 0) {
+        return -6;
+    }
+    int idx = rec_lp_find_partition(meta, part_name);
+    if (idx < 0) {
+        lp_err(err_buf, err_cap, "logical partition not found");
+        return -2;
+    }
+
+    uint64_t align_bytes = lp_align_sectors(meta) * LP_SECTOR_BYTES;
+    if (new_size_bytes > UINT64_MAX - (align_bytes - 1ULL)) {
+        lp_err(err_buf, err_cap, "partition size overflow");
+        return -3;
+    }
+    uint64_t aligned_bytes = lp_align_up_u64(new_size_bytes, align_bytes);
+    if (aligned_bytes > meta->super_total_bytes) {
+        lp_err(err_buf, err_cap, "insufficient space in super for resize");
+        return -3;
+    }
+    uint64_t need_sec = aligned_bytes / LP_SECTOR_BYTES;
+
+    rec_lp_metadata_t *staged = (rec_lp_metadata_t *)malloc(sizeof(*staged));
+    if (!staged) {
+        lp_err(err_buf, err_cap, "out of memory staging lp metadata");
+        return -5;
+    }
+    *staged = *meta;
+
+    if (need_sec == 0ULL) {
+        remove_partition_extents(staged, (uint32_t)idx);
+        if (staged->minor_version >= 1U) {
+            staged->partitions[idx].attributes |= LP_ATTR_UPDATED;
+        }
+    } else {
+        uint32_t old_cnt = staged->partitions[idx].num_extents;
+        uint32_t avail_ext = REC_LP_MAX_EXTENTS - (staged->num_extents - old_cnt);
+        rec_lp_extent_t new_exts[REC_LP_MAX_EXTENTS];
+        uint32_t num_ext = 0U;
+        int arc = allocate_extents_for_size_ex(staged, need_sec, idx, avail_ext,
+                                               peer_metas, peer_count,
+                                               new_exts, &num_ext, err_buf, err_cap);
+        if (arc != 0) {
+            free(staged);
+            if (arc == -4) return -4;
+            if (arc == -6) return -6;
+            return -3;
+        }
+        remove_partition_extents(staged, (uint32_t)idx);
+        uint32_t first_ext = staged->num_extents;
+        memcpy(&staged->extents[first_ext], new_exts, (size_t)num_ext * sizeof(rec_lp_extent_t));
+        staged->num_extents += num_ext;
+
+        staged->partitions[idx].first_extent_index = first_ext;
+        staged->partitions[idx].num_extents = num_ext;
+        staged->partitions[idx].total_bytes = need_sec * LP_SECTOR_BYTES;
+        if (staged->minor_version >= 1U) {
+            staged->partitions[idx].attributes |= LP_ATTR_UPDATED;
+        }
+    }
+
+    if (rec_lp_validate_metadata(staged, err_buf, err_cap) != 0) {
+        free(staged);
+        return -6;
+    }
+    if (peer_count > 0U && need_sec > 0ULL &&
+        lp_check_cross_slot_overlap(staged, part_name, peer_metas, peer_count,
+                                    NULL, NULL, err_buf, err_cap) != 0) {
+        free(staged);
+        return -7;
+    }
+
+    *meta = *staged;
+    free(staged);
     lp_err(err_buf, err_cap, "");
     return 0;
 }
 
 int rec_lp_resize_partition(rec_lp_metadata_t *meta, const char *part_name,
                             uint64_t new_size_bytes, char *err_buf, size_t err_cap) {
-    if (!meta || !is_safe_lp_name(part_name)) {
-        lp_err(err_buf, err_cap, "BLOCKED: invalid or protected _a partition name");
+    return rec_lp_resize_partition_ex(meta, part_name, new_size_bytes, NULL, 0U, err_buf, err_cap);
+}
+
+int rec_lp_pwrite_extents(int super_fd, const rec_lp_metadata_t *meta,
+                          const rec_lp_partition_t *pt,
+                          uint64_t loff, const uint8_t *buf, size_t len) {
+    if (super_fd < 0 || !meta || !pt || (!buf && len > 0U)) return -1;
+    if (len == 0U) return 0;
+    if (meta->num_extents > REC_LP_MAX_EXTENTS ||
+        meta->metadata_max_size < 128U || meta->metadata_max_size > 1048576U ||
+        meta->metadata_slot_count < 1U || meta->metadata_slot_count > REC_LP_MAX_SLOTS ||
+        pt->first_extent_index > meta->num_extents ||
+        pt->num_extents > meta->num_extents - pt->first_extent_index) {
         return -1;
     }
-    int idx = rec_lp_find_partition(meta, part_name);
-    if (idx < 0) {
-        lp_err(err_buf, err_cap, "logical partition not found");
-        return -2;
-    }
+    if (loff > pt->total_bytes || (uint64_t)len > pt->total_bytes - loff) return -1;
 
-    uint64_t aligned_bytes = (new_size_bytes + 4095ULL) & ~4095ULL;
-    uint64_t need_sec = aligned_bytes / LP_SECTOR_BYTES;
-    if (need_sec == 0ULL) {
-        remove_partition_extents(meta, (uint32_t)idx);
-        lp_err(err_buf, err_cap, "");
-        return 0;
-    }
+    uint64_t total_sec = meta->super_total_bytes / LP_SECTOR_BYTES;
+    uint64_t meta_end_sec = lp_raw_meta_end_sector(meta);
+    uint64_t min_sec = (meta->first_logical_sector > meta_end_sec)
+                           ? meta->first_logical_sector
+                           : meta_end_sec;
 
-    uint64_t start_sec = find_free_contiguous_sector(meta, need_sec, idx);
-    if (start_sec == 0ULL) {
-        lp_err(err_buf, err_cap, "insufficient contiguous space in super for resize");
-        return -3;
+    uint64_t cur_off = loff;
+    size_t sent = 0U;
+    uint64_t ext_lstart = 0ULL;
+    for (uint32_t k = 0U; k < pt->num_extents && sent < len; ++k) {
+        const rec_lp_extent_t *ex = &meta->extents[pt->first_extent_index + k];
+        if (ex->num_sectors > UINT64_MAX / LP_SECTOR_BYTES) return -1;
+        uint64_t ext_len = ex->num_sectors * LP_SECTOR_BYTES;
+        if (ext_lstart > UINT64_MAX - ext_len) return -1;
+        uint64_t ext_lend = ext_lstart + ext_len;
+        if (cur_off >= ext_lstart && cur_off < ext_lend) {
+            uint64_t avail = ext_lend - cur_off;
+            size_t rem = len - sent;
+            size_t take = ((uint64_t)rem < avail) ? rem : (size_t)avail;
+            if (ex->target_type != LP_TARGET_TYPE_LINEAR || ex->target_source != 0U) {
+                return -1;
+            }
+            if (ex->target_data < min_sec || ex->num_sectors > total_sec ||
+                ex->target_data > total_sec - ex->num_sectors ||
+                ex->target_data > (uint64_t)INT64_MAX / LP_SECTOR_BYTES) {
+                return -1;
+            }
+            uint64_t base_b = ex->target_data * LP_SECTOR_BYTES;
+            uint64_t rel_b = cur_off - ext_lstart;
+            if (rel_b > (uint64_t)INT64_MAX - base_b ||
+                (uint64_t)take > (uint64_t)INT64_MAX - (base_b + rel_b)) {
+                return -1;
+            }
+            uint64_t phys_off = base_b + rel_b;
+            if (pwrite_full(super_fd, buf + sent, take, (off_t)phys_off) != 0) {
+                return -1;
+            }
+            cur_off += (uint64_t)take;
+            sent += take;
+        }
+        ext_lstart = ext_lend;
     }
-
-    remove_partition_extents(meta, (uint32_t)idx);
-    if (meta->num_extents >= REC_LP_MAX_EXTENTS) {
-        lp_err(err_buf, err_cap, "extent table full");
-        return -4;
-    }
-    uint32_t eidx = meta->num_extents++;
-    meta->extents[eidx].num_sectors = need_sec;
-    meta->extents[eidx].target_type = LP_TARGET_TYPE_LINEAR;
-    meta->extents[eidx].target_data = start_sec;
-    meta->extents[eidx].target_source = 0U;
-
-    meta->partitions[idx].first_extent_index = eidx;
-    meta->partitions[idx].num_extents = 1U;
-    meta->partitions[idx].total_bytes = need_sec * LP_SECTOR_BYTES;
-    meta->partitions[idx].attributes |= LP_ATTR_UPDATED;
-    lp_err(err_buf, err_cap, "");
-    return 0;
+    return (sent == len) ? 0 : -1;
 }
 
 static void dm_init_hdr(struct dm_ioctl *d, size_t buf_sz, const char *name) {
@@ -671,19 +1845,40 @@ int rec_lp_sync_dm_linear(const rec_lp_metadata_t *meta,
         }
     }
 
+    /* 64 KiB accommodates all REC_LP_MAX_EXTENTS (256) targets even with 96-byte path args */
+    const size_t io_buf_sz = 65536U;
     uint32_t mapped = 0U;
-    uint8_t *io_buf = dm_fd >= 0 ? (uint8_t *)malloc(16384U) : NULL;
+    uint8_t *io_buf = dm_fd >= 0 ? (uint8_t *)malloc(io_buf_sz) : NULL;
 
-    for (uint32_t i = 0; i < meta->num_partitions; ++i) {
+    for (uint32_t i = 0; i < meta->num_partitions && i < REC_LP_MAX_PARTITIONS; ++i) {
         const rec_lp_partition_t *pt = &meta->partitions[i];
-        if (pt->num_extents == 0U || pt->total_bytes == 0ULL) continue;
-        /* Never expose or remap stock _a logical volumes as writable targets */
-        if (is_slot_a_name(pt->name)) continue;
+        /* Permit legal *_a & *_b logical volumes while blocking blacklisted/malformed names */
+        if (!is_safe_lp_name(pt->name)) continue;
+        if (pt->num_extents == 0U || pt->total_bytes == 0ULL) {
+            /* Tear down any stale mapping left before a resize-to-0 so freed sectors cannot be overwritten */
+            if (dm_fd >= 0 && io_buf) {
+                struct dm_ioctl *dr = (struct dm_ioctl *)io_buf;
+                dm_init_hdr(dr, io_buf_sz, pt->name);
+                (void)ioctl(dm_fd, DM_DEV_REMOVE, dr);
+            }
+            char stale_link[384];
+            if (snprintf(stale_link, sizeof(stale_link), "%s/%s", mapper_dir, pt->name) < (int)sizeof(stale_link)) {
+                (void)unlink(stale_link);
+            }
+            continue;
+        }
+        if (meta->num_extents > REC_LP_MAX_EXTENTS ||
+            pt->first_extent_index > meta->num_extents ||
+            pt->num_extents > meta->num_extents - pt->first_extent_index) {
+            continue;
+        }
 
         if (test_hook) {
             const rec_lp_extent_t *ex0 = &meta->extents[pt->first_extent_index];
-            if (test_hook(pt->name, ex0->target_data * LP_SECTOR_BYTES,
-                          pt->total_bytes, user_ctx) == 0) {
+            uint64_t sb = (ex0->target_type == LP_TARGET_TYPE_LINEAR)
+                              ? (ex0->target_data * LP_SECTOR_BYTES)
+                              : 0ULL;
+            if (test_hook(pt->name, sb, pt->total_bytes, user_ctx) == 0) {
                 mapped++;
             }
             continue;
@@ -693,23 +1888,24 @@ int rec_lp_sync_dm_linear(const rec_lp_metadata_t *meta,
 
         struct dm_ioctl *d = (struct dm_ioctl *)io_buf;
         /* Remove stale same-name mapping if present before recreating */
-        dm_init_hdr(d, 16384U, pt->name);
+        dm_init_hdr(d, io_buf_sz, pt->name);
         (void)ioctl(dm_fd, DM_DEV_REMOVE, d);
 
-        dm_init_hdr(d, 16384U, pt->name);
+        dm_init_hdr(d, io_buf_sz, pt->name);
         if (ioctl(dm_fd, DM_DEV_CREATE, d) != 0) continue;
         dev_t dm_dev = (dev_t)d->dev;
         unsigned int dm_minor = minor(dm_dev);
 
-        dm_init_hdr(d, 16384U, pt->name);
-        d->target_count = pt->num_extents;
+        dm_init_hdr(d, io_buf_sz, pt->name);
+        uint32_t active_targets = 0U;
         size_t off = sizeof(struct dm_ioctl);
         uint64_t logical_sec = 0ULL;
         int ok = 1;
 
         for (uint32_t k = 0; k < pt->num_extents; ++k) {
             const rec_lp_extent_t *ex = &meta->extents[pt->first_extent_index + k];
-            if (off + sizeof(struct dm_target_spec) + 64U > 16384U) {
+            if (ex->num_sectors == 0ULL) continue;
+            if (off + sizeof(struct dm_target_spec) + 96U > io_buf_sz) {
                 ok = 0;
                 break;
             }
@@ -717,34 +1913,52 @@ int rec_lp_sync_dm_linear(const rec_lp_metadata_t *meta,
             memset(sp, 0, sizeof(*sp));
             sp->sector_start = logical_sec;
             sp->length = ex->num_sectors;
-            snprintf(sp->target_type, sizeof(sp->target_type), "linear");
-
             char *arg = (char *)(sp + 1);
             int an = 0;
-            if (S_ISBLK(super_st.st_mode)) {
-                an = snprintf(arg, 64U, "%u:%u %llu",
-                              major(super_st.st_rdev), minor(super_st.st_rdev),
-                              (unsigned long long)ex->target_data);
+            if (ex->target_type == LP_TARGET_TYPE_ZERO) {
+                snprintf(sp->target_type, sizeof(sp->target_type), "zero");
+                arg[0] = '\0';
+                an = 0;
+            } else if (ex->target_type == LP_TARGET_TYPE_LINEAR) {
+                snprintf(sp->target_type, sizeof(sp->target_type), "linear");
+                if (S_ISBLK(super_st.st_mode)) {
+                    an = snprintf(arg, 96U, "%u:%u %llu",
+                                  major(super_st.st_rdev), minor(super_st.st_rdev),
+                                  (unsigned long long)ex->target_data);
+                } else {
+                    an = snprintf(arg, 96U, "%s %llu",
+                                  super_block_path, (unsigned long long)ex->target_data);
+                }
+                if (an < 0 || (size_t)an >= 96U) {
+                    ok = 0;
+                    break;
+                }
             } else {
-                an = snprintf(arg, 64U, "%s %llu",
-                              super_block_path, (unsigned long long)ex->target_data);
+                ok = 0;
+                break;
             }
             size_t entry_sz = (sizeof(struct dm_target_spec) + (size_t)an + 1U + 7U) & ~((size_t)7U);
+            if (off + entry_sz > io_buf_sz) {
+                ok = 0;
+                break;
+            }
             sp->next = (uint32_t)entry_sz;
             off += entry_sz;
             logical_sec += ex->num_sectors;
+            active_targets++;
         }
+        d->target_count = active_targets;
         d->data_size = (uint32_t)off;
 
-        if (!ok || ioctl(dm_fd, DM_TABLE_LOAD, d) != 0) {
-            dm_init_hdr(d, 16384U, pt->name);
+        if (!ok || active_targets == 0U || ioctl(dm_fd, DM_TABLE_LOAD, d) != 0) {
+            dm_init_hdr(d, io_buf_sz, pt->name);
             (void)ioctl(dm_fd, DM_DEV_REMOVE, d);
             continue;
         }
 
-        dm_init_hdr(d, 16384U, pt->name);
+        dm_init_hdr(d, io_buf_sz, pt->name);
         if (ioctl(dm_fd, DM_DEV_SUSPEND, d) != 0) {
-            dm_init_hdr(d, 16384U, pt->name);
+            dm_init_hdr(d, io_buf_sz, pt->name);
             (void)ioctl(dm_fd, DM_DEV_REMOVE, d);
             continue;
         }
@@ -768,8 +1982,34 @@ int rec_lp_sync_dm_linear(const rec_lp_metadata_t *meta,
     return 0;
 }
 
+int rec_lp_remove_dm_device(const char *part_name,
+                            const char *dm_ctrl_path,
+                            const char *mapper_dir,
+                            rec_dm_teardown_hook_t test_hook,
+                            void *user_ctx) {
+    if (!part_name || !is_safe_lp_name(part_name)) return -1;
+    if (test_hook) {
+        test_hook(part_name, user_ctx);
+    } else if (dm_ctrl_path && dm_ctrl_path[0]) {
+        int dm_fd = open(dm_ctrl_path, O_RDWR | O_CLOEXEC);
+        if (dm_fd >= 0) {
+            struct dm_ioctl d;
+            dm_init_hdr(&d, sizeof(d), part_name);
+            (void)ioctl(dm_fd, DM_DEV_REMOVE, &d);
+            close(dm_fd);
+        }
+    }
+    if (mapper_dir && mapper_dir[0]) {
+        char map_link[512];
+        if (snprintf(map_link, sizeof(map_link), "%s/%s", mapper_dir, part_name) < (int)sizeof(map_link)) {
+            (void)unlink(map_link);
+        }
+    }
+    return 0;
+}
+
 static int add_unique_teardown_name(char names[128][40], uint32_t *io_count, const char *cand) {
-    if (!cand || !is_safe_lp_name(cand) || is_slot_a_name(cand) || strcmp(cand, "control") == 0) {
+    if (!cand || !is_safe_lp_name(cand) || strcmp(cand, "control") == 0) {
         return 0;
     }
     for (uint32_t i = 0; i < *io_count; ++i) {

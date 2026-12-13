@@ -44,7 +44,12 @@
 #define REC_WIFI_CTRL_SOCK     "/tmp/rec_wifi/ctrl/wlan0"
 #define REC_WIFI_WPA_CONF      "/tmp/rec_wifi/wpa.conf"
 #define REC_WIFI_NVDATA_MNT    "/tmp/rec_wifi/nvdata_ro"
-#define REC_WIFI_KMOD_DIR      "/lib/modules/wifi"
+#ifndef REC_WIFI_KMOD_DIR
+#define REC_WIFI_KMOD_DIR      "/rec_modules/wifi"
+#endif
+#ifndef REC_WIFI_KMOD_FALLBACK_DIR
+#define REC_WIFI_KMOD_FALLBACK_DIR "/lib/modules/wifi"
+#endif
 #define REC_WIFI_FW_PATH       "/lib/firmware/wifi,/lib/firmware,"
 #define REC_WIFI_IFACE         "wlan0"
 
@@ -696,11 +701,64 @@ static int is_mod_loaded(const char *ko_name) {
     return (stat(sp, &st) == 0 && S_ISDIR(st.st_mode)) ? 1 : 0;
 }
 
+int rec_wifi_resolve_kmod_path(const char *root_prefix,
+                               const char *ko_name,
+                               char *out_path,
+                               size_t out_cap) {
+    if (out_path && out_cap > 0U) out_path[0] = '\0';
+    if (!ko_name || !ko_name[0] || !out_path || out_cap < 16U) return -1;
+    if (strcmp(ko_name, ".") == 0 || strcmp(ko_name, "..") == 0 ||
+        strchr(ko_name, '/') != NULL || strstr(ko_name, "..") != NULL) {
+        return -1;
+    }
+
+    const char *pfx = "";
+    size_t pfx_len = 0U;
+    if (root_prefix && root_prefix[0] && strcmp(root_prefix, "/") != 0) {
+        pfx = root_prefix;
+        pfx_len = strlen(root_prefix);
+        while (pfx_len > 0U && pfx[pfx_len - 1U] == '/') {
+            pfx_len--;
+        }
+    }
+
+    char primary_dir[384];
+    int dn = snprintf(primary_dir, sizeof(primary_dir), "%.*s%s",
+                      (int)pfx_len, pfx, REC_WIFI_KMOD_DIR);
+    if (dn <= 0 || (size_t)dn >= sizeof(primary_dir)) return -1;
+
+    struct stat st_dir;
+    struct stat st_file;
+    char cand[384];
+    if (stat(primary_dir, &st_dir) == 0 && S_ISDIR(st_dir.st_mode)) {
+        int fn = snprintf(cand, sizeof(cand), "%s/%s", primary_dir, ko_name);
+        if (fn <= 0 || (size_t)fn >= sizeof(cand) || (size_t)fn >= out_cap) return -1;
+        /* Use lstat() so symlinks cannot escape /rec_modules/wifi */
+        if (lstat(cand, &st_file) == 0 && S_ISREG(st_file.st_mode)) {
+            memcpy(out_path, cand, (size_t)fn + 1U);
+            return 0;
+        }
+        return -1;
+    }
+
+    /* Read-only legacy fallback when /rec_modules/wifi does not exist */
+    int fn = snprintf(cand, sizeof(cand), "%.*s%s/%s",
+                      (int)pfx_len, pfx, REC_WIFI_KMOD_FALLBACK_DIR, ko_name);
+    if (fn <= 0 || (size_t)fn >= sizeof(cand) || (size_t)fn >= out_cap) return -1;
+    if (lstat(cand, &st_file) == 0 && S_ISREG(st_file.st_mode)) {
+        memcpy(out_path, cand, (size_t)fn + 1U);
+        return 0;
+    }
+    return -1;
+}
+
 static int insmod_lazy_ko(const char *ko_name, const char *params) {
     if (is_mod_loaded(ko_name)) return 0;
-    char path[256];
-    snprintf(path, sizeof(path), "%s/%s", REC_WIFI_KMOD_DIR, ko_name);
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    char path[384];
+    if (rec_wifi_resolve_kmod_path(NULL, ko_name, path, sizeof(path)) != 0) {
+        return -1;
+    }
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
     if (fd < 0) return -1;
 #ifdef __NR_finit_module
     long rc = syscall(__NR_finit_module, fd, params ? params : "", 0);
@@ -976,9 +1034,13 @@ static void sync_wireless_hdc_locked_transition(rec_wifi_ctx_t *ctx) {
     }
 }
 
-static void set_snap_state(rec_wifi_ctx_t *ctx, rec_wifi_state_t st, const char *msg) {
+static void set_snap_state(rec_wifi_ctx_t *ctx, rec_wifi_state_t st,
+                           rec_wifi_status_code_t code, int32_t err_code,
+                           const char *msg) {
     pthread_mutex_lock(&ctx->mu);
     ctx->snap.state = st;
+    ctx->snap.status_code = code;
+    ctx->snap.status_err = err_code;
     if (msg) snprintf(ctx->snap.status_msg, sizeof(ctx->snap.status_msg), "%s", msg);
     ctx->snap.generation++;
     pthread_mutex_unlock(&ctx->mu);
@@ -1135,13 +1197,20 @@ static const char kRecWifiSimScan[] =
     "aa:bb:cc:dd:ee:04\t5745\t-71\t[WPA2-PSK-CCMP][ESS]\t\\xe5\\xb7\\xa5\\xe4\\xbd\\x9c\\xe5\\xae\\xa4WiFi\n";
 
 static void hw_do_scan(rec_wifi_ctx_t *ctx) {
-    set_snap_state(ctx, REC_WIFI_SCANNING, "正在扫描附近网络...");
+    set_snap_state(ctx, REC_WIFI_SCANNING, REC_WSTAT_SCANNING, 0, "正在搜索可用网络...");
     if (ctx->headless_sim) {
         pthread_mutex_lock(&ctx->mu);
         ctx->snap.ap_count = rec_wifi_parse_scan_results(
             kRecWifiSimScan, ctx->snap.connected_ssid, ctx->snap.aps, REC_WIFI_MAX_APS);
         ctx->snap.state = ctx->snap.connected_ssid[0] ? REC_WIFI_CONNECTED : REC_WIFI_READY;
-        snprintf(ctx->snap.status_msg, sizeof(ctx->snap.status_msg), "已发现 %u 个网络", ctx->snap.ap_count);
+        ctx->snap.status_code = ctx->snap.ap_count > 0U ? REC_WSTAT_FOUND_APS : REC_WSTAT_NONE_FOUND;
+        ctx->snap.status_err = 0;
+        if (ctx->snap.ap_count > 0U) {
+            snprintf(ctx->snap.status_msg, sizeof(ctx->snap.status_msg),
+                     "已发现 %u 个可用网络", ctx->snap.ap_count);
+        } else {
+            snprintf(ctx->snap.status_msg, sizeof(ctx->snap.status_msg), "未发现可用网络");
+        }
         ctx->snap.generation++;
         pthread_mutex_unlock(&ctx->mu);
         return;
@@ -1149,7 +1218,7 @@ static void hw_do_scan(rec_wifi_ctx_t *ctx) {
 
     char *rep = (char *)malloc(16384U);
     if (!rep) {
-        set_snap_state(ctx, REC_WIFI_READY, "扫描缓冲区不足");
+        set_snap_state(ctx, REC_WIFI_READY, REC_WSTAT_ERR_SCAN_FAIL, 0, "搜索失败，请重试");
         return;
     }
     int sc = wpa_ctrl_cmd("SCAN TYPE=ONLY", rep, 16384U, 1000U);
@@ -1170,8 +1239,15 @@ static void hw_do_scan(rec_wifi_ctx_t *ctx) {
                 rep, ctx->snap.connected_ssid, ctx->snap.aps, REC_WIFI_MAX_APS);
         }
         if (pass < 2) {
-            snprintf(ctx->snap.status_msg, sizeof(ctx->snap.status_msg),
-                     "正在扫描 6GHz 频段... (已发现 %u 个)", ctx->snap.ap_count);
+            ctx->snap.status_code = ctx->snap.ap_count > 0U ? REC_WSTAT_SCANNING_FOUND : REC_WSTAT_SCANNING;
+            ctx->snap.status_err = 0;
+            if (ctx->snap.ap_count > 0U) {
+                snprintf(ctx->snap.status_msg, sizeof(ctx->snap.status_msg),
+                         "正在搜索可用网络 (%u)...", ctx->snap.ap_count);
+            } else {
+                snprintf(ctx->snap.status_msg, sizeof(ctx->snap.status_msg),
+                         "正在搜索可用网络...");
+            }
             ctx->snap.generation++;
         }
         pthread_mutex_unlock(&ctx->mu);
@@ -1180,9 +1256,14 @@ static void hw_do_scan(rec_wifi_ctx_t *ctx) {
 
     pthread_mutex_lock(&ctx->mu);
     ctx->snap.state = ctx->snap.connected_ssid[0] ? REC_WIFI_CONNECTED : REC_WIFI_READY;
-    snprintf(ctx->snap.status_msg, sizeof(ctx->snap.status_msg),
-             ctx->snap.ap_count > 0U ? "已发现 %u 个网络" : "未扫描到附近网络",
-             ctx->snap.ap_count);
+    ctx->snap.status_code = ctx->snap.ap_count > 0U ? REC_WSTAT_FOUND_APS : REC_WSTAT_NONE_FOUND;
+    ctx->snap.status_err = 0;
+    if (ctx->snap.ap_count > 0U) {
+        snprintf(ctx->snap.status_msg, sizeof(ctx->snap.status_msg),
+                 "已发现 %u 个可用网络", ctx->snap.ap_count);
+    } else {
+        snprintf(ctx->snap.status_msg, sizeof(ctx->snap.status_msg), "未发现可用网络");
+    }
     ctx->snap.generation++;
     pthread_mutex_unlock(&ctx->mu);
 }
@@ -1206,6 +1287,8 @@ static void hw_do_disconnect(rec_wifi_ctx_t *ctx) {
     for (uint32_t i = 0; i < ctx->snap.ap_count; ++i) ctx->snap.aps[i].connected = 0U;
     if (ctx->snap.enabled) {
         ctx->snap.state = REC_WIFI_READY;
+        ctx->snap.status_code = REC_WSTAT_DISCONNECTED;
+        ctx->snap.status_err = 0;
         snprintf(ctx->snap.status_msg, sizeof(ctx->snap.status_msg), "已断开连接");
     }
     ctx->snap.generation++;
@@ -1240,17 +1323,19 @@ static void hw_do_disable(rec_wifi_ctx_t *ctx) {
     ctx->snap.connected_link_mbps = 0;
     ctx->snap.connected_bw_mhz = 0;
     ctx->snap.ap_count = 0U;
+    ctx->snap.status_code = REC_WSTAT_OFF;
+    ctx->snap.status_err = 0;
     snprintf(ctx->snap.status_msg, sizeof(ctx->snap.status_msg), "WLAN 已关闭");
     ctx->snap.generation++;
     pthread_mutex_unlock(&ctx->mu);
 }
 
 static void hw_do_connect(rec_wifi_ctx_t *ctx, const rec_wifi_cmd_t *cmd) {
-    set_snap_state(ctx, REC_WIFI_CONNECTING, "正在认证并连接...");
+    set_snap_state(ctx, REC_WIFI_CONNECTING, REC_WSTAT_CONNECTING, 0, "正在连接...");
 
     if (ctx->headless_sim) {
         if (cmd->sec != REC_WIFI_SEC_OPEN && strlen(cmd->psk) < 8U) {
-            set_snap_state(ctx, REC_WIFI_ERROR, "密码长度不足 8 位");
+            set_snap_state(ctx, REC_WIFI_ERROR, REC_WSTAT_ERR_PASS_SHORT, 0, "密码至少需要 8 位字符");
             return;
         }
         rec_wifi_ap_t best_sim;
@@ -1275,6 +1360,8 @@ static void hw_do_connect(rec_wifi_ctx_t *ctx, const rec_wifi_cmd_t *cmd) {
             ctx->snap.aps[i].connected = (strcmp(ctx->snap.aps[i].ssid, cmd->ssid) == 0) ? 1U : 0U;
         }
         ctx->snap.state = REC_WIFI_CONNECTED;
+        ctx->snap.status_code = REC_WSTAT_CONNECTED;
+        ctx->snap.status_err = 0;
         snprintf(ctx->snap.status_msg, sizeof(ctx->snap.status_msg), "已连接");
         ctx->snap.generation++;
         pthread_mutex_unlock(&ctx->mu);
@@ -1283,7 +1370,7 @@ static void hw_do_connect(rec_wifi_ctx_t *ctx, const rec_wifi_cmd_t *cmd) {
     }
 
     if (cmd->sec != REC_WIFI_SEC_OPEN && strlen(cmd->psk) < 8U) {
-        set_snap_state(ctx, REC_WIFI_ERROR, "密码至少需要 8 位字符");
+        set_snap_state(ctx, REC_WIFI_ERROR, REC_WSTAT_ERR_PASS_SHORT, 0, "密码至少需要 8 位字符");
         return;
     }
 
@@ -1313,7 +1400,7 @@ static void hw_do_connect(rec_wifi_ctx_t *ctx, const rec_wifi_cmd_t *cmd) {
     (void)wpa_ctrl_cmd("DISCONNECT", rep, sizeof(rep), 500U);
     (void)wpa_ctrl_cmd("REMOVE_NETWORK all", rep, sizeof(rep), 500U);
     if (wpa_ctrl_cmd("ADD_NETWORK", rep, sizeof(rep), 800U) <= 0) {
-        set_snap_state(ctx, REC_WIFI_ERROR, "无法创建网络配置");
+        set_snap_state(ctx, REC_WIFI_ERROR, REC_WSTAT_ERR_CFG_FAIL, 0, "网络配置失败");
         return;
     }
     int net_id = atoi(rep);
@@ -1323,7 +1410,7 @@ static void hw_do_connect(rec_wifi_ctx_t *ctx, const rec_wifi_cmd_t *cmd) {
     char cbuf[320];
     snprintf(cbuf, sizeof(cbuf), "SET_NETWORK %d ssid %s", net_id, hex_ssid);
     if (wpa_ctrl_cmd(cbuf, rep, sizeof(rep), 800U) <= 0 || !strstr(rep, "OK")) {
-        set_snap_state(ctx, REC_WIFI_ERROR, "设置 SSID 失败");
+        set_snap_state(ctx, REC_WIFI_ERROR, REC_WSTAT_ERR_CFG_FAIL, 0, "网络配置失败");
         return;
     }
 
@@ -1335,7 +1422,7 @@ static void hw_do_connect(rec_wifi_ctx_t *ctx, const rec_wifi_cmd_t *cmd) {
         snprintf(cbuf, sizeof(cbuf), "SET_NETWORK %d bssid %s", net_id, target_bssid);
         if (wpa_ctrl_cmd(cbuf, rep, sizeof(rep), 500U) > 0 && strstr(rep, "OK")) {
             bssid_locked = 1;
-            set_snap_state(ctx, REC_WIFI_CONNECTING, "正在锁定最强信号节点并连接...");
+            set_snap_state(ctx, REC_WIFI_CONNECTING, REC_WSTAT_CONNECTING, 0, "正在连接...");
         }
     }
 
@@ -1370,7 +1457,7 @@ static void hw_do_connect(rec_wifi_ctx_t *ctx, const rec_wifi_cmd_t *cmd) {
         esc_psk[ep] = '\0';
         snprintf(cbuf, sizeof(cbuf), "SET_NETWORK %d psk \"%s\"", net_id, esc_psk);
         if (wpa_ctrl_cmd(cbuf, rep, sizeof(rep), 800U) <= 0 || !strstr(rep, "OK")) {
-            set_snap_state(ctx, REC_WIFI_ERROR, "密码格式无效");
+            set_snap_state(ctx, REC_WIFI_ERROR, REC_WSTAT_ERR_PASS_INVALID, 0, "密码格式无效");
             return;
         }
     }
@@ -1391,7 +1478,7 @@ static void hw_do_connect(rec_wifi_ctx_t *ctx, const rec_wifi_cmd_t *cmd) {
         if (bssid_locked && i == locked_phase_iters) {
             /* Locked node unreachable or rejected; release BSSID pin and try sibling nodes */
             bssid_locked = 0;
-            set_snap_state(ctx, REC_WIFI_CONNECTING, "最强节点无响应，尝试同名称其他节点...");
+            set_snap_state(ctx, REC_WIFI_CONNECTING, REC_WSTAT_RETRYING, 0, "正在重新尝试连接...");
             snprintf(cbuf, sizeof(cbuf), "SET_NETWORK %d bssid any", net_id);
             (void)wpa_ctrl_cmd(cbuf, rep, sizeof(rep), 500U);
             (void)wpa_ctrl_cmd("REASSOCIATE", rep, sizeof(rep), 500U);
@@ -1421,14 +1508,14 @@ static void hw_do_connect(rec_wifi_ctx_t *ctx, const rec_wifi_cmd_t *cmd) {
     }
     if (!assoc_ok) {
         (void)wpa_ctrl_cmd("DISCONNECT", rep, sizeof(rep), 400U);
-        set_snap_state(ctx, REC_WIFI_ERROR, "连接失败或密码错误");
+        set_snap_state(ctx, REC_WIFI_ERROR, REC_WSTAT_ERR_AUTH_FAIL, 0, "连接失败，请检查密码或网络");
         return;
     }
 
-    set_snap_state(ctx, REC_WIFI_OBTAINING_IP, "正在通过 DHCP 获取 IP 地址...");
+    set_snap_state(ctx, REC_WIFI_OBTAINING_IP, REC_WSTAT_OBTAINING_IP, 0, "正在获取 IP 地址...");
     char ip_s[24] = {0}, gw_s[24] = {0}, dns_s[24] = {0};
     if (run_dhcp4_client(REC_WIFI_IFACE, ip_s, sizeof(ip_s), gw_s, sizeof(gw_s), dns_s, sizeof(dns_s)) != 0) {
-        set_snap_state(ctx, REC_WIFI_ERROR, "已关联 Wi-Fi 但 DHCP 获取 IP 失败");
+        set_snap_state(ctx, REC_WIFI_ERROR, REC_WSTAT_ERR_DHCP_FAIL, 0, "获取 IP 地址失败");
         return;
     }
 
@@ -1464,6 +1551,8 @@ static void hw_do_connect(rec_wifi_ctx_t *ctx, const rec_wifi_cmd_t *cmd) {
         ctx->snap.aps[i].connected = (strcmp(ctx->snap.aps[i].ssid, cmd->ssid) == 0) ? 1U : 0U;
     }
     ctx->snap.state = REC_WIFI_CONNECTED;
+    ctx->snap.status_code = REC_WSTAT_CONNECTED;
+    ctx->snap.status_err = 0;
     snprintf(ctx->snap.status_msg, sizeof(ctx->snap.status_msg), "已连接");
     ctx->snap.generation++;
     pthread_mutex_unlock(&ctx->mu);
@@ -1496,7 +1585,9 @@ static void *wifi_worker_main(void *arg) {
             pthread_mutex_lock(&ctx->mu);
             ctx->snap.enabled = 1;
             ctx->snap.state = REC_WIFI_STARTING;
-            snprintf(ctx->snap.status_msg, sizeof(ctx->snap.status_msg), "正在按需加载 MT6639 无线驱动...");
+            ctx->snap.status_code = REC_WSTAT_STARTING;
+            ctx->snap.status_err = 0;
+            snprintf(ctx->snap.status_msg, sizeof(ctx->snap.status_msg), "正在开启 WLAN...");
             ctx->snap.generation++;
             pthread_mutex_unlock(&ctx->mu);
 
@@ -1504,10 +1595,12 @@ static void *wifi_worker_main(void *arg) {
                 int brc = hw_bringup_mt6639(ctx);
                 if (brc != 0) {
                     char em[96];
-                    snprintf(em, sizeof(em), "无线硬件启动失败 (err=%d)", brc);
+                    snprintf(em, sizeof(em), "WLAN 启动失败 (%d)", brc);
                     pthread_mutex_lock(&ctx->mu);
                     ctx->snap.enabled = 0;
                     ctx->snap.state = REC_WIFI_ERROR;
+                    ctx->snap.status_code = REC_WSTAT_ERR_HW_FAIL;
+                    ctx->snap.status_err = brc;
                     snprintf(ctx->snap.status_msg, sizeof(ctx->snap.status_msg), "%s", em);
                     ctx->snap.generation++;
                     pthread_mutex_unlock(&ctx->mu);
@@ -1561,7 +1654,9 @@ int rec_wifi_init(rec_wifi_ctx_t *ctx, int headless_sim) {
     ctx->snap.wireless_hdc_active = 0;
     ctx->snap.wireless_hdc_port = REC_WIFI_TCP_HDC_PORT;
     ctx->snap.pin_allowed = 1;
-    snprintf(ctx->snap.status_msg, sizeof(ctx->snap.status_msg), "WLAN 未开启");
+    ctx->snap.status_code = REC_WSTAT_OFF;
+    ctx->snap.status_err = 0;
+    snprintf(ctx->snap.status_msg, sizeof(ctx->snap.status_msg), "WLAN 已关闭");
     ctx->snap.generation = 1U;
     ctx->last_seen_gen = 0U;
     ctx->initialized = 1;

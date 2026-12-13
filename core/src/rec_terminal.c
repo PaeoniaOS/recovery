@@ -21,6 +21,51 @@
 
 #define CWD_SENTINEL_TAG "__REC_CWD__:"
 
+/* Async-signal-safe post-fork write helper (zero stdio/heap calls). */
+static void term_write_all_safe(int fd, const char *buf, size_t len) {
+    size_t sent = 0U;
+    while (sent < len) {
+        ssize_t w = write(fd, buf + sent, len - sent);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (w == 0) break;
+        sent += (size_t)w;
+    }
+}
+
+/* Exported for standalone host unit test of /bin/sh execve failure path. */
+_Noreturn void rec_term_exec_sh_or_exit(const char *sh_path, char *const argv[], char *const envp[]);
+_Noreturn void rec_term_exec_sh_or_exit(const char *sh_path, char *const argv[], char *const envp[]) {
+    if (sh_path && argv && envp) {
+        execve(sh_path, argv, envp);
+    } else {
+        errno = EINVAL;
+    }
+    int saved_errno = errno;
+    static const char kErrPrefix[] = "[ERROR] failed to execute /bin/sh (errno=";
+    static const char kErrSuffix[] = ")\n";
+    char rev[16];
+    char msg[96];
+    size_t rlen = 0U;
+    size_t mlen = 0U;
+    unsigned int uerr = (saved_errno > 0) ? (unsigned int)saved_errno : 0U;
+    do {
+        rev[rlen++] = (char)('0' + (uerr % 10U));
+        uerr /= 10U;
+    } while (uerr > 0U && rlen < sizeof(rev));
+    memcpy(msg + mlen, kErrPrefix, sizeof(kErrPrefix) - 1U);
+    mlen += sizeof(kErrPrefix) - 1U;
+    while (rlen > 0U && mlen + sizeof(kErrSuffix) < sizeof(msg)) {
+        msg[mlen++] = rev[--rlen];
+    }
+    memcpy(msg + mlen, kErrSuffix, sizeof(kErrSuffix) - 1U);
+    mlen += sizeof(kErrSuffix) - 1U;
+    term_write_all_safe(STDERR_FILENO, msg, mlen);
+    _exit(127);
+}
+
 static void append_output(rec_terminal_t *term, const char *txt, size_t len) {
     if (!term || !txt || len == 0U) return;
 
@@ -447,10 +492,7 @@ int rec_term_execute(rec_terminal_t *term, const char *cmd_override) {
             NULL
         };
         char *sh_args[] = { "/bin/sh", "-c", wrapped, NULL };
-        execve("/bin/sh", sh_args, envp);
-        char *tb_args[] = { "/bin/toybox", "sh", "-c", wrapped, NULL };
-        execve("/bin/toybox", tb_args, envp);
-        _exit(127);
+        rec_term_exec_sh_or_exit("/bin/sh", sh_args, envp);
     }
 
     close(slave_fd);

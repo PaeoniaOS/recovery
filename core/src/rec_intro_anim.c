@@ -79,6 +79,35 @@ static inline float c2_harmony_lift_s(float v) {
     return s > 0.0f ? powf(s, 0.72f) : 0.0f;
 }
 
+static inline float heptic_c3_s(float v) {
+    v = clamp01_s(v);
+    float v2 = v * v;
+    return v2 * v2 * (35.0f + v * (-84.0f + v * (70.0f - 20.0f * v)));
+}
+
+/* Monotone bias warp keeping strict C3 (v=a=j=0) at v=0 and v=1 */
+static inline float c3_silk_lift_s(float v, float k) {
+    v = clamp01_s(v);
+    float inv = 1.0f - v;
+    return heptic_c3_s(v + k * v * inv * inv);
+}
+
+/* Strict C2 single-lobe bell (peak 1.0 at u=0.5, zero slope/accel at ends) */
+static inline float bell_c2_s(float t, float t0, float t1) {
+    float u = seg_s(t, t0, t1);
+    float m = u * (1.0f - u);
+    return 64.0f * m * m * m;
+}
+
+/* Damped spring-like lift (Plan C): C3 arrival by v=0.78 + C2 single crest */
+static inline float c2_spring_lift_s(float v, float k, float overshoot) {
+    v = clamp01_s(v);
+    float base = c3_silk_lift_s(clamp01_s(v * (1.0f / 0.78f)), k);
+    float b = clamp01_s((v - 0.54f) * (1.0f / 0.46f));
+    float m = b * (1.0f - b);
+    return base + 64.0f * m * m * m * overshoot;
+}
+
 static inline float srgb_to_lin1_exact(float c) {
     if (c <= 0.0f) return 0.0f;
     return (c <= 0.04045f) ? (c / 12.92f) : powf((c + 0.055f) / 1.055f, 2.4f);
@@ -884,12 +913,13 @@ void rec_intro_render_frame_mt(rec_intro_pool_t *pool,
     if (clear_y0 < 0) clear_y0 = 0;
     if (clear_y1 >= INTRO_H) clear_y1 = INTRO_H - 1;
 
-    float t_sec = (float)(elapsed_ms > REC_INTRO_DURATION_MS ? REC_INTRO_DURATION_MS : elapsed_ms) * 0.001f;
-    float u_t   = t_sec * 0.80f;
+    uint32_t clamped_ms = elapsed_ms > REC_INTRO_DURATION_MS ? REC_INTRO_DURATION_MS : elapsed_ms;
+    float t_sec = (float)clamped_ms * 0.001f;
 
-    float story_t = u_t * (2.24f / 1.94f);
-    float exit_progress = seg_s(u_t, 1.94f, 2.28f);
-    float ui_alpha = (u_t > 2.28f) ? ease_out_cubic_s(seg_s(u_t, 2.28f, 2.60f)) : 0.0f;
+    /* Exact 1:1 story_t speed (0.65x) & 0.45s optical defocus exit parity with uniohos-bootanim */
+    float story_t = t_sec * 0.65f;
+    float exit_progress = (clamped_ms >= 3650U) ? 1.0f : seg_s(t_sec, 3.20f, 3.65f);
+    float ui_alpha = (clamped_ms > 3650U) ? ease_out_cubic_s(seg_s(t_sec, 3.65f, 4.00f)) : 0.0f;
 
     if (ui_alpha > 0.001f && home_ref_fb) {
         if (out_dirty_y0) *out_dirty_y0 = 0;
@@ -943,8 +973,8 @@ void rec_intro_render_frame_mt(rec_intro_pool_t *pool,
     j->clear_y1 = clear_y1;
 
     const float max_half_angle = 54.0f * (float)M_PI / 180.0f;
-    const float cy_start = 12.0f;
-    const float cy_final = 84.0f;
+    const float cy_start = 61.6f;
+    const float cy_final = 133.6f;
 
     float r_ring   = 166.0f * (1.0f + 0.048f * exit_expand);
     float r_cradle = 274.0f * (1.0f + 0.048f * exit_expand);
@@ -962,40 +992,36 @@ void rec_intro_render_frame_mt(rec_intro_pool_t *pool,
     float p_mid_in     = c2_harmony_lift_s(seg_s(story_t, 0.00f, 0.34f));
     float p_approach   = c2_harmony_lift_s(seg_s(story_t, 0.02f, 0.30f));
     float p_snap_fuse  = smoother_s(powf(seg_s(story_t, 0.22f, 0.56f), 1.28f));
-    float p_lift_bend  = c2_harmony_lift_s(seg_s(story_t, 0.50f, 1.32f));
+    /* Staggered damped-spring upward bend & constant-1:1 lift (Plan C, 1:1 with uniohos_scene.c) */
+    float p_bend       = c2_spring_lift_s(seg_s(story_t, 0.36f, 1.36f), 0.32f, 0.032f);
+    float p_lift       = c2_spring_lift_s(seg_s(story_t, 0.40f, 1.42f), 0.32f, 0.028f);
+    float p_ring_lift  = c2_spring_lift_s(seg_s(story_t, 0.43f, 1.48f), 0.28f, 0.042f);
 
     float loop_fade    = smoother_s(seg_s(story_t, 1.72f, 2.75f));
     float breath_t     = story_t > 1.72f ? (story_t - 1.72f) : 0.0f;
     float breath       = (0.5f - 0.5f * cosf(breath_t * 1.55f)) * loop_fade;
 
-    float micro_bounce = 0.0f;
-    {
-        float b_tau = seg_s(story_t, 1.08f, 1.78f);
-        if (b_tau > 0.0f && b_tau < 1.0f) {
-            micro_bounce = sinf(b_tau * (float)M_PI) * expf(-2.6f * b_tau) *
-                           sinf(b_tau * (float)M_PI * 1.60f) * 8.0f;
-        }
-    }
-
-    float cy_concentric = lerpf_s(cy_start, cy_final, p_lift_bend) + exit_lift;
-    float y_bot         = cy_concentric - r_cradle + blue_float;
-    float cradle_push   = smooth_bell_s(story_t, 0.50f, 1.34f) * 5.5f;
-    float ring_center_y = cy_concentric + ring_float + cradle_push + micro_bounce + breath * 1.4f;
+    float cy_arc        = lerpf_s(cy_start, cy_final, p_lift) + exit_lift;
+    float cy_ring       = lerpf_s(cy_start, cy_final, p_ring_lift) + exit_lift;
+    float y_bot         = cy_arc - r_cradle + blue_float;
+    float cradle_dip    = bell_c2_s(story_t, 0.38f, 0.86f) * (-3.0f);
+    float ring_center_y = cy_ring + ring_float + cradle_dip + breath * 1.4f;
 
     float mid_alpha    = smoother_s(seg_s(story_t, 0.00f, 0.26f)) * exit_alpha;
     float mid_half_len = lerpf_s(102.0f * p_mid_in, target_arc_half_len, p_snap_fuse);
 
     float ripple_amp = 0.0f;
     {
-        float r_tau = seg_s(story_t, 0.34f, 0.78f);
+        float r_tau = seg_s(story_t, 0.32f, 0.64f);
         if (r_tau > 0.0f && r_tau < 1.0f) {
-            ripple_amp = sinf(r_tau * (float)M_PI) * expf(-3.2f * r_tau) *
-                         sinf(r_tau * (float)M_PI * 2.2f) * 3.8f;
+            ripple_amp = bell_c2_s(story_t, 0.32f, 0.64f) * expf(-2.2f * r_tau) *
+                         sinf(r_tau * (float)M_PI * 2.0f) * 3.0f;
         }
     }
 
-    float mid_hw     = lerpf_s(25.0f, 30.0f, p_lift_bend) + smooth_bell_s(story_t, 0.30f, 0.60f) * 2.2f;
-    float bend_alpha = max_half_angle * p_lift_bend;
+    float mid_hw     = lerpf_s(25.0f, 30.0f, c3_silk_lift_s(seg_s(story_t, 0.38f, 1.18f), 0.32f))
+                     + bell_c2_s(story_t, 0.30f, 0.58f) * 2.0f;
+    float bend_alpha = max_half_angle * p_bend;
 
     float dist_approach = lerpf_s(288.0f, 168.0f, p_approach);
     float side_dist     = lerpf_s(dist_approach, 92.0f, p_snap_fuse);
@@ -1012,7 +1038,7 @@ void rec_intro_render_frame_mt(rec_intro_pool_t *pool,
     float fluid_time = story_t > 1.38f ? (story_t - 1.38f) : 0.0f;
     float fluid_amp  = smoother_s(seg_s(story_t, 1.46f, 2.16f)) * 0.94f;
 
-    const float u_scale = (1440.0f / 900.0f) * 0.74f;
+    const float u_scale = (1440.0f / 900.0f) * 0.446f;
     const float inv_u_scale = 1.0f / u_scale;
     const float px_unit = inv_u_scale;
     const float scr_cx  = 720.0f;

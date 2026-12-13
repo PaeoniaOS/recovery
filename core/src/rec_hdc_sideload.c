@@ -152,8 +152,6 @@ int rec_hdc_sideload_init(rec_hdc_sideload_t *sl,
     sl->tx_cb = tx_cb;
     sl->tx_user = tx_user;
     snprintf(sl->stage_file_path, sizeof(sl->stage_file_path), "%s", stage_file_path);
-    rec_hdc_sideload_append_log(sl, "[HDC] ffs.hdc endpoint bound on e1ac0000.dwc3");
-    rec_hdc_sideload_append_log(sl, "[HDC] Ready for host: hdc sideload update.zip");
     return 0;
 }
 

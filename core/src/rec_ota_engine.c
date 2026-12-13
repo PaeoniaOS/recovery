@@ -1,9 +1,10 @@
 /* SPDX-License-Identifier: Apache-2.0
- * rec_ota_engine.c - Clean-Room DSOT v2.1 Sovereign Offline OTA Engine + Scanner
+ * rec_ota_engine.c - Independent DSOT v2.1 Sovereign Offline OTA Engine + Scanner
  */
 #define _GNU_SOURCE
 #include "rec_ota_engine.h"
 #include "rec_crypto.h"
+#include "rec_i18n.h"
 #include "rec_lz4.h"
 
 #include <ctype.h>
@@ -150,36 +151,84 @@ void ota_audit_log(const char *audit_path, const char *event, const char *detail
     close(fd);
 }
 
+static int ota_has_double_slot_suffix(const char *s, size_t len) {
+    if (!s || len < 4U) return 0;
+    char c1 = (char)tolower((unsigned char)s[len - 3U]);
+    char c2 = (char)tolower((unsigned char)s[len - 1U]);
+    return (s[len - 4U] == '_' && (c1 == 'a' || c1 == 'b') &&
+            s[len - 2U] == '_' && (c2 == 'a' || c2 == 'b')) ? 1 : 0;
+}
+
 int ota_is_partition_blacklisted(const char *part_name) {
     if (!part_name || part_name[0] == '\0') return 1;
     size_t len = strlen(part_name);
+    char lower[OTA_MAX_NAME_LEN];
+    if (len >= sizeof(lower)) return 1;
+    for (size_t i = 0; i < len; ++i) {
+        lower[i] = (char)tolower((unsigned char)part_name[i]);
+    }
+    lower[len] = '\0';
 
-    if (len >= 2U && part_name[len - 2U] == '_' && part_name[len - 1U] == 'a') {
+    if (strstr(lower, "gpt") != NULL ||
+        strncmp(lower, "sd", 2) == 0 ||
+        strncmp(lower, "mmcblk", 6) == 0 ||
+        strncmp(lower, "bootlu", 6) == 0 ||
+        strncmp(lower, "nvme", 4) == 0 ||
+        strncmp(lower, "xloader", 7) == 0 ||
+        strncmp(lower, "boot_logo", 9) == 0 ||
+        strncmp(lower, "xctrl_", 6) == 0) {
         return 1;
     }
-    if (strstr(part_name, "gpt") != NULL || strstr(part_name, "GPT") != NULL ||
-        strncmp(part_name, "sd", 2) == 0) {
-        return 1;
-    }
 
-    char base[OTA_MAX_NAME_LEN];
-    if (len >= sizeof(base)) return 1;
-    memcpy(base, part_name, len + 1U);
-    if (len >= 2U && base[len - 2U] == '_' && base[len - 1U] == 'b') {
-        base[len - 2U] = '\0';
+    /* Strip trailing `_a` / `_b` / `_bak` / `_backup` suffixes so e.g. `xloader_a`,
+     * `uefi_bak_b`, `boot_logo_backup`, or `tee_a_b` resolve to their forbidden base name. */
+    size_t blen = len;
+    for (;;) {
+        if (blen >= 2U && lower[blen - 2U] == '_' &&
+            (lower[blen - 1U] == 'a' || lower[blen - 1U] == 'b')) {
+            blen -= 2U;
+            lower[blen] = '\0';
+        } else if (blen >= 4U && strcmp(lower + blen - 4U, "_bak") == 0) {
+            blen -= 4U;
+            lower[blen] = '\0';
+        } else if (blen >= 7U && strcmp(lower + blen - 7U, "_backup") == 0) {
+            blen -= 7U;
+            lower[blen] = '\0';
+        } else {
+            break;
+        }
     }
+    if (blen == 0U) return 1;
 
     static const char *const kBlacklist[] = {
-        "xloader", "xrse", "xhee", "xspm", "xsps",
-        "bl2", "bl31", "uefi", "tee", "abl", "xbl", "tz", "hyp",
-        "gpt", "pgpt", "sgpt", "preloader", "lk",
-        "userdata", "metadata", "persist", "nvdata", "nvcfg", "nvram",
-        "proinfo", "protect_f", "protect_s", "modem", "sap", "mcf_ota",
-        "misc", "frp", "devinfo", "rom_ext", "auth_cert",
-        "logfs", "rescue", "nvmem", "efuse", "rpmb", "efs", "fsg", "fsc"
+        /* L2 boot chain, XRING O1 Tier 4-5 XRING_CONT firmware & security enclaves */
+        "xloader", "xrse", "xhee", "xspm", "xsps", "xsp", "mitee", "xring_tee", "mitee_log",
+        "bl2", "bl31", "bl32", "uefi", "uefisecapp", "tee", "tee1", "tee2",
+        "abl", "xbl", "xbl_config", "tz", "hyp", "preloader", "lk", "lk2",
+        "rom_ext", "auth_cert", "devcfg", "keymaster", "aop", "scp", "sspm",
+        "mcupm", "spmfw", "gz", "dpm", "ddr", "ddr_fw", "ddr_param", "dram_para",
+        "lpctrl", "xctrl_cpu", "xctrl_ddr", "sec_dtbo", "hdcp", "pvmfw",
+        "adsp", "isp", "npu", "sensorhub", "audio_dsp", "vcp", "ccu", "gpueb",
+        "pi_img", "apu", "apupysys", "mvpu_algo", "cam_vpu1", "cam_vpu2", "cam_vpu3",
+        "connsys_bt", "connsys_gnss", "connsys_wifi",
+        "imagefv", "shrm", "cpucp", "qupfw", "featenabler", "apdp", "msadp",
+        "spunvm", "multiimgoem", "spu", "cdt",
+        /* Unverified UEFI boot logo / splash (early sync parse before fastboot USB) */
+        "boot_logo", "logo", "splash",
+        /* GPT / MBR / storage / security fuses */
+        "gpt", "pgpt", "sgpt", "mbr", "ebr", "rpmb", "efuse", "seccfg", "secdata", "otp", "keystore",
+        /* User data, metadata, 8/8 factory calibration, modem & OEM/FRP/lock */
+        "userdata", "metadata", "persist", "persistbak",
+        "nvdata", "nvcfg", "nvram", "nvmem",
+        "proinfo", "protect_f", "protect_s", "protect1", "protect2",
+        "modem", "md1img", "md1dsp", "md3img", "md_udc", "sap", "mcf_ota", "connfem",
+        "misc", "miscdata", "para", "boot_para", "expdb", "bk01", "ffu", "gsort", "countrycode",
+        "frp", "devinfo", "logfs", "rescue",
+        "efs", "fsg", "fsc", "modemst1", "modemst2", "oeminfo",
+        "pstore", "ramdump", "minidump", "rawdump", "bootfail_info", "rrecord"
     };
     for (size_t i = 0; i < sizeof(kBlacklist) / sizeof(kBlacklist[0]); ++i) {
-        if (strcmp(base, kBlacklist[i]) == 0) return 1;
+        if (strcmp(lower, kBlacklist[i]) == 0) return 1;
     }
     return 0;
 }
@@ -191,16 +240,26 @@ int ota_is_partition_allowed(const char *part_name) {
     size_t len = strlen(part_name);
     char base[OTA_MAX_NAME_LEN];
     if (len >= sizeof(base)) return 0;
+    if (ota_has_double_slot_suffix(part_name, len)) return 0;
+
+    int has_slot = 0;
     memcpy(base, part_name, len + 1U);
-    if (len >= 2U && base[len - 2U] == '_' && base[len - 1U] == 'b') {
+    if (len >= 2U && base[len - 2U] == '_' &&
+        (base[len - 1U] == 'a' || base[len - 1U] == 'b')) {
         base[len - 2U] = '\0';
+        has_slot = 1;
+    }
+
+    if (strcmp(base, "super") == 0 || strcmp(base, "dijun_ext") == 0) {
+        return has_slot ? 0 : 1;
     }
 
     static const char *const kWhitelist[] = {
         "system", "vendor", "product", "system_ext", "odm",
-        "sys_prod", "chip_prod", "super", "vendor_boot", "boot",
-        "init_boot", "recovery", "dtbo", "vbmeta", "vbmeta_system",
-        "vbmeta_vendor", "dijun_ext", "anco_hmos"
+        "sys_prod", "chip_prod", "vendor_dlkm", "system_dlkm", "odm_dlkm",
+        "anco_hmos", "mi_ext", "cust", "version", "preload", "patch",
+        "vendor_boot", "boot", "init_boot", "recovery", "dtbo",
+        "vbmeta", "vbmeta_system", "vbmeta_vendor"
     };
     for (size_t i = 0; i < sizeof(kWhitelist) / sizeof(kWhitelist[0]); ++i) {
         if (strcmp(base, kWhitelist[i]) == 0) return 1;
@@ -210,26 +269,41 @@ int ota_is_partition_allowed(const char *part_name) {
 
 int ota_validate_target_slot(const char *target_slot) {
     if (!target_slot) return -1;
-    if (strcmp(target_slot, "_b") == 0 || strcmp(target_slot, "b") == 0) return 0;
+    if (strcmp(target_slot, "_a") == 0 || strcmp(target_slot, "a") == 0 ||
+        strcmp(target_slot, "_b") == 0 || strcmp(target_slot, "b") == 0) {
+        return 0;
+    }
     return -1;
 }
 
 static int path_has_forbidden_segment(const char *p) {
     if (!p || p[0] != '/') return 1;
     if (strstr(p, "..") != NULL) return 1;
-    if (strstr(p, "userdata") != NULL || strstr(p, "xloader") != NULL ||
-        strstr(p, "bl2") != NULL || strstr(p, "uefi") != NULL ||
-        strstr(p, "tee") != NULL || strstr(p, "xrse") != NULL ||
-        strstr(p, "xhee") != NULL || strstr(p, "xspm") != NULL ||
-        strstr(p, "xsps") != NULL || strstr(p, "gpt") != NULL ||
-        strstr(p, "GPT") != NULL || strstr(p, "rpmb") != NULL ||
-        strstr(p, "persist") != NULL || strstr(p, "nvdata") != NULL ||
-        strstr(p, "nvcfg") != NULL || strstr(p, "metadata") != NULL) {
+    if (strncmp(p, "/dev/block/sd", 13) == 0 || strncmp(p, "/dev/sd", 7) == 0 ||
+        strncmp(p, "/dev/block/mmcblk", 17) == 0 || strncmp(p, "/dev/block/bootlu", 17) == 0) {
         return 1;
     }
-    if (strncmp(p, "/dev/block/sd", 13) == 0 || strncmp(p, "/dev/sd", 7) == 0) return 1;
-    size_t len = strlen(p);
-    if (len >= 2U && p[len - 2U] == '_' && p[len - 1U] == 'a') return 1;
+
+    const char *cur = p;
+    while (*cur == '/') cur++;
+    while (*cur != '\0') {
+        const char *slash = strchr(cur, '/');
+        size_t slen = slash ? (size_t)(slash - cur) : strlen(cur);
+        if (slen >= OTA_MAX_NAME_LEN) {
+            return 1;
+        }
+        if (slen > 0U) {
+            char seg[OTA_MAX_NAME_LEN];
+            memcpy(seg, cur, slen);
+            seg[slen] = '\0';
+            if (ota_is_partition_blacklisted(seg)) {
+                return 1;
+            }
+        }
+        if (!slash) break;
+        cur = slash;
+        while (*cur == '/') cur++;
+    }
     return 0;
 }
 
@@ -252,30 +326,37 @@ int ota_validate_sota_target(const char *name, const char *install_path, uint32_
         return -1;
     }
     if (path_has_forbidden_segment(install_path) || ota_is_partition_blacklisted(name)) {
-        set_err(err_buf, err_cap, "BLOCKED: forbidden target (L2/GPT/_a/userdata/calibration)");
+        set_err(err_buf, err_cap, "BLOCKED: forbidden target (L2/GPT/boot_logo/userdata/calibration)");
         return -2;
     }
 
     if (kind == DSOT_KIND_VENDOR_BOOT_B) {
-        if (strcmp(name, "vendor_boot_b") != 0 ||
-            strcmp(install_path, "/dev/block/by-name/vendor_boot_b") != 0) {
-            set_err(err_buf, err_cap, "BLOCKED: vendor_boot_b target/path mismatch");
+        if (!((strcmp(name, "vendor_boot_a") == 0 &&
+               strcmp(install_path, "/dev/block/by-name/vendor_boot_a") == 0) ||
+              (strcmp(name, "vendor_boot_b") == 0 &&
+               strcmp(install_path, "/dev/block/by-name/vendor_boot_b") == 0))) {
+            set_err(err_buf, err_cap, "BLOCKED: vendor_boot target/path mismatch");
             return -3;
         }
         return 0;
     }
 
     if (kind == DSOT_KIND_BOOT_CHAIN_B) {
-        static const char *const kBootBAllowed[] = {
-            "boot_b", "init_boot_b", "recovery_b", "dtbo_b",
-            "vbmeta_b", "vbmeta_system_b", "vbmeta_vendor_b"
+        static const char *const kBootAllowed[] = {
+            "boot_a", "boot_b",
+            "init_boot_a", "init_boot_b",
+            "recovery_a", "recovery_b",
+            "dtbo_a", "dtbo_b",
+            "vbmeta_a", "vbmeta_b",
+            "vbmeta_system_a", "vbmeta_system_b",
+            "vbmeta_vendor_a", "vbmeta_vendor_b"
         };
         int ok = 0;
-        for (size_t i = 0; i < sizeof(kBootBAllowed) / sizeof(kBootBAllowed[0]); ++i) {
-            if (strcmp(name, kBootBAllowed[i]) == 0) { ok = 1; break; }
+        for (size_t i = 0; i < sizeof(kBootAllowed) / sizeof(kBootAllowed[0]); ++i) {
+            if (strcmp(name, kBootAllowed[i]) == 0) { ok = 1; break; }
         }
         if (!ok) {
-            set_err(err_buf, err_cap, "BLOCKED: boot chain target not in _b whitelist");
+            set_err(err_buf, err_cap, "BLOCKED: boot chain target not in a/b whitelist");
             return -4;
         }
         char expect[128];
@@ -292,22 +373,36 @@ int ota_validate_sota_target(const char *name, const char *install_path, uint32_
             strcmp(install_path, "/dev/block/by-name/super") == 0) {
             return 0;
         }
-        static const char *const kSuperBAllowed[] = {
-            "system_b", "vendor_b", "sys_prod_b", "chip_prod_b",
-            "product_b", "system_ext_b", "odm_b", "anco_hmos_b"
+        static const char *const kSuperAllowed[] = {
+            "system_a", "system_b",
+            "vendor_a", "vendor_b",
+            "sys_prod_a", "sys_prod_b",
+            "chip_prod_a", "chip_prod_b",
+            "product_a", "product_b",
+            "system_ext_a", "system_ext_b",
+            "odm_a", "odm_b",
+            "vendor_dlkm_a", "vendor_dlkm_b",
+            "system_dlkm_a", "system_dlkm_b",
+            "odm_dlkm_a", "odm_dlkm_b",
+            "anco_hmos_a", "anco_hmos_b", "anco_hmos",
+            "mi_ext_a", "mi_ext_b",
+            "cust_a", "cust_b", "cust",
+            "version_a", "version_b", "version",
+            "preload_a", "preload_b", "preload",
+            "patch_a", "patch_b", "patch"
         };
         int matched = 0;
-        for (size_t i = 0; i < sizeof(kSuperBAllowed) / sizeof(kSuperBAllowed[0]); ++i) {
-            if (strcmp(name, kSuperBAllowed[i]) == 0) { matched = 1; break; }
+        for (size_t i = 0; i < sizeof(kSuperAllowed) / sizeof(kSuperAllowed[0]); ++i) {
+            if (strcmp(name, kSuperAllowed[i]) == 0) { matched = 1; break; }
         }
         if (!matched) {
-            set_err(err_buf, err_cap, "BLOCKED: super target not in _b logical whitelist");
+            set_err(err_buf, err_cap, "BLOCKED: super target not in a/b logical whitelist");
             return -5;
         }
         char expect_path[128];
         snprintf(expect_path, sizeof(expect_path), "/dev/block/mapper/%s", name);
         if (strcmp(install_path, expect_path) != 0) {
-            set_err(err_buf, err_cap, "BLOCKED: super _b logical install_path mismatch");
+            set_err(err_buf, err_cap, "BLOCKED: super logical install_path mismatch");
             return -6;
         }
         return 0;
@@ -536,7 +631,7 @@ static int parse_and_verify_sota_core(int fd, uint64_t file_size,
         return -6;
     }
     if (ota_validate_target_slot(pkg->target_slot) != 0) {
-        set_err(err_buf, err_cap, "BLOCKED: target_slot is not _b");
+        set_err(err_buf, err_cap, "BLOCKED: target_slot is not _a or _b");
         return -7;
     }
     if (sig_len != DSOT_RSA4096_SIG_LEN ||
@@ -627,6 +722,20 @@ static int parse_and_verify_sota_core(int fd, uint64_t file_size,
             free(mbuf);
             free_parsed_pkg(pkg);
             return -17;
+        }
+        /* Enforce slot consistency for slotted partition targets inside a signed DSOT package */
+        if (pt->info.kind != DSOT_KIND_DIJUN_EXT) {
+            size_t tlen = strlen(pt->info.name);
+            if (tlen >= 2U && pt->info.name[tlen - 2U] == '_' &&
+                (pt->info.name[tlen - 1U] == 'a' || pt->info.name[tlen - 1U] == 'b')) {
+                char pkg_ch = (pkg->target_slot[0] == '_') ? pkg->target_slot[1] : pkg->target_slot[0];
+                if (pt->info.name[tlen - 1U] != pkg_ch) {
+                    free(mbuf);
+                    free_parsed_pkg(pkg);
+                    set_err(err_buf, err_cap, "BLOCKED: target slot suffix mismatches package target_slot");
+                    return -17;
+                }
+            }
         }
         if (pt->info.chunk_size == 0 || pt->info.chunk_size > DSOT_MAX_CHUNK_BYTES ||
             pt->info.num_chunks == 0 || pt->info.num_chunks > DSOT_MAX_CHUNKS_PER_TGT) {
@@ -951,7 +1060,7 @@ int sota_verify_package_v21(const char *pkg_path, const char *pub_der_path,
     struct stat st;
     if (fstat(fd, &st) != 0 || st.st_size <= 0) { close(fd); return -4; }
 
-    if (progress_cb) progress_cb(2U, "RSA-4096 签名与防回滚核验", user_ctx);
+    if (progress_cb) progress_cb(2U, rec_tr(rec_i18n_get_active_lang(), REC_STR_OTA_VERIFYING_SIG), user_ctx);
 
     sota_parsed_pkg_t pkg;
     int prc = parse_and_verify_sota_core(fd, (uint64_t)st.st_size, &pub,
@@ -977,7 +1086,7 @@ int sota_verify_package_v21(const char *pkg_path, const char *pub_der_path,
     populate_summary(&pkg, sum_comp, out_summary);
     free_parsed_pkg(&pkg);
     close(fd);
-    if (progress_cb) progress_cb(100U, "DSOT v2.1 完整性核验通过", user_ctx);
+    if (progress_cb) progress_cb(100U, rec_tr(rec_i18n_get_active_lang(), REC_STR_OTA_VERIFY_OK), user_ctx);
     return 0;
 }
 
@@ -996,7 +1105,7 @@ int sota_apply_package_v21(const char *pkg_path, const char *pub_der_path,
     if (vrc != 0) return vrc;
     if (dry_run) {
         if (out_summary) *out_summary = pre;
-        if (progress_cb) progress_cb(100U, "演练校验完成", user_ctx);
+        if (progress_cb) progress_cb(100U, rec_tr(rec_i18n_get_active_lang(), REC_STR_OTA_DRY_RUN_OK), user_ctx);
         return 0;
     }
 
@@ -1037,7 +1146,7 @@ int sota_apply_package_v21(const char *pkg_path, const char *pub_der_path,
     populate_summary(&pkg, sum_comp, out_summary);
     free_parsed_pkg(&pkg);
     close(fd);
-    if (progress_cb) progress_cb(100U, "DSOT v2.1 刷写完成", user_ctx);
+    if (progress_cb) progress_cb(100U, rec_tr(rec_i18n_get_active_lang(), REC_STR_OTA_APPLY_DONE), user_ctx);
     return 0;
 }
 
