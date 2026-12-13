@@ -2,13 +2,18 @@
 
 # UniOHOS/recovery
 
+[![CI 状态](https://github.com/UniOHOS/recovery/actions/workflows/ci.yml/badge.svg)](https://github.com/UniOHOS/recovery/actions/workflows/ci.yml) [![最新版本](https://img.shields.io/github/v/release/UniOHOS/recovery?include_prereleases&label=Release)](https://github.com/UniOHOS/recovery/releases) [![开源许可证: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-2563eb)](LICENSE) [![官方文档站](https://img.shields.io/badge/Docs-UniOHOS_Portal-0A59F7)](https://uniohos.github.io/docs/zh/tools/recovery)
+
 **面向开源鸿蒙与跨硬件移植的芯片无关通用恢复模式核心仓库**
 
-`UniOHOS/recovery` 承载 UniOHOS 图形化恢复模式的跨芯片通用核心引擎（`core/`）。与具体芯片强相关的显示、触控、线性马达、USB 复合通道及 Stage-1 路由代码独立维护在 [`UniOHOS-Devices`](https://github.com/UniOHOS-Devices) 下对应的芯片 BSP 仓库中（例如 [`UniOHOS-Devices/xiaomi-xring-o1-bsp/common/recovery-platform`](https://github.com/UniOHOS-Devices/xiaomi-xring-o1-bsp/tree/main/common/recovery-platform)），实现全生态零代码重复。
+> **官方文档专题**：[Recovery 恢复模式与启动控制文档 — UniOHOS 文档站](https://uniohos.github.io/docs/zh/tools/recovery)  
+> **开发阶段与合规说明**：UniOHOS 处于早期迭代阶段，接口与目录结构仍可能调整。公开仓库仅存放开源代码、构建配方与文档，不托管任何闭源固件或商业预编译镜像；完整合规与非官方关联说明见 [`LEGAL.zh-CN.md`](https://github.com/UniOHOS/.github/blob/main/LEGAL.zh-CN.md)。
 
 ---
 
-## 目录结构
+## 1. 目录结构
+
+`UniOHOS/recovery` 承载 UniOHOS 图形化恢复模式的跨芯片通用核心引擎（`core/`）。与具体芯片强相关的显示、触控、线性马达、USB 复合通道及 Stage-1 路由代码独立维护在 [`UniOHOS-Devices`](https://github.com/UniOHOS-Devices) 下对应的芯片 BSP 仓库中（例如 [`UniOHOS-Devices/xiaomi-xring-o1-bsp/common/recovery-platform`](https://github.com/UniOHOS-Devices/xiaomi-xring-o1-bsp/tree/main/common/recovery-platform)），实现全生态零代码重复。
 
 | 目录 | 许可证 | 核心职责 |
 | :--- | :--- | :--- |
@@ -19,14 +24,7 @@
 
 ---
 
-## 本地构建与验证
-
-```bash
-# 运行仓库卫生门禁与三模宿主机单测（Normal / ASan+UBSan / TSan）
-make CC=clang verify
-```
-
-### 可选本地构建辅助脚本
+## 2. 跨芯片解耦与可选构建辅助脚本
 
 - **重算入场动画字标 SDF**（仓内默认头文件由 SIL OFL 1.1 开源字体 `Noto Sans Medium` 确定性生成，可在本地替换为任意开源字体）：
   ```bash
@@ -39,11 +37,26 @@ make CC=clang verify
 
 ---
 
-## 关联仓库
+## 3. 快速上手（30 秒本地构建与三模验证）
 
+```bash
+# 运行仓库卫生门禁与三模宿主机单测（Normal / ASan+UBSan / TSan）
+make CC=clang verify
+```
+
+---
+
+## 4. 上下游协同与关联仓库
+
+- **官方文档站点**：[Recovery 恢复模式专题](https://uniohos.github.io/docs/zh/tools/recovery)
 - **参考芯片硬件适配层**：[`UniOHOS-Devices/xiaomi-xring-o1-bsp`](https://github.com/UniOHOS-Devices/xiaomi-xring-o1-bsp)（`common/recovery-platform/`）
 - **核心运行态与构建工具**：[`UniOHOS/core`](https://github.com/UniOHOS/core)、[`UniOHOS/builder`](https://github.com/UniOHOS/builder)
-- **架构文档**：[docs/ARCHITECTURE.zh-CN.md](docs/ARCHITECTURE.zh-CN.md)
-- **开源致谢与许可声明**：[CREDITS.zh-CN.md](CREDITS.zh-CN.md) 与 [NOTICE](NOTICE)
+- **架构文档与开源致谢**：[`docs/ARCHITECTURE.zh-CN.md`](docs/ARCHITECTURE.zh-CN.md)、[`CREDITS.zh-CN.md`](CREDITS.zh-CN.md) 与 [`NOTICE`](NOTICE)
 
-本项目核心代码遵循 [Apache License 2.0](LICENSE)；`third_party/lvgl/` 保留上游 [MIT 许可证](LICENSE-MIT)。
+---
+
+## 5. 开源许可证与合规
+
+- 本项目核心代码遵循 [Apache License 2.0](LICENSE)；`third_party/lvgl/` 保留上游 [MIT 许可证](LICENSE-MIT)。
+- **开源合规与贡献**：仅接收纯文本源码与配置（不含任何闭源固件或编译二进制），提交须附带 DCO 1.1 签名（`git commit -s`），详见 [`LEGAL.zh-CN.md`](https://github.com/UniOHOS/.github/blob/main/LEGAL.zh-CN.md) 与 [`CONTRIBUTING.zh-CN.md`](https://github.com/UniOHOS/.github/blob/main/CONTRIBUTING.zh-CN.md)。
+- **非官方声明**：本项目为独立开源社区维护，与各芯片及终端厂商无隶属或背书关系，文中品牌名称仅用于硬件兼容说明。

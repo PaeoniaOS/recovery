@@ -2,13 +2,18 @@
 
 # UniOHOS/recovery
 
+[![CI](https://github.com/UniOHOS/recovery/actions/workflows/ci.yml/badge.svg)](https://github.com/UniOHOS/recovery/actions/workflows/ci.yml) [![Latest Release](https://img.shields.io/github/v/release/UniOHOS/recovery?include_prereleases&label=Release)](https://github.com/UniOHOS/recovery/releases) [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-2563eb)](LICENSE) [![Docs Portal](https://img.shields.io/badge/Docs-UniOHOS_Portal-0A59F7)](https://uniohos.github.io/docs/tools/recovery)
+
 **Chipset-Agnostic Recovery Environment for OpenHarmony / HarmonyOS Porting**
 
-`UniOHOS/recovery` provides the shared, silicon-independent core engine (`core/`) for the UniOHOS graphical recovery environment. Hardware-specific display, touch, haptics, USB gadget, and Stage-1 boot routing layers are maintained separately in per-silicon BSP repositories under [`UniOHOS-Devices`](https://github.com/UniOHOS-Devices) (for example, [`UniOHOS-Devices/xiaomi-xring-o1-bsp/common/recovery-platform`](https://github.com/UniOHOS-Devices/xiaomi-xring-o1-bsp/tree/main/common/recovery-platform)).
+> **Official Documentation**: [Recovery Engine & Boot Control Guide — UniOHOS Docs Portal](https://uniohos.github.io/docs/tools/recovery)  
+> **Early Development & Compliance**: UniOHOS is under active development and interfaces may change. Public repositories contain source code, recipes, and documentation only (no proprietary firmware or prebuilt commercial images); see [`LEGAL.md`](https://github.com/UniOHOS/.github/blob/main/LEGAL.md) for full compliance and non-affiliation terms.
 
 ---
 
-## Architecture Overview
+## 1. Architecture Overview
+
+`UniOHOS/recovery` provides the shared, silicon-independent core engine (`core/`) for the UniOHOS graphical recovery environment. Hardware-specific display, touch, haptics, USB gadget, and Stage-1 boot routing layers are maintained separately in per-silicon BSP repositories under [`UniOHOS-Devices`](https://github.com/UniOHOS-Devices) (for example, [`UniOHOS-Devices/xiaomi-xring-o1-bsp/common/recovery-platform`](https://github.com/UniOHOS-Devices/xiaomi-xring-o1-bsp/tree/main/common/recovery-platform)).
 
 | Directory | License | Role |
 | :--- | :--- | :--- |
@@ -19,14 +24,7 @@
 
 ---
 
-## Build & Host Verification
-
-```bash
-# Run hygiene check and 3-mode host verification (Normal, ASan+UBSan, TSan)
-make CC=clang verify
-```
-
-### Optional Local Build Helpers
+## 2. Two-Layer Separation & Optional Build Helpers
 
 - **Regenerate Intro Wordmark SDF** from any local OpenType/TrueType font (default header ships precomputed from SIL OFL 1.1 `Noto Sans Medium`):
   ```bash
@@ -39,11 +37,26 @@ make CC=clang verify
 
 ---
 
-## Related Repositories
+## 3. Quick Start (30-Second 3-Mode Host Verification)
 
+```bash
+# Run hygiene check and 3-mode host verification (Normal, ASan+UBSan, TSan)
+make CC=clang verify
+```
+
+---
+
+## 4. Upstream & Downstream Ecosystem
+
+- **Official Documentation Portal**: [Recovery Engine Guide](https://uniohos.github.io/docs/tools/recovery)
 - **Reference Silicon Adaptation**: [`UniOHOS-Devices/xiaomi-xring-o1-bsp`](https://github.com/UniOHOS-Devices/xiaomi-xring-o1-bsp) (`common/recovery-platform/`)
 - **Core Runtime & Builder**: [`UniOHOS/core`](https://github.com/UniOHOS/core), [`UniOHOS/builder`](https://github.com/UniOHOS/builder)
-- **Architecture Details**: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
-- **Third-Party Attributions**: [CREDITS.md](CREDITS.md) and [NOTICE](NOTICE)
+- **Architecture Details & Attributions**: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md), [`CREDITS.md`](CREDITS.md), and [`NOTICE`](NOTICE)
 
-Licensed under the [Apache License, Version 2.0](LICENSE). Verbatim LVGL v9.2.2 sources in `third_party/lvgl/` remain under the [MIT License](LICENSE-MIT).
+---
+
+## 5. License & Compliance
+
+- Licensed under the [Apache License, Version 2.0](LICENSE). Verbatim LVGL v9.2.2 sources in `third_party/lvgl/` remain under the [MIT License](LICENSE-MIT).
+- **Compliance & Contributing**: Source and configuration only (zero proprietary binaries); commits require DCO 1.1 sign-off (`git commit -s`). See [`LEGAL.md`](https://github.com/UniOHOS/.github/blob/main/LEGAL.md) and [`CONTRIBUTING.md`](https://github.com/UniOHOS/.github/blob/main/CONTRIBUTING.md).
+- **Non-Affiliation**: Independent open-source community, not affiliated with any silicon or device vendor; brand names are used solely for hardware compatibility identification.
