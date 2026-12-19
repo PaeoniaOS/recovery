@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0
  * lv_conf.h - Deterministic Minimal LVGL v9.2.2 Configuration for
- * UniOHOS / Dijun HarmonyOS NEXT Recovery v22 (1440x3200 @ 640 DPI, XRGB8888,
+ * PaeoniaOS Recovery (1440x3200 @ 640 DPI, XRGB8888,
  * TinyTTF Chinese Font, Zero abort(), Zero float-printf dependency).
  */
 #ifndef LV_CONF_H

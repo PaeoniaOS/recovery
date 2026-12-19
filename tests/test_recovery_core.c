@@ -14,6 +14,8 @@
 #include "rec_hdc_sideload.h"
 #include "rec_i18n.h"
 #include "rec_intro_anim.h"
+#include "rec_log_export.h"
+#include "paeonia_vec_raster.h"
 #include "rec_liblp.h"
 #include "rec_lz4.h"
 #include "rec_ota_engine.h"
@@ -35,6 +37,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -232,11 +235,11 @@ static void test_boot_ctrl_and_pin(const char *td) {
             close(mfd);
             CHECK(wr == (ssize_t)sizeof(zbuf), "zero-init 8KiB mock misc");
 
-            /* Blank misc (no BCAB, no kernel slot_suffix) safely falls back to "_b" */
-            CHECK(djbc_write_oneshot(misc_p, DJBC_MODE_RECOVERY, NULL, 101U, bc_err, sizeof(bc_err)) == 0,
-                  "djbc_write_oneshot blank misc succeeds");
-            CHECK(djbc_peek_oneshot(misc_p, &out_b) == 1 && strcmp(out_b.slot_hint, "_b") == 0,
-                  "djbc_write_oneshot blank misc defaults safely to _b");
+            /* Blank misc (no BCAB, no kernel slot_suffix) MUST fail closed (never fallback to _b) */
+            CHECK(djbc_write_oneshot(misc_p, DJBC_MODE_RECOVERY, NULL, 101U, bc_err, sizeof(bc_err)) < 0,
+                  "P1-05: djbc_write_oneshot blank misc fails closed without hardcoded _b");
+            CHECK(djbc_peek_oneshot(misc_p, &out_b) == 0,
+                  "P1-05: blank misc remains clean after rejected djbc_write_oneshot");
 
             /* Switch BCAB to _a -> djbc_write_oneshot automatically follows _a */
             CHECK(rec_boot_ctrl_switch_slot(misc_p, "_a", 102U, bc_err, sizeof(bc_err)) == 0,
@@ -260,25 +263,33 @@ static void test_boot_ctrl_and_pin(const char *td) {
                   djbc_write_oneshot_slot(misc_p, "_a_b", DJBC_MODE_RECOVERY, NULL, 108U, bc_err, sizeof(bc_err)) < 0,
                   "djbc_write_oneshot_slot rejects invalid/traversal slot suffixes");
 
-            /* R2-D7: Priority 1 (BCAB) / Priority 2 (cmdline/bootconfig) / Priority 3 (fallback _b) */
+            /* P1-05: Priority 1 (BCAB) / Priority 2 (cmdline/bootconfig) / Fail-Closed UNKNOWN/CONFLICT */
             char rs[4] = {0};
-            CHECK(rec_boot_ctrl_resolve_slot_sources(NULL, NULL, "androidboot.slot_suffix=_a", NULL, rs) == 0 &&
-                  strcmp(rs, "_a") == 0, "R2-D7: resolve_slot_sources cmdline _a");
-            CHECK(rec_boot_ctrl_resolve_slot_sources(NULL, NULL, NULL, "androidboot.slot_suffix = '_a'\n", rs) == 0 &&
-                  strcmp(rs, "_a") == 0, "R2-D7: resolve_slot_sources single-quoted bootconfig _a");
-            CHECK(rec_boot_ctrl_resolve_slot_sources(NULL, NULL, "androidboot.slot_suffix=_a", "androidboot.slot_suffix=\"_b\"", rs) == 0 &&
-                  strcmp(rs, "_b") == 0, "R2-D7: resolve_slot_sources conflict falls back _b");
-            CHECK(rec_boot_ctrl_resolve_slot_sources(NULL, NULL, "androidboot.slot_suffix=\"_a'", NULL, rs) == 0 &&
-                  strcmp(rs, "_b") == 0, "R2-D7: resolve_slot_sources mismatched quote falls back _b");
-            CHECK(rec_boot_ctrl_resolve_slot_sources(NULL, "_c", "androidboot.slot_suffix=_a", NULL, rs) < 0,
-                  "R2-D7: resolve_slot_sources rejects invalid explicit slot _c");
+            CHECK(rec_boot_ctrl_resolve_slot_sources(NULL, NULL, "androidboot.slot_suffix=_a", NULL, rs) == REC_SLOT_RESOLVE_OK &&
+                  strcmp(rs, "_a") == 0, "P1-05: resolve_slot_sources cmdline _a");
+            CHECK(rec_boot_ctrl_resolve_slot_sources(NULL, NULL, NULL, "androidboot.slot_suffix = '_a'\n", rs) == REC_SLOT_RESOLVE_OK &&
+                  strcmp(rs, "_a") == 0, "P1-05: resolve_slot_sources single-quoted bootconfig _a");
+            CHECK(rec_boot_ctrl_resolve_slot_sources(NULL, NULL, NULL,
+                                                     "# androidboot.slot_suffix = \"_a\"\nandroidboot.slot_suffix = \"_b\"\n",
+                                                     rs) == REC_SLOT_RESOLVE_OK &&
+                  strcmp(rs, "_b") == 0, "P1-05: resolve_slot_sources ignores bootconfig # comment");
+            CHECK(rec_boot_ctrl_resolve_slot_sources(NULL, NULL, NULL, NULL, rs) == REC_SLOT_RESOLVE_UNKNOWN &&
+                  rs[0] == '\0', "P1-05: resolve_slot_sources absent returns UNKNOWN (never _b)");
+            CHECK(rec_boot_ctrl_resolve_slot_sources(NULL, NULL, "androidboot.slot_suffix=_a", "androidboot.slot_suffix=\"_b\"", rs) == REC_SLOT_RESOLVE_CONFLICT &&
+                  rs[0] == '\0', "P1-05: resolve_slot_sources conflict returns CONFLICT (never _b)");
+            CHECK(rec_boot_ctrl_resolve_slot_sources(NULL, NULL, "androidboot.slot_suffix=\"_a'", NULL, rs) == REC_SLOT_RESOLVE_UNKNOWN &&
+                  rs[0] == '\0', "P1-05: resolve_slot_sources mismatched quote returns UNKNOWN (never _b)");
+            CHECK(rec_boot_ctrl_resolve_slot_sources(NULL, NULL, "androidboot.slot_suffix=_a androidboot.slot_suffix=\"_b'", NULL, rs) == REC_SLOT_RESOLVE_CONFLICT &&
+                  rs[0] == '\0', "P1-05: resolve_slot_sources valid+malformed returns CONFLICT (never _b)");
+            CHECK(rec_boot_ctrl_resolve_slot_sources(NULL, "_c", "androidboot.slot_suffix=_a", NULL, rs) == REC_SLOT_RESOLVE_INVALID,
+                  "P1-05: resolve_slot_sources rejects invalid explicit slot _c");
             /* R3-REV: bootconfig >4096 bytes with slot_suffix past 4KiB boundary */
             char big_bc[5200];
             memset(big_bc, ' ', 4600U);
             memcpy(big_bc, "androidboot.hardware = \"xring\"\n", 31U);
             snprintf(big_bc + 4600U, sizeof(big_bc) - 4600U,
                      "\nandroidboot.slot_suffix = \"_a\"\n");
-            CHECK(rec_boot_ctrl_resolve_slot_sources(NULL, NULL, NULL, big_bc, rs) == 0 &&
+            CHECK(rec_boot_ctrl_resolve_slot_sources(NULL, NULL, NULL, big_bc, rs) == REC_SLOT_RESOLVE_OK &&
                   strcmp(rs, "_a") == 0,
                   "R3-REV: resolve_slot_sources parses >4KiB bootconfig _a");
             (void)unlink(misc_p);
@@ -370,6 +381,11 @@ static void test_i18n_full_parity(void) {
     CHECK(rec_i18n_get_active_lang() == REC_LANG_EN, "active lang switches to EN");
     rec_i18n_set_active_lang(REC_LANG_ZH);
     CHECK(rec_i18n_get_active_lang() == REC_LANG_ZH, "active lang switches back to ZH");
+}
+
+static void core_noop_dm_teardown_hook(const char *part_name, void *user_ctx) {
+    (void)part_name;
+    (void)user_ctx;
 }
 
 static void test_protocols_storage_and_ota(const char *td) {
@@ -637,6 +653,9 @@ static void test_protocols_storage_and_ota(const char *td) {
             rec_fastbootd_ctx_t fb3;
             CHECK(rec_fastbootd_init(&fb3, 32768U, "/nonexistent", map_d, zsup) == 0,
                   "init fb3 for security hardening checks");
+            fb3.dm_teardown_hook = core_noop_dm_teardown_hook;
+            fb3.battery_valid = 1;
+            fb3.battery_pct = 80;
             CHECK(rec_fastbootd_handle_cmd(&fb3, "getvar:partition-size:../../../../../../../../../../../../etc/passwd", resp) == -1 &&
                   rec_fastbootd_handle_cmd(&fb3, "FLASHING LOCK", resp) == -2 &&
                   rec_fastbootd_handle_cmd(&fb3, "flashing  lock", resp) == -2 &&
@@ -963,6 +982,8 @@ static void test_cross_slot_and_sparse_safety(const char *td) {
         CHECK(rec_fastbootd_init(&fb1, 16384U, "/nonexistent", "/nonexistent", NULL) == 0 &&
               rec_fastbootd_attach_super(&fb1, s1_p, 0U) == 0,
               "cross-slot: fastbootd attaches 1-slot super slot 0");
+        fb1.battery_valid = 1;
+        fb1.battery_pct = 80;
         snprintf(fb1.current_slot, sizeof(fb1.current_slot), "a");
         CHECK(rec_fastbootd_handle_cmd(&fb1, "create-logical-partition:vendor_a:65536", resp) == 0 &&
               strcmp(resp, "OKAY") == 0 &&
@@ -1009,6 +1030,8 @@ static void test_cross_slot_and_sparse_safety(const char *td) {
         CHECK(rec_fastbootd_init(&fb0, 16384U, "/nonexistent", "/nonexistent", NULL) == 0 &&
               rec_fastbootd_attach_super(&fb0, s2_p, 0U) == 0,
               "cross-slot: fastbootd attaches slot 0");
+        fb0.battery_valid = 1;
+        fb0.battery_pct = 80;
         snprintf(fb0.current_slot, sizeof(fb0.current_slot), "a");
         CHECK(rec_fastbootd_handle_cmd(&fb0, "create-logical-partition:system_a:1048576", resp) == 0 &&
               rec_fastbootd_handle_cmd(&fb0, "create-logical-partition:vendor_a:1048576", resp) == 0,
@@ -1097,6 +1120,8 @@ static void test_cross_slot_and_sparse_safety(const char *td) {
         CHECK(rec_fastbootd_init(&fb, 16384U, "/nonexistent", map_d, NULL) == 0 &&
               rec_fastbootd_attach_super(&fb, sh_p, 0U) == 0,
               "cross-slot: attach fastbootd to shared super slot 0");
+        fb.battery_valid = 1;
+        fb.battery_pct = 80;
         snprintf(fb.current_slot, sizeof(fb.current_slot), "a");
         (void)rec_fastbootd_handle_cmd(&fb, "download:00001000", resp);
         (void)rec_fastbootd_feed_download(&fb, pay_new, sizeof(pay_new), resp);
@@ -1448,6 +1473,8 @@ static void test_cross_slot_and_sparse_safety(const char *td) {
         CHECK(rec_fastbootd_init(&fb_b, 16384U, "/nonexistent", adv_map, NULL) == 0 &&
               rec_fastbootd_attach_super(&fb_b, adv_sup, 1U) == 0,
               "cross-slot-adv: attach fastbootd to slot 1");
+        fb_b.battery_valid = 1;
+        fb_b.battery_pct = 80;
         (void)rec_fastbootd_handle_cmd(&fb_b, "download:00001000", resp);
         (void)rec_fastbootd_feed_download(&fb_b, pay4k, sizeof(pay4k), resp);
         int frc_cross = rec_fastbootd_handle_cmd(&fb_b, "flash:vendor_a", resp);
@@ -1468,6 +1495,8 @@ static void test_cross_slot_and_sparse_safety(const char *td) {
         CHECK(rec_fastbootd_init(&fb_cor, 16384U, "/nonexistent", adv_map, adv_bad) == 0 &&
               fb_cor.has_lp_meta == 0,
               "cross-slot-adv: init fastbootd with corrupt super yields has_lp_meta==0");
+        fb_cor.battery_valid = 1;
+        fb_cor.battery_pct = 80;
         (void)rec_fastbootd_handle_cmd(&fb_cor, "download:00001000", resp);
         (void)rec_fastbootd_feed_download(&fb_cor, pay4k, sizeof(pay4k), resp);
         CHECK(rec_fastbootd_handle_cmd(&fb_cor, "flash:vendor_a", resp) == -5 &&
@@ -1580,8 +1609,11 @@ static void test_cross_slot_and_sparse_safety(const char *td) {
         free(z64);
         rec_fastbootd_ctx_t fb_warn;
         CHECK(rec_fastbootd_init(&fb_warn, 16384U, "/nonexistent", "/nonexistent", NULL) == 0 &&
-              rec_fastbootd_attach_super(&fb_warn, adv_sup, 0U) == 0 &&
-              rec_fastbootd_handle_cmd(&fb_warn, "create-logical-partition:vendor_a:65536", resp) == 0 &&
+              rec_fastbootd_attach_super(&fb_warn, adv_sup, 0U) == 0,
+              "cross-slot-adv: attach fastbootd to 3-slot super");
+        fb_warn.battery_valid = 1;
+        fb_warn.battery_pct = 80;
+        CHECK(rec_fastbootd_handle_cmd(&fb_warn, "create-logical-partition:vendor_a:65536", resp) == 0 &&
               fb_warn.info_count == 1U && strstr(fb_warn.info_lines[0], "warning: skipped 1") != NULL,
               "cross-slot-adv: fastbootd surfaces skipped peer slot warning via INFO packet");
         rec_fastbootd_free(&fb_warn);
@@ -1981,6 +2013,50 @@ static void test_tsan_i18n_and_intro_mt(void) {
     }
     rec_i18n_set_active_lang(REC_LANG_ZH);
     CHECK(ok == 1, "4-thread concurrent i18n active-lang read/write race-free");
+    CHECK(strcmp(rec_tr(REC_LANG_ZH, REC_STR_BRAND_TITLE), "PaeoniaOS 系统恢复") == 0 &&
+          strcmp(rec_tr(REC_LANG_EN, REC_STR_BRAND_TITLE), "PaeoniaOS Recovery") == 0,
+          "bilingual brand title updated to PaeoniaOS Recovery");
+
+    /* Rebrand regression: all 26 SDF icons (dark & light) have zero legacy #D62846 blue,
+     * and brand badges (halo + lock) render the official 3-channel peony (#D62846/#F38FA3/#23644C). */
+    int zero_legacy_blue_icons = 1;
+    int peony_badges_ok = 1;
+    for (int dark = 0; dark <= 1; ++dark) {
+        rec_icon_atlas_t atlas;
+        if (rec_icons_init(&atlas, dark, 75) != 0) {
+            zero_legacy_blue_icons = 0;
+            peony_badges_ok = 0;
+            continue;
+        }
+        for (int id = 0; id < (int)REC_ICON_COUNT; ++id) {
+            const lv_image_dsc_t *dsc = rec_icons_get(&atlas, (rec_icon_id_t)id);
+            const uint32_t *px = (const uint32_t *)dsc->data;
+            uint32_t cnt = dsc->header.w * dsc->header.h;
+            uint32_t red_c = 0U, pink_c = 0U, green_c = 0U;
+            for (uint32_t pi = 0U; pi < cnt; ++pi) {
+                uint32_t argb = px[pi];
+                if ((argb >> 24) < 128U) continue;
+                int r = (int)((argb >> 16) & 0xFFU);
+                int g = (int)((argb >> 8) & 0xFFU);
+                int b = (int)(argb & 0xFFU);
+                if (abs(r - 0x0A) <= 10 && abs(g - 0x59) <= 12 && abs(b - 0xF7) <= 12) {
+                    zero_legacy_blue_icons = 0;
+                }
+                if (id == (int)REC_ICON_BRAND_HALO || id == (int)REC_ICON_BRAND_LOCK) {
+                    if (r > 180 && g < 70 && b < 100) red_c++;
+                    else if (r > 210 && g > 115 && g < 170 && b > 135 && b < 190) pink_c++;
+                    else if (g > 75 && g > r + 25 && b > 50) green_c++;
+                }
+            }
+            if ((id == (int)REC_ICON_BRAND_HALO || id == (int)REC_ICON_BRAND_LOCK) &&
+                (red_c < 200U || pink_c < 40U || green_c < 40U)) {
+                peony_badges_ok = 0;
+            }
+        }
+        rec_icons_destroy(&atlas);
+    }
+    CHECK(zero_legacy_blue_icons == 1, "all 26 SDF icons (dark & light) have zero #D62846 legacy blue");
+    CHECK(peony_badges_ok == 1, "brand halo & lock SDF badges render official 3-channel peony (#D62846/#F38FA3/#23644C)");
 
     const size_t n_px = (size_t)1440U * (size_t)3200U;
     uint32_t *home_ref = (uint32_t *)calloc(n_px, sizeof(uint32_t));
@@ -1992,91 +2068,258 @@ static void test_tsan_i18n_and_intro_mt(void) {
         return;
     }
 
-    rec_intro_render_frame(fb_1t, home_ref, 1280U);
-    uint64_t blue_px = 0ULL;
-    for (size_t i = 0U; i < n_px; i += 16U) {
-        if ((fb_1t[i] & 0xFFU) > 120U) blue_px++;
+    for (size_t i = 0U; i < n_px; ++i) {
+        home_ref[i] = 0x00112233U;
     }
-    CHECK(blue_px > 50ULL, "intro t=1280ms (0.65x) renders liquid sapphire field");
 
+    /* t=1000ms (Flow f120): 408x369 x=[516..923] y=[1416..1784], cx=719.50 cy=1600.00 */
+    rec_intro_render_frame(fb_1t, home_ref, 1000U);
+    int32_t b_x0 = 1440, b_x1 = -1, b_y0 = 3200, b_y1 = -1;
+    uint64_t red_px = 0ULL, pink_px = 0ULL, green_px = 0ULL;
+    for (int32_t y = 1380; y < 1820; ++y) {
+        for (int32_t x = 480; x < 960; ++x) {
+            uint32_t c = fb_1t[(size_t)y * 1440U + (size_t)x];
+            uint32_t cr = (c >> 16) & 0xFFU, cg = (c >> 8) & 0xFFU, cb = c & 0xFFU;
+            uint32_t m = cr > cg ? (cr > cb ? cr : cb) : (cg > cb ? cg : cb);
+            if (m > 16U) {
+                if (x < b_x0) b_x0 = x;
+                if (x > b_x1) b_x1 = x;
+                if (y < b_y0) b_y0 = y;
+                if (y > b_y1) b_y1 = y;
+            }
+            if (cr > 190U && cg < 60U && cb < 90U) red_px++;
+            else if (cr > 220U && cg > 120U && cg < 165U && cb > 140U && cb < 185U) pink_px++;
+            else if (cg > 80U && cg > cr + 30U && cb > 55U) green_px++;
+        }
+    }
+    CHECK(b_x0 == 516 && b_x1 == 923 && b_y0 == 1416 && b_y1 == 1784 &&
+          red_px > 40000ULL && pink_px > 2000ULL && green_px > 4000ULL,
+          "intro t=1000ms (Flow f120) matches 408x369 x=[516..923] y=[1416..1784] and Paeonia tri-color");
+
+    /* t=1280ms: 3-channel peony SDF inertial horizontal slide */
+    rec_intro_render_frame(fb_1t, home_ref, 1280U);
+    uint64_t slide_red = 0ULL;
+    for (size_t i = 0U; i < n_px; i += 8U) {
+        uint32_t c = fb_1t[i];
+        uint32_t cr = (c >> 16) & 0xFFU, cg = (c >> 8) & 0xFFU, cb = c & 0xFFU;
+        if (cr > 180U && cg < 80U && cb < 100U) slide_red++;
+    }
+    CHECK(slide_red > 3000ULL, "intro t=1280ms renders 3-channel peony SDF horizontal slide");
+
+    /* t=3000ms (R-B1 calm hold): 1046x216 x=[197..1242] y=[1492..1707], P_x0==R_x0==487, gap=52 */
     rec_intro_render_frame(fb_1t, home_ref, 3000U);
-    uint64_t uni_white = 0ULL, rec_white = 0ULL;
+    uint64_t p_white = 0ULL, r_gray = 0ULL;
     int32_t fx0 = 1440, fx1 = -1, fy0 = 3200, fy1 = -1;
-    int32_t ex0 = 1440, ex1 = -1, ey0 = 3200, ey1 = -1;
+    int32_t fl_x1 = -1, p_x0 = 1440, p_y1 = -1, r_x0 = 1440, r_y0 = 3200, r_y1 = -1;
     for (int32_t y = 0; y < 3200; ++y) {
         for (int32_t x = 0; x < 1440; ++x) {
             uint32_t c = fb_1t[(size_t)y * 1440U + (size_t)x];
             uint32_t cr = (c >> 16) & 0xFFU, cg = (c >> 8) & 0xFFU, cb = c & 0xFFU;
             uint32_t m = cr > cg ? (cr > cb ? cr : cb) : (cg > cb ? cg : cb);
-            if (m > 32U) {
+            if (m > 16U) {
                 if (x < fx0) fx0 = x;
                 if (x > fx1) fx1 = x;
                 if (y < fy0) fy0 = y;
                 if (y > fy1) fy1 = y;
-                if (y <= 1735) {
-                    if (x < ex0) ex0 = x;
-                    if (x > ex1) ex1 = x;
-                    if (y < ey0) ey0 = y;
-                    if (y > ey1) ey1 = y;
+                int is_col = ((int)cr - (int)cb > 35) || ((int)cg - (int)cr > 18);
+                if (is_col) {
+                    if (x > fl_x1) fl_x1 = x;
+                } else if (x >= 460 && y <= 1630) {
+                    if (x < p_x0) p_x0 = x;
+                    if (y > p_y1) p_y1 = y;
+                    if (cr > 210U && cg > 210U && cb > 210U) p_white++;
+                } else if (x >= 460 && y >= 1640) {
+                    if (x < r_x0) r_x0 = x;
+                    if (y < r_y0) r_y0 = y;
+                    if (y > r_y1) r_y1 = y;
+                    if (cr > 140U && cg > 140U && cb > 140U) r_gray++;
                 }
-            }
-            if (y >= 1740 && y <= 1796 && x >= 560 && x <= 880 && cr > 200U && cg > 200U && cb > 200U) {
-                uni_white++;
-            }
-            if (y >= 1798 && y <= 1852 && x >= 580 && x <= 860 && cr > 180U && cg > 180U && cb > 180U) {
-                rec_white++;
             }
         }
     }
-    int32_t emb_w = ex1 - ex0 + 1;
-    int32_t emb_h = ey1 - ey0 + 1;
     double full_cx = 0.5 * (double)(fx0 + fx1);
     double full_cy = 0.5 * (double)(fy0 + fy1);
-    CHECK(uni_white > 400ULL && rec_white > 180ULL,
-          "intro t=3000ms (0.65x, 360px centered) renders crisp UniOHOS and Recovery SDF wordmarks");
-    CHECK(emb_w >= 358 && emb_w <= 362 && emb_h >= 356 && emb_h <= 362,
-          "intro t=3000ms emblem matches 360x360 boot_logo icon size");
-    CHECK(fabs(full_cx - 719.5) <= 1.0 && fabs(full_cy - 1599.5) <= 1.0,
-          "intro t=3000ms full lockup is dual-axis centered on 1440x3200");
+    CHECK(p_white > 15000ULL && r_gray > 2000ULL,
+          "intro t=3000ms renders crisp PaeoniaOS (#EEEEEE) and Recovery (#B4BAC5) SDF wordmarks");
+    CHECK(fx0 == 197 && fx1 == 1242 && fy0 == 1492 && fy1 == 1707 &&
+          fabs(full_cx - 719.5) <= 0.5 && fabs(full_cy - 1599.5) <= 0.5,
+          "intro t=3000ms R-B1 lockup matches 1046x216 x=[197..1242] y=[1492..1707] exact center");
+    CHECK(p_x0 == 487 && r_x0 == 487 && (p_x0 - fl_x1 - 1) == 52 &&
+          (r_y0 - p_y1 - 1) >= 22 && (r_y0 - p_y1 - 1) <= 25 && r_y1 <= 1707,
+          "intro t=3000ms R-B1 satisfies P_x0==R_x0==487, flower-text gap 52px, and y<=1707");
 
+    /* Strict zero-L1-sheen / zero-breathing hold check: 2800..3180ms max_diff == 0 */
+    rec_intro_render_frame(fb_4t, home_ref, 2800U);
+    int hold_zero_diff = 1;
+    for (uint32_t ms = 2820U; ms <= 3180U; ms += 20U) {
+        rec_intro_render_frame(fb_1t, home_ref, ms);
+        if (memcmp(fb_4t, fb_1t, n_px * sizeof(uint32_t)) != 0) {
+            hold_zero_diff = 0;
+            break;
+        }
+    }
+    CHECK(hold_zero_diff == 1, "intro hold 2800..3180ms has zero L1 sheen and max_diff == 0");
+
+    /* t=3650ms pure #000000 zero-ghosting boundary & t=4000ms exact home_ref restore */
     rec_intro_render_frame(fb_1t, home_ref, 3650U);
     uint64_t nonblack = 0ULL;
-    for (size_t i = 0U; i < n_px; i += 32U) {
+    for (size_t i = 0U; i < n_px; ++i) {
         if ((fb_1t[i] & 0x00FFFFFFU) != 0U) nonblack++;
     }
-    CHECK(nonblack == 0ULL, "intro t=3650ms (0.65x) pure #000000 zero-ghosting boundary");
+    CHECK(nonblack == 0ULL, "intro t=3650ms pure #000000 zero-ghosting boundary");
+    rec_intro_render_frame(fb_1t, home_ref, 4000U);
+    CHECK(memcmp(fb_1t, home_ref, n_px * sizeof(uint32_t)) == 0,
+          "intro t=4000ms restores home_ref_fb exactly");
 
     rec_intro_pool_t *pool = rec_intro_pool_create(4U);
     CHECK(pool != NULL, "create 4-thread intro worker pool");
     if (pool) {
         int32_t dy0 = 0, dy1 = -1;
-        rec_intro_render_frame(fb_1t, home_ref, 1280U);
-        rec_intro_render_frame_mt(pool, fb_4t, home_ref, 1280U, 0, 3199, &dy0, &dy1);
-        CHECK(memcmp(fb_1t, fb_4t, n_px * sizeof(uint32_t)) == 0,
-              "4-thread intro t=1280ms bit-identical to 1-thread");
-        int32_t py0 = dy0, py1 = dy1;
-        /* Plan C damped-spring overshoot crest @ 0.65x (story_t ~= 1.24): verify 1T==4T & pure-black border */
-        rec_intro_render_frame(fb_1t, home_ref, 1910U);
-        rec_intro_render_frame_mt(pool, fb_4t, home_ref, 1910U, py0, py1, &dy0, &dy1);
-        CHECK(memcmp(fb_1t, fb_4t, n_px * sizeof(uint32_t)) == 0,
-              "4-thread intro t=1910ms overshoot crest bit-identical with dirty-band tracking");
-        uint64_t border_1910 = 0ULL;
-        for (size_t i = 0U; i < 64U * 1440U; ++i) {
-            if ((fb_4t[i] & 0x00FFFFFFU) != 0U) border_1910++;
-            if ((fb_4t[n_px - 1U - i] & 0x00FFFFFFU) != 0U) border_1910++;
+        uint32_t stages[] = { 1000U, 1280U, 2200U, 3000U, 3425U, 3650U };
+        int32_t py0 = 0, py1 = 3199;
+        memset(fb_4t, 0, n_px * sizeof(uint32_t));
+        int all_mt_ok = 1;
+        int all_clean_outside = 1;
+        for (size_t si = 0U; si < sizeof(stages) / sizeof(stages[0]); ++si) {
+            uint32_t ms = stages[si];
+            rec_intro_render_frame(fb_1t, home_ref, ms);
+            rec_intro_render_frame_mt(pool, fb_4t, home_ref, ms, py0, py1, &dy0, &dy1);
+            if (memcmp(fb_1t, fb_4t, n_px * sizeof(uint32_t)) != 0) all_mt_ok = 0;
+            if (dy0 <= dy1) {
+                for (int32_t y = 0; y < dy0; ++y) {
+                    const uint32_t *row = fb_4t + (size_t)y * 1440U;
+                    for (int32_t x = 0; x < 1440; x += 4) {
+                        if ((row[x] & 0x00FFFFFFU) != 0U) all_clean_outside = 0;
+                    }
+                }
+                for (int32_t y = dy1 + 1; y < 3200; ++y) {
+                    const uint32_t *row = fb_4t + (size_t)y * 1440U;
+                    for (int32_t x = 0; x < 1440; x += 4) {
+                        if ((row[x] & 0x00FFFFFFU) != 0U) all_clean_outside = 0;
+                    }
+                }
+            }
+            py0 = dy0;
+            py1 = dy1;
         }
-        CHECK(border_1910 == 0ULL, "intro t=1910ms overshoot crest keeps pure #000000 border");
-        py0 = dy0; py1 = dy1;
-        rec_intro_render_frame(fb_1t, home_ref, 3000U);
-        rec_intro_render_frame_mt(pool, fb_4t, home_ref, 3000U, py0, py1, &dy0, &dy1);
+        CHECK(all_mt_ok == 1, "4-thread intro bit-identical to 1-thread across all R-B1 stages");
+        CHECK(all_clean_outside == 1, "intro leaves zero residual pixels outside reported dirty band");
+
+        /* Phase 2 fade 1T==4T */
+        rec_intro_render_frame(fb_1t, home_ref, 3825U);
+        rec_intro_render_frame_mt(pool, fb_4t, home_ref, 3825U, py0, py1, &dy0, &dy1);
         CHECK(memcmp(fb_1t, fb_4t, n_px * sizeof(uint32_t)) == 0,
-              "4-thread intro t=3000ms bit-identical with dirty-band tracking");
-        py0 = dy0; py1 = dy1;
-        rec_intro_render_frame(fb_1t, home_ref, 3650U);
-        rec_intro_render_frame_mt(pool, fb_4t, home_ref, 3650U, py0, py1, &dy0, &dy1);
-        CHECK(memcmp(fb_1t, fb_4t, n_px * sizeof(uint32_t)) == 0,
-              "4-thread intro t=3650ms cleanly clears band to #000000");
+              "4-thread intro t=3825ms Phase 2 fade bit-identical to 1-thread");
+
+        /* P0-1 regression: E2 sRGB exit curve, m_blur<=0.06 shortcut & zero hard cut f432->f433 */
+        uint64_t e2_us[] = { 3222000ULL, 3333333ULL, 3425000ULL, 3500000ULL, 3600000ULL, 3608333ULL, 3650000ULL };
+        uint32_t e2_peaks[7] = { 0U, 0U, 0U, 0U, 0U, 0U, 0U };
+        for (size_t ei = 0U; ei < 7U; ++ei) {
+            rec_intro_render_frame_mt_us(pool, fb_4t, home_ref, e2_us[ei], 0, 3199, &dy0, &dy1);
+            uint32_t mx = 0U;
+            for (int32_t y = 1460; y <= 1740; ++y) {
+                const uint32_t *row = fb_4t + (size_t)y * 1440U;
+                for (int32_t x = 160; x <= 1280; ++x) {
+                    uint32_t c = row[x];
+                    uint32_t r = (c >> 16) & 0xFFU, g = (c >> 8) & 0xFFU, b = c & 0xFFU;
+                    uint32_t m = r > g ? (r > b ? r : b) : (g > b ? g : b);
+                    if (m > mx) mx = m;
+                }
+            }
+            e2_peaks[ei] = mx;
+        }
+        CHECK(e2_peaks[0] < 243U && e2_peaks[1] >= 115U && e2_peaks[1] <= 145U &&
+              e2_peaks[2] >= 36U && e2_peaks[2] <= 52U && e2_peaks[3] <= 20U &&
+              e2_peaks[4] <= 3U && (e2_peaks[4] - e2_peaks[5]) <= 2U && e2_peaks[6] == 0U &&
+              e2_peaks[1] > e2_peaks[2] && e2_peaks[2] > e2_peaks[3] &&
+              e2_peaks[3] > e2_peaks[4] && e2_peaks[4] >= e2_peaks[5],
+              "P0-1 E2 exit fades monotonically in sRGB with no f432->f433 hard cut and m_op on m_blur<=0.06");
+
+        /* P0-2 regression: wordmark DoF fade-in uses sRGB-multiplied alpha curve (f233 & f240) */
+        rec_intro_render_frame_mt_us(pool, fb_4t, home_ref, 2000000ULL, 0, 3199, &dy0, &dy1);
+        uint64_t f240_wm_fg = 0ULL;
+        for (int32_t y = 1490; y <= 1630; ++y) {
+            const uint32_t *row = fb_4t + (size_t)y * 1440U;
+            for (int32_t x = 480; x <= 1260; ++x) {
+                uint32_t c = row[x];
+                uint32_t r = (c >> 16) & 0xFFU, g = (c >> 8) & 0xFFU, b = c & 0xFFU;
+                uint32_t m = r > g ? (r > b ? r : b) : (g > b ? g : b);
+                if (m >= 24U) f240_wm_fg++;
+            }
+        }
+        rec_intro_render_frame_mt_us(pool, fb_4t, home_ref, 1941667ULL, 0, 3199, &dy0, &dy1);
+        uint64_t f233_all_fg = 0ULL;
+        for (int32_t y = 1400; y < 1800; ++y) {
+            const uint32_t *row = fb_4t + (size_t)y * 1440U;
+            for (int32_t x = 160; x < 1280; ++x) {
+                uint32_t c = row[x];
+                uint32_t r = (c >> 16) & 0xFFU, g = (c >> 8) & 0xFFU, b = c & 0xFFU;
+                uint32_t m = r > g ? (r > b ? r : b) : (g > b ? g : b);
+                if (m >= 24U) f233_all_fg++;
+            }
+        }
+        CHECK(f240_wm_fg >= 19000ULL && f240_wm_fg <= 25000ULL &&
+              f233_all_fg >= 44000ULL && f233_all_fg <= 49000ULL,
+              "P0-2 wordmark DoF fade-in matches sRGB opacity curve at f233 and f240");
+
+        /* P2-1 regression: microsecond API hits exact f142 handoff (no 1-frame lag) and 1T==4T */
+        uint64_t us_chk[] = { 1183333ULL, 2000000ULL, 3222000ULL, 3425000ULL, 3500000ULL, 3608333ULL };
+        int us_mt_ok = 1;
+        int32_t f142_x0 = 1440, f142_x1 = -1;
+        for (size_t ui = 0U; ui < sizeof(us_chk) / sizeof(us_chk[0]); ++ui) {
+            rec_intro_render_frame_mt_us(NULL, fb_1t, home_ref, us_chk[ui], 0, 3199, &dy0, &dy1);
+            rec_intro_render_frame_mt_us(pool, fb_4t, home_ref, us_chk[ui], 0, 3199, &dy0, &dy1);
+            if (memcmp(fb_1t, fb_4t, n_px * sizeof(uint32_t)) != 0) us_mt_ok = 0;
+            if (ui == 0U) {
+                for (int32_t y = 1400; y < 1800; ++y) {
+                    const uint32_t *row = fb_4t + (size_t)y * 1440U;
+                    for (int32_t x = 400; x < 1000; ++x) {
+                        uint32_t c = row[x];
+                        uint32_t r = (c >> 16) & 0xFFU, g = (c >> 8) & 0xFFU, b = c & 0xFFU;
+                        uint32_t m = r > g ? (r > b ? r : b) : (g > b ? g : b);
+                        if (m > 16U) {
+                            if (x < f142_x0) f142_x0 = x;
+                            if (x > f142_x1) f142_x1 = x;
+                        }
+                    }
+                }
+            }
+        }
+        CHECK(us_mt_ok == 1 && f142_x0 == 484 && f142_x1 == 889,
+              "P2-1 microsecond API hits exact f142 handoff x=[484..889] with 1T==4T parity");
+
         rec_intro_pool_destroy(pool);
+    }
+
+    /* P1-1 regression: paeonia_vec_raster_row zero underflow on sub-1e-6 sliver + decode overflow guards */
+    paeonia_vec_scene_t *sliver_sc = (paeonia_vec_scene_t *)calloc(1U, sizeof(*sliver_sc));
+    CHECK(sliver_sc != NULL, "allocate synthetic sliver vector scene");
+    if (sliver_sc) {
+        sliver_sc->canvas_w = 16;
+        sliver_sc->canvas_h = 16;
+        sliver_sc->layers[0].edge_start = 0U;
+        sliver_sc->layers[0].edge_count = 2U;
+        sliver_sc->layers[0].min_x = 0;
+        sliver_sc->layers[0].max_x = 15;
+        sliver_sc->layers[0].min_y = 0;
+        sliver_sc->layers[0].max_y = 2;
+        sliver_sc->layers[0].fallback_full = 1;
+        sliver_sc->edges[0] = (paeonia_vec_edge_t){ 0.0f, 0.0f, 0.0f, 2.0f, 0.0f };
+        sliver_sc->edges[1] = (paeonia_vec_edge_t){ nextafterf(0.0f, 1.0f), 0.0f, nextafterf(0.0f, 1.0f), 2.0f, 0.0f };
+        float cov_buf[16];
+        paeonia_vec_raster_row(sliver_sc, 0U, 0, 0, 15, cov_buf);
+        sliver_sc->edges[0] = (paeonia_vec_edge_t){ 15.0f, 0.0f, 15.0f, 2.0f, 0.0f };
+        sliver_sc->edges[1] = (paeonia_vec_edge_t){ nextafterf(15.0f, 16.0f), 0.0f, nextafterf(15.0f, 16.0f), 2.0f, 0.0f };
+        float cov_one = -1.0f;
+        paeonia_vec_raster_row(sliver_sc, 0U, 0, 15, 15, &cov_one);
+        uint8_t dummy_b = 0U;
+        uint16_t dummy_s = 0U;
+        int16_t dummy_xy = 0;
+        int ov1 = paeonia_vec_decode_stream(&dummy_b, 1U, &dummy_s, UINT32_MAX, &dummy_xy, &dummy_xy, 1U);
+        int ov2 = paeonia_vec_decode_stream(&dummy_b, 1U, &dummy_s, 0U, &dummy_xy, &dummy_xy, 0x40000000U);
+        CHECK(cov_buf[0] >= 0.0f && cov_one >= 0.0f && ov1 < 0 && ov2 < 0,
+              "P1-1 vector rasterizer prevents out_cov[-1] underflow and rejects decode size overflow");
+        free(sliver_sc);
     }
 
     free(home_ref);
@@ -2134,8 +2377,9 @@ static void test_charger_core_smoke(const char *td) {
     tel.online_valid = 1; tel.charger_online = 1; tel.usb_online = 1;
     tel.capacity_valid = 1; tel.capacity_pct = 105;
     (void)rec_charger_fsm_update_telemetry(&fsm, &tel, 0ULL);
-    CHECK(fsm.tel.capacity_pct == 100 && fsm.tel.speed == REC_CHG_SPEED_FULL,
-          "charger core smoke: capacity 105 clamped to 100");
+    CHECK(fsm.tel.capacity_valid == 0 && fsm.tel.capacity_pct == 0 &&
+          fsm.tel.speed != REC_CHG_SPEED_FULL,
+          "charger core smoke: out-of-range capacity 105 invalidated (P1-08)");
     CHECK((rec_charger_fsm_tick(&fsm, 10000ULL) & REC_CHG_EV_SCREEN_BLANKED) != 0U,
           "charger core smoke: 10s auto-blank triggers");
 
@@ -3103,8 +3347,1609 @@ static void test_rfc1951_inflate_zip_and_term_fail(const char *td) {
     }
 }
 
+/* ============================================================================
+ * Adversarial Regression Suite for Codex 2 P0 + 8 P1 Closure (P0-01..P1-07)
+ * ============================================================================ */
+
+typedef struct {
+    rec_lp_io_stage_t cur_stage;
+    off_t cur_off;
+
+    int use_fail_pwrite;
+    rec_lp_io_stage_t fail_pwrite_stage;
+    off_t fail_pwrite_off;
+    int fail_pwrite_hits;
+
+    int use_fail_fsync;
+    rec_lp_io_stage_t fail_fsync_stage;
+    off_t fail_fsync_off;
+    int fail_fsync_hits;
+
+    int use_corrupt_pread;
+    rec_lp_io_stage_t corrupt_pread_stage;
+    off_t corrupt_pread_off;
+    int corrupt_pread_hits;
+
+    int pwrite_calls;
+    int fsync_calls;
+    int pread_calls;
+} lp_fault_ctx_t;
+
+static void lp_fault_stage(rec_lp_io_stage_t stage, off_t region_off, void *ctx) {
+    lp_fault_ctx_t *fc = (lp_fault_ctx_t *)ctx;
+    fc->cur_stage = stage;
+    fc->cur_off = region_off;
+}
+
+static int lp_fault_pread(int fd, uint8_t *buf, size_t len, off_t off, void *ctx) {
+    lp_fault_ctx_t *fc = (lp_fault_ctx_t *)ctx;
+    fc->pread_calls++;
+    size_t done = 0U;
+    while (done < len) {
+        ssize_t r = pread(fd, buf + done, len - done, off + (off_t)done);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (r == 0) return -1;
+        done += (size_t)r;
+    }
+    if (fc->use_corrupt_pread &&
+        fc->cur_stage == fc->corrupt_pread_stage &&
+        off == fc->corrupt_pread_off && len > 0U) {
+        fc->corrupt_pread_hits++;
+        buf[0] ^= 0xA5U;
+    }
+    return 0;
+}
+
+static int lp_fault_pwrite(int fd, const uint8_t *buf, size_t len, off_t off, void *ctx) {
+    lp_fault_ctx_t *fc = (lp_fault_ctx_t *)ctx;
+    fc->pwrite_calls++;
+    if (fc->use_fail_pwrite &&
+        fc->cur_stage == fc->fail_pwrite_stage &&
+        off == fc->fail_pwrite_off) {
+        fc->fail_pwrite_hits++;
+        return -1;
+    }
+    size_t done = 0U;
+    while (done < len) {
+        ssize_t w = pwrite(fd, buf + done, len - done, off + (off_t)done);
+        if (w <= 0) {
+            if (w < 0 && errno == EINTR) continue;
+            return -1;
+        }
+        done += (size_t)w;
+    }
+    return 0;
+}
+
+static int lp_fault_fsync(int fd, void *ctx) {
+    lp_fault_ctx_t *fc = (lp_fault_ctx_t *)ctx;
+    fc->fsync_calls++;
+    if (fc->use_fail_fsync &&
+        fc->cur_stage == fc->fail_fsync_stage &&
+        fc->cur_off == fc->fail_fsync_off) {
+        fc->fail_fsync_hits++;
+        return -1;
+    }
+    return fsync(fd);
+}
+
+typedef struct {
+    int fail_prep;
+    int fail_post;
+    int prep_calls;
+    int post_calls;
+    uint32_t last_succeeded_mask;
+    uint32_t last_failed_mask;
+    uint32_t max_pct_seen;
+    int saw_100;
+} restore_hook_spy_t;
+
+static int test_restore_prep_spy(uint32_t target_mask, const char *src_backup_dir,
+                                 const char *by_name_dir, void *hook_ctx,
+                                 char *err_buf, size_t err_cap) {
+    (void)target_mask;
+    (void)src_backup_dir;
+    (void)by_name_dir;
+    restore_hook_spy_t *spy = (restore_hook_spy_t *)hook_ctx;
+    spy->prep_calls++;
+    if (spy->fail_prep) {
+        if (err_buf && err_cap > 0U) snprintf(err_buf, err_cap, "simulated unmount busy");
+        return -1;
+    }
+    return 0;
+}
+
+static int test_restore_post_spy(uint32_t succeeded_mask, uint32_t failed_mask,
+                                 const char *by_name_dir, void *hook_ctx,
+                                 char *err_buf, size_t err_cap) {
+    (void)by_name_dir;
+    restore_hook_spy_t *spy = (restore_hook_spy_t *)hook_ctx;
+    spy->post_calls++;
+    spy->last_succeeded_mask = succeeded_mask;
+    spy->last_failed_mask = failed_mask;
+    if (spy->fail_post) {
+        if (err_buf && err_cap > 0U) {
+            snprintf(err_buf, err_cap, "simulated post-restore super dm-linear remap failure");
+        }
+        return -5;
+    }
+    return 0;
+}
+
+/* Mock device-mapper fault-injection harness for P0-01 */
+typedef struct {
+    int fail_open;
+    int fail_list;
+    uint32_t kernel_count;
+    char kernel_names[8][40];
+    int kernel_present[8];
+    int fail_remove_errno[8];   /* 0 = ok, >0 = return error with this errno (e.g. EBUSY/EIO) */
+    int linger_after_remove[8]; /* 1 = remove returns 0, but DM_DEV_STATUS still reports present */
+    int open_calls;
+    int remove_calls;
+    int status_calls;
+} dm_fault_ctx_t;
+
+static int dm_fault_open_ctrl(const char *path, int flags, void *ctx) {
+    (void)path; (void)flags;
+    dm_fault_ctx_t *dc = (dm_fault_ctx_t *)ctx;
+    dc->open_calls++;
+    if (dc->fail_open) {
+        errno = EACCES;
+        return -1;
+    }
+    return 42;
+}
+
+static int dm_fault_close(int dm_fd, void *ctx) {
+    (void)dm_fd; (void)ctx;
+    return 0;
+}
+
+static int dm_fault_list(int dm_fd, char names_out[][40], uint32_t max_names, void *ctx) {
+    (void)dm_fd;
+    dm_fault_ctx_t *dc = (dm_fault_ctx_t *)ctx;
+    if (dc->fail_list) return -2;
+    uint32_t n = 0U;
+    for (uint32_t i = 0U; i < dc->kernel_count && i < 8U; ++i) {
+        if (!dc->kernel_present[i]) continue;
+        if (n >= max_names) return -4;
+        snprintf(names_out[n], 40U, "%s", dc->kernel_names[i]);
+        n++;
+    }
+    return (int)n;
+}
+
+static int dm_fault_remove(int dm_fd, const char *part_name, void *ctx) {
+    (void)dm_fd;
+    dm_fault_ctx_t *dc = (dm_fault_ctx_t *)ctx;
+    dc->remove_calls++;
+    for (uint32_t i = 0U; i < dc->kernel_count && i < 8U; ++i) {
+        if (strcmp(dc->kernel_names[i], part_name) == 0) {
+            if (!dc->kernel_present[i]) {
+                errno = ENOENT;
+                return 1;
+            }
+            if (dc->fail_remove_errno[i] != 0) {
+                errno = dc->fail_remove_errno[i];
+                return -2;
+            }
+            if (!dc->linger_after_remove[i]) {
+                dc->kernel_present[i] = 0;
+            }
+            return 0;
+        }
+    }
+    errno = ENOENT;
+    return 1;
+}
+
+static int dm_fault_status(int dm_fd, const char *part_name, void *ctx) {
+    (void)dm_fd;
+    dm_fault_ctx_t *dc = (dm_fault_ctx_t *)ctx;
+    dc->status_calls++;
+    for (uint32_t i = 0U; i < dc->kernel_count && i < 8U; ++i) {
+        if (strcmp(dc->kernel_names[i], part_name) == 0) {
+            return dc->kernel_present[i] ? 1 : 0;
+        }
+    }
+    return 0;
+}
+
+static int dm_failing_map_hook(const char *part_name, uint64_t start_byte,
+                               uint64_t size_bytes, void *user_ctx) {
+    (void)part_name; (void)start_byte; (void)size_bytes; (void)user_ctx;
+    return -1;
+}
+
+/* Concurrent 2-thread publish race harness for P1-02 fallback */
+typedef struct {
+    pthread_barrier_t *bar;
+    char stage_dir[1280];
+    char dst_dir[1280];
+    int rc;
+} pub_race_arg_t;
+
+static void *pub_race_worker(void *arg) {
+    pub_race_arg_t *pa = (pub_race_arg_t *)arg;
+    (void)pthread_barrier_wait(pa->bar);
+    pa->rc = rec_storage_publish_dir_noreplace_ex(pa->stage_dir, pa->dst_dir, 1);
+    return NULL;
+}
+
+/* Step hook for P1-04 unconfirmed rollback tests */
+typedef struct {
+    int target_step;
+    const char *chmod_path;
+    mode_t chmod_mode;
+    int fired;
+} hw_step_fault_t;
+
+static void p104_hw_step_fault_cb(int step, void *user_ctx) {
+    hw_step_fault_t *hf = (hw_step_fault_t *)user_ctx;
+    if (hf && step == hf->target_step && hf->chmod_path && hf->chmod_path[0]) {
+        if (chmod(hf->chmod_path, hf->chmod_mode) == 0) {
+            hf->fired++;
+        }
+    }
+}
+
+static void test_restore_prog_spy(uint32_t pct, const char *stage_msg, void *user_ctx) {
+    (void)stage_msg;
+    restore_hook_spy_t *spy = (restore_hook_spy_t *)user_ctx;
+    if (pct > spy->max_pct_seen) spy->max_pct_seen = pct;
+    if (pct >= 100U) spy->saw_100 = 1;
+}
+
+typedef struct {
+    int valid;
+    int pct;
+    int calls;
+} fb_batt_spy_t;
+
+static int test_fb_batt_refresh_cb(int *out_valid, int *out_pct, void *user_ctx) {
+    fb_batt_spy_t *sp = (fb_batt_spy_t *)user_ctx;
+    sp->calls++;
+    if (out_valid) *out_valid = sp->valid;
+    if (out_pct) *out_pct = sp->pct;
+    return 0;
+}
+
+static void core_write_bytes(const char *path, const uint8_t *buf, size_t len, mode_t mode) {
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, mode);
+    if (fd >= 0) {
+        size_t off = 0U;
+        while (off < len) {
+            ssize_t w = write(fd, buf + off, len - off);
+            if (w <= 0) break;
+            off += (size_t)w;
+        }
+        close(fd);
+    }
+}
+
+static void core_write_str(const char *path, const char *s, mode_t mode) {
+    core_write_bytes(path, (const uint8_t *)s, strlen(s), mode);
+}
+
+static void test_codex_2p0_8p1_adversarial(const char *td) {
+    char err[256] = {0};
+
+    /* === P0-02: Data-preserving rec_lp_resize_partition_ex (exact byte-for-byte readback) === */
+    {
+        char sup_p[1280];
+        snprintf(sup_p, sizeof(sup_p), "%s/p002_super.img", td);
+        CHECK(rec_lp_init_empty_super_file(sup_p, 16ULL * 1024ULL * 1024ULL, 65536U, 2U) == 0,
+              "P0-02: init 16 MiB dual-slot super");
+        rec_lp_metadata_t meta;
+        CHECK(rec_lp_parse_super(sup_p, 1U, &meta, err, sizeof(err)) == 0 &&
+              rec_lp_create_partition(&meta, "pad_b", 1024ULL * 1024ULL, err, sizeof(err)) == 0 &&
+              rec_lp_create_partition(&meta, "target_b", 1024ULL * 1024ULL, err, sizeof(err)) == 0 &&
+              rec_lp_create_partition(&meta, "blocker_b", 1024ULL * 1024ULL, err, sizeof(err)) == 0 &&
+              rec_lp_write_super_slot(sup_p, 1U, &meta, err, sizeof(err)) == 0,
+              "P0-02: create pad_b + target_b + blocker_b");
+
+        int ti = rec_lp_find_partition(&meta, "target_b");
+        CHECK(ti >= 0 && meta.partitions[ti].num_extents == 1U, "P0-02: target_b has 1 initial extent");
+        uint64_t orig_lba = meta.extents[meta.partitions[ti].first_extent_index].target_data;
+        uint64_t orig_sec = meta.extents[meta.partitions[ti].first_extent_index].num_sectors;
+
+        /* Write known 1 MiB pseudo-random pattern into target_b */
+        const size_t k1M = 1024U * 1024U;
+        uint8_t *pat1 = (uint8_t *)malloc(k1M);
+        uint8_t *pat2 = (uint8_t *)malloc(k1M);
+        uint8_t *rdbuf = (uint8_t *)malloc(k1M * 2U);
+        CHECK(pat1 != NULL && pat2 != NULL && rdbuf != NULL, "P0-02: alloc 1 MiB pattern buffers");
+        if (pat1 && pat2 && rdbuf) {
+            for (size_t i = 0U; i < k1M; ++i) {
+                pat1[i] = (uint8_t)(((i * 131U) + 17U) ^ (i >> 8));
+                pat2[i] = (uint8_t)(((i * 73U) + 91U) ^ (i >> 9));
+            }
+            int sfd = open(sup_p, O_RDWR | O_CLOEXEC);
+            CHECK(sfd >= 0 &&
+                  rec_lp_pwrite_extents(sfd, &meta, &meta.partitions[ti], 0ULL, pat1, k1M) == 0 &&
+                  rec_lp_pread_extents(sfd, &meta, &meta.partitions[ti], 0ULL, rdbuf, k1M) == 0 &&
+                  memcmp(rdbuf, pat1, k1M) == 0,
+                  "P0-02: write & verify 1 MiB known pattern in target_b");
+
+            /* Delete pad_b -> opens a 1 MiB lower-LBA hole BEFORE target_b while blocker_b blocks tail! */
+            CHECK(rec_lp_delete_partition(&meta, "pad_b", err, sizeof(err)) == 0,
+                  "P0-02: delete pad_b to open lower-LBA hole");
+
+            /* (a) Same-size resize MUST be a pure no-op */
+            rec_lp_metadata_t snap_same = meta;
+            CHECK(rec_lp_resize_partition(&meta, "target_b", (uint64_t)k1M, err, sizeof(err)) == 0 &&
+                  memcmp(&meta, &snap_same, sizeof(meta)) == 0,
+                  "P0-02: same-size resize is an exact bit-identical no-op");
+
+            /* (b) Grow 1 MiB -> 2 MiB: MUST keep extent 0 at orig_lba and append extent 1 AFTER it */
+            CHECK(rec_lp_resize_partition(&meta, "target_b", 2ULL * k1M, err, sizeof(err)) == 0,
+                  "P0-02: grow target_b 1 MiB -> 2 MiB succeeds");
+            ti = rec_lp_find_partition(&meta, "target_b");
+            uint32_t f0 = meta.partitions[ti].first_extent_index;
+            CHECK(meta.partitions[ti].num_extents == 2U &&
+                  meta.extents[f0].target_data == orig_lba &&
+                  meta.extents[f0].num_sectors == orig_sec,
+                  "P0-02: grow preserves original extent 0 LBA & length in exact slot 0");
+            memset(rdbuf, 0, k1M);
+            CHECK(rec_lp_pread_extents(sfd, &meta, &meta.partitions[ti], 0ULL, rdbuf, k1M) == 0 &&
+                  memcmp(rdbuf, pat1, k1M) == 0,
+                  "P0-02: 1 MiB existing data reads back byte-for-byte intact after non-adjacent grow");
+
+            /* Write 2nd MiB into appended extent, then grow contiguously (2 MiB -> 2.5 MiB) */
+            CHECK(rec_lp_pwrite_extents(sfd, &meta, &meta.partitions[ti], (uint64_t)k1M, pat2, k1M) == 0 &&
+                  rec_lp_resize_partition(&meta, "target_b", (uint64_t)k1M * 2ULL + 512ULL * 1024ULL,
+                                          err, sizeof(err)) == 0 &&
+                  rec_lp_write_super_slot(sup_p, 1U, &meta, err, sizeof(err)) == 0,
+                  "P0-02: write 2nd MiB, grow to 2.5 MiB, and persist to disk");
+            /* Non-blocking suggestion: re-parse fresh LP metadata from disk and verify prefix block-by-block */
+            {
+                rec_lp_metadata_t disk_m;
+                CHECK(rec_lp_parse_super(sup_p, 1U, &disk_m, err, sizeof(err)) == 0,
+                      "P0-02: re-parse persisted super metadata from disk after grow");
+                int dti = rec_lp_find_partition(&disk_m, "target_b");
+                int blk_ok = (dti >= 0 && disk_m.partitions[dti].total_bytes == (uint64_t)k1M * 2ULL + 512ULL * 1024ULL);
+                uint8_t blk4k[4096];
+                for (size_t b = 0U; blk_ok && b < (k1M * 2U) / 4096U; ++b) {
+                    const uint8_t *exp = (b * 4096U < k1M) ? (pat1 + b * 4096U) : (pat2 + (b * 4096U - k1M));
+                    if (rec_lp_pread_extents(sfd, &disk_m, &disk_m.partitions[dti],
+                                             (uint64_t)b * 4096ULL, blk4k, sizeof(blk4k)) != 0 ||
+                        memcmp(blk4k, exp, sizeof(blk4k)) != 0) {
+                        blk_ok = 0;
+                    }
+                }
+                CHECK(blk_ok == 1,
+                      "P0-02: disk re-parsed metadata verifies all 512x4KiB (2 MiB) data blocks byte-for-byte after grow");
+            }
+            ti = rec_lp_find_partition(&meta, "target_b");
+            memset(rdbuf, 0, k1M * 2U);
+            CHECK(rec_lp_pread_extents(sfd, &meta, &meta.partitions[ti], 0ULL, rdbuf, k1M * 2U) == 0 &&
+                  memcmp(rdbuf, pat1, k1M) == 0 &&
+                  memcmp(rdbuf + k1M, pat2, k1M) == 0,
+                  "P0-02: full 2 MiB data reads back byte-for-byte intact after 2nd grow");
+
+            /* (c) Shrink 2.5 MiB -> 1.5 MiB -> 1 MiB trims tail only and keeps prefix 100% intact */
+            CHECK(rec_lp_resize_partition(&meta, "target_b", (uint64_t)k1M + 512ULL * 1024ULL,
+                                          err, sizeof(err)) == 0 &&
+                  rec_lp_write_super_slot(sup_p, 1U, &meta, err, sizeof(err)) == 0,
+                  "P0-02: shrink 2.5 MiB -> 1.5 MiB and persist to disk");
+            {
+                rec_lp_metadata_t disk_m2;
+                CHECK(rec_lp_parse_super(sup_p, 1U, &disk_m2, err, sizeof(err)) == 0,
+                      "P0-02: re-parse persisted super metadata from disk after shrink");
+                int dti2 = rec_lp_find_partition(&disk_m2, "target_b");
+                int blk_ok2 = (dti2 >= 0 && disk_m2.partitions[dti2].total_bytes == (uint64_t)k1M + 512ULL * 1024ULL);
+                uint8_t blk4k[4096];
+                for (size_t b = 0U; blk_ok2 && b < (k1M + 512U * 1024U) / 4096U; ++b) {
+                    const uint8_t *exp = (b * 4096U < k1M) ? (pat1 + b * 4096U) : (pat2 + (b * 4096U - k1M));
+                    if (rec_lp_pread_extents(sfd, &disk_m2, &disk_m2.partitions[dti2],
+                                             (uint64_t)b * 4096ULL, blk4k, sizeof(blk4k)) != 0 ||
+                        memcmp(blk4k, exp, sizeof(blk4k)) != 0) {
+                        blk_ok2 = 0;
+                    }
+                }
+                CHECK(blk_ok2 == 1,
+                      "P0-02: disk re-parsed metadata verifies all 384x4KiB (1.5 MiB) prefix blocks after shrink");
+            }
+            ti = rec_lp_find_partition(&meta, "target_b");
+            memset(rdbuf, 0, k1M + 512U * 1024U);
+            CHECK(rec_lp_pread_extents(sfd, &meta, &meta.partitions[ti], 0ULL,
+                                       rdbuf, k1M + 512U * 1024U) == 0 &&
+                  memcmp(rdbuf, pat1, k1M) == 0 &&
+                  memcmp(rdbuf + k1M, pat2, 512U * 1024U) == 0,
+                  "P0-02: shrink to 1.5 MiB preserves prefix bytes byte-for-byte");
+
+            CHECK(rec_lp_resize_partition(&meta, "target_b", (uint64_t)k1M, err, sizeof(err)) == 0,
+                  "P0-02: shrink 1.5 MiB -> 1 MiB");
+            ti = rec_lp_find_partition(&meta, "target_b");
+            CHECK(meta.partitions[ti].num_extents == 1U &&
+                  meta.extents[meta.partitions[ti].first_extent_index].target_data == orig_lba &&
+                  rec_lp_pread_extents(sfd, &meta, &meta.partitions[ti], 0ULL, rdbuf, k1M) == 0 &&
+                  memcmp(rdbuf, pat1, k1M) == 0,
+                  "P0-02: shrink back to 1 MiB restores 1-extent original LBA & intact data");
+
+            /* (d) Unexpandable in-place reject when extent table is full (refuses relocation!) */
+            rec_lp_metadata_t full_m;
+            CHECK(rec_lp_init_empty_super_file(sup_p, 16ULL * 1024ULL * 1024ULL, 65536U, 2U) == 0 &&
+                  rec_lp_parse_super(sup_p, 1U, &full_m, err, sizeof(err)) == 0 &&
+                  rec_lp_create_partition(&full_m, "hole_b", 65536ULL, err, sizeof(err)) == 0 &&
+                  rec_lp_create_partition(&full_m, "target_b", 65536ULL, err, sizeof(err)) == 0 &&
+                  rec_lp_create_partition(&full_m, "wall_b", 65536ULL, err, sizeof(err)) == 0 &&
+                  rec_lp_delete_partition(&full_m, "hole_b", err, sizeof(err)) == 0,
+                  "P0-02: setup full-extent non-adjacent grow test");
+            /* Pack wall_b with synthetic non-overlapping extents until num_extents == REC_LP_MAX_EXTENTS */
+            int wi = rec_lp_find_partition(&full_m, "wall_b");
+            uint64_t next_lba = full_m.extents[full_m.partitions[wi].first_extent_index].target_data +
+                                full_m.extents[full_m.partitions[wi].first_extent_index].num_sectors;
+            while (full_m.num_extents < REC_LP_MAX_EXTENTS) {
+                rec_lp_extent_t *ex = &full_m.extents[full_m.num_extents++];
+                ex->num_sectors = 16ULL;
+                ex->target_type = LP_TARGET_TYPE_LINEAR;
+                ex->target_data = next_lba;
+                ex->target_source = 0U;
+                next_lba += 16ULL;
+                full_m.partitions[wi].num_extents++;
+                full_m.partitions[wi].total_bytes += 16ULL * 512ULL;
+            }
+            rec_lp_metadata_t snap_full = full_m;
+            int rfull = rec_lp_resize_partition(&full_m, "target_b", 131072ULL, err, sizeof(err));
+            CHECK(rfull < 0 && strstr(err, "without relocating") != NULL &&
+                  memcmp(&full_m, &snap_full, sizeof(full_m)) == 0,
+                  "P0-02: refuses grow when extent table full rather than relocating existing data");
+            if (sfd >= 0) close(sfd);
+        }
+        free(pat1);
+        free(pat2);
+        free(rdbuf);
+        (void)unlink(sup_p);
+    }
+
+    /* === P1-03: super metadata verified backup pre-check, fsync/readback, honest rollback === */
+    {
+        char sup_p[1280];
+        snprintf(sup_p, sizeof(sup_p), "%s/p103_super.img", td);
+        CHECK(rec_lp_init_empty_super_file(sup_p, 8ULL * 1024ULL * 1024ULL, 65536U, 2U) == 0,
+              "P1-03: init 8 MiB super");
+        rec_lp_metadata_t m_orig, m_new;
+        CHECK(rec_lp_parse_super(sup_p, 1U, &m_orig, err, sizeof(err)) == 0 &&
+              rec_lp_create_partition(&m_orig, "system_b", 1048576ULL, err, sizeof(err)) == 0 &&
+              rec_lp_write_super_slot(sup_p, 1U, &m_orig, err, sizeof(err)) == 0,
+              "P1-03: seed valid slot 1 primary+backup");
+        m_new = m_orig;
+        CHECK(rec_lp_create_partition(&m_new, "vendor_b", 524288ULL, err, sizeof(err)) == 0,
+              "P1-03: prepare updated metadata m_new");
+
+        const off_t pri_off = 4096 + 8192 + 65536 * 1;
+        const off_t bak_off = 4096 + 8192 + 65536 * 3;
+        uint8_t *pri_snap = (uint8_t *)malloc(65536U);
+        uint8_t *cur_buf = (uint8_t *)malloc(65536U);
+        CHECK(pri_snap != NULL && cur_buf != NULL, "P1-03: alloc 64 KiB snapshots");
+        if (pri_snap && cur_buf) {
+            int sfd = open(sup_p, O_RDWR | O_CLOEXEC);
+            CHECK(sfd >= 0 && pread(sfd, pri_snap, 65536U, pri_off) == 65536, "P1-03: snapshot primary");
+
+            /* (a) Corrupt backup copy while primary is valid -> if repair fsync fails, primary untouched! */
+            uint8_t garbage[64];
+            memset(garbage, 0xEEU, sizeof(garbage));
+            CHECK(pwrite(sfd, garbage, sizeof(garbage), bak_off) == (ssize_t)sizeof(garbage),
+                  "P1-03: corrupt backup slot on disk");
+            lp_fault_ctx_t fc;
+            memset(&fc, 0, sizeof(fc));
+            fc.use_fail_fsync = 1;
+            fc.fail_fsync_stage = REC_LP_IO_STAGE_REPAIR_BACKUP;
+            fc.fail_fsync_off = bak_off;
+            rec_lp_io_ops_t ops = { lp_fault_pread, lp_fault_pwrite, lp_fault_fsync, lp_fault_stage, &fc };
+            CHECK(rec_lp_write_super_slot_with_ops(sup_p, 1U, &m_new, &ops, err, sizeof(err)) < 0 &&
+                  fc.fail_fsync_hits == 1 &&
+                  pread(sfd, cur_buf, 65536U, pri_off) == 65536 &&
+                  memcmp(cur_buf, pri_snap, 65536U) == 0,
+                  "P1-03: backup repair fsync failure at bak_off aborts before touching primary slot");
+
+            /* Now allow backup repair to succeed -> repairs backup first, then updates both */
+            memset(&fc, 0, sizeof(fc));
+            CHECK(rec_lp_write_super_slot_with_ops(sup_p, 1U, &m_new, &ops, err, sizeof(err)) == 0,
+                  "P1-03: repairs corrupt backup from valid primary before updating slot");
+            rec_lp_metadata_t chk_m;
+            CHECK(rec_lp_parse_super(sup_p, 1U, &chk_m, err, sizeof(err)) == 0 &&
+                  rec_lp_find_partition(&chk_m, "vendor_b") >= 0,
+                  "P1-03: updated slot parses cleanly after backup repair");
+
+            /* (b) Both primary and backup corrupted (non-zero) -> fails closed without touching disk */
+            CHECK(pwrite(sfd, garbage, sizeof(garbage), pri_off) == (ssize_t)sizeof(garbage) &&
+                  pwrite(sfd, garbage, sizeof(garbage), bak_off) == (ssize_t)sizeof(garbage),
+                  "P1-03: corrupt both primary and backup");
+            CHECK(rec_lp_write_super_slot(sup_p, 1U, &m_orig, err, sizeof(err)) < 0 &&
+                  strstr(err, "invalid") != NULL,
+                  "P1-03: refuses write when both primary and backup copies are corrupt");
+
+            /* Restore clean m_orig to both slots for rollback tests */
+            CHECK(pwrite(sfd, pri_snap, 65536U, pri_off) == 65536 &&
+                  pwrite(sfd, pri_snap, 65536U, bak_off) == 65536 &&
+                  fsync(sfd) == 0, "P1-03: restore clean primary+backup");
+
+            /* (c) Primary commit fsync fails at pri_off -> verified rollback succeeds & reports verified */
+            memset(&fc, 0, sizeof(fc));
+            fc.use_fail_fsync = 1;
+            fc.fail_fsync_stage = REC_LP_IO_STAGE_COMMIT_PRIMARY;
+            fc.fail_fsync_off = pri_off;
+            CHECK(rec_lp_write_super_slot_with_ops(sup_p, 1U, &m_new, &ops, err, sizeof(err)) == -5 &&
+                  fc.fail_fsync_hits == 1 &&
+                  strstr(err, "rollback verified") != NULL &&
+                  pread(sfd, cur_buf, 65536U, pri_off) == 65536 &&
+                  memcmp(cur_buf, pri_snap, 65536U) == 0,
+                  "P1-03: primary commit fsync failure triggers verified rollback with byte-exact disk state");
+
+            /* (d) Targeted stage/offset injection: PRIMARY readback bit-flip + ROLLBACK_PRIMARY fsync fail! */
+            memset(&fc, 0, sizeof(fc));
+            fc.use_corrupt_pread = 1;
+            fc.corrupt_pread_stage = REC_LP_IO_STAGE_VERIFY_PRIMARY;
+            fc.corrupt_pread_off = pri_off;
+            fc.use_fail_fsync = 1;
+            fc.fail_fsync_stage = REC_LP_IO_STAGE_ROLLBACK_PRIMARY;
+            fc.fail_fsync_off = pri_off;
+            int wrc_d = rec_lp_write_super_slot_with_ops(sup_p, 1U, &m_new, &ops, err, sizeof(err));
+            CHECK(wrc_d == REC_LP_WRITE_ERR_UNCERTAIN_PRI &&
+                  rec_lp_write_rc_is_uncertain(wrc_d) == 1 &&
+                  fc.corrupt_pread_hits == 1 &&
+                  fc.fail_fsync_hits == 1 &&
+                  strstr(err, "rolled back") == NULL &&
+                  strstr(err, "rollback verified") == NULL &&
+                  strstr(err, "state uncertain") != NULL,
+                  "P1-03: primary verify bit-flip + rollback fsync fail hits exact stages and reports uncertain");
+
+            /* (e) Restore primary, then fail backup commit pwrite at bak_off + fail rollback_primary fsync! */
+            CHECK(pwrite(sfd, pri_snap, 65536U, pri_off) == 65536 &&
+                  pwrite(sfd, pri_snap, 65536U, bak_off) == 65536 &&
+                  fsync(sfd) == 0, "P1-03: re-seed clean primary+backup");
+            memset(&fc, 0, sizeof(fc));
+            fc.use_fail_pwrite = 1;
+            fc.fail_pwrite_stage = REC_LP_IO_STAGE_COMMIT_BACKUP;
+            fc.fail_pwrite_off = bak_off;
+            fc.use_fail_fsync = 1;
+            fc.fail_fsync_stage = REC_LP_IO_STAGE_ROLLBACK_PRIMARY;
+            fc.fail_fsync_off = pri_off;
+            int wrc_e = rec_lp_write_super_slot_with_ops(sup_p, 1U, &m_new, &ops, err, sizeof(err));
+            CHECK(wrc_e == REC_LP_WRITE_ERR_UNCERTAIN_BAK &&
+                  rec_lp_write_rc_is_uncertain(wrc_e) == 1 &&
+                  fc.fail_pwrite_hits == 1 &&
+                  fc.fail_fsync_hits == 1 &&
+                  strstr(err, "rolled back") == NULL &&
+                  strstr(err, "rollback verified") == NULL &&
+                  strstr(err, "state uncertain") != NULL,
+                  "P1-03: backup commit pwrite fail + primary rollback fsync fail reports state uncertain");
+
+            /* (f) Fastbootd consecutive lockout: unconfirmed rollback locks out create/resize/delete/flash! */
+            CHECK(pwrite(sfd, pri_snap, 65536U, pri_off) == 65536 &&
+                  pwrite(sfd, pri_snap, 65536U, bak_off) == 65536 &&
+                  fsync(sfd) == 0, "P1-03: restore clean super for fastbootd uncertain lockout test");
+            {
+                char fb_byn[1280], fb_map[1280], fb_boot[1360], fresp[FB_RESP_CAP];
+                snprintf(fb_byn, sizeof(fb_byn), "%s/p103_fb_byn", td);
+                snprintf(fb_map, sizeof(fb_map), "%s/p103_fb_map", td);
+                snprintf(fb_boot, sizeof(fb_boot), "%s/boot_b", fb_byn);
+                (void)mkdir(fb_byn, 0755);
+                (void)mkdir(fb_map, 0755);
+                uint8_t dummy4k[4096];
+                memset(dummy4k, 0x5AU, sizeof(dummy4k));
+                core_write_bytes(fb_boot, dummy4k, sizeof(dummy4k), 0644);
+
+                rec_fastbootd_ctx_t fb_u;
+                CHECK(rec_fastbootd_init(&fb_u, 16384U, fb_byn, fb_map, sup_p) == 0 &&
+                      fb_u.has_lp_meta == 1 && fb_u.lp_state_uncertain == 0,
+                      "P1-03: init fastbootd on clean super");
+                fb_u.battery_valid = 1;
+                fb_u.battery_pct = 85;
+                memset(&fc, 0, sizeof(fc));
+                fc.use_corrupt_pread = 1;
+                fc.corrupt_pread_stage = REC_LP_IO_STAGE_VERIFY_PRIMARY;
+                fc.corrupt_pread_off = pri_off;
+                fc.use_fail_fsync = 1;
+                fc.fail_fsync_stage = REC_LP_IO_STAGE_ROLLBACK_PRIMARY;
+                fc.fail_fsync_off = pri_off;
+                fb_u.lp_io_ops = &ops;
+
+                CHECK(rec_fastbootd_handle_cmd(&fb_u, "resize-logical-partition:system_b:524288", fresp) == -8 &&
+                      fb_u.lp_state_uncertain == 1 &&
+                      fb_u.has_lp_meta == 0 &&
+                      fc.corrupt_pread_hits == 1 && fc.fail_fsync_hits == 1,
+                      "P1-03: fastbootd sets lp_state_uncertain=1 and clears cached lp_meta on uncertain rollback");
+
+                /* Even after clearing fault injector, ALL subsequent write commands MUST be rejected (-8)! */
+                fb_u.lp_io_ops = NULL;
+                CHECK(rec_fastbootd_handle_cmd(&fb_u, "create-logical-partition:vendor_b:65536", fresp) == -8 &&
+                      strstr(fresp, "uncertain") != NULL,
+                      "P1-03: fastbootd rejects subsequent create-logical-partition while uncertain");
+                CHECK(rec_fastbootd_handle_cmd(&fb_u, "resize-logical-partition:system_b:524288", fresp) == -8 &&
+                      strstr(fresp, "uncertain") != NULL,
+                      "P1-03: fastbootd rejects subsequent resize-logical-partition while uncertain");
+                CHECK(rec_fastbootd_handle_cmd(&fb_u, "delete-logical-partition:system_b", fresp) == -8 &&
+                      strstr(fresp, "uncertain") != NULL,
+                      "P1-03: fastbootd rejects subsequent delete-logical-partition while uncertain");
+                CHECK(rec_fastbootd_handle_cmd(&fb_u, "download:00001000", fresp) == 0 &&
+                      rec_fastbootd_feed_download(&fb_u, dummy4k, sizeof(dummy4k), fresp) == 1 &&
+                      rec_fastbootd_handle_cmd(&fb_u, "flash:system_b", fresp) == -8 &&
+                      strstr(fresp, "uncertain") != NULL &&
+                      rec_fastbootd_handle_cmd(&fb_u, "flash:boot_b", fresp) == -8,
+                      "P1-03: fastbootd rejects subsequent flash commands while uncertain");
+
+                /* Safe resync via rec_fastbootd_attach_super clears lockout and restores writes */
+                CHECK(pwrite(sfd, pri_snap, 65536U, pri_off) == 65536 &&
+                      pwrite(sfd, pri_snap, 65536U, bak_off) == 65536 &&
+                      fsync(sfd) == 0 &&
+                      rec_fastbootd_attach_super(&fb_u, sup_p, 1U) == 0 &&
+                      fb_u.lp_state_uncertain == 0 && fb_u.has_lp_meta == 1 &&
+                      rec_fastbootd_handle_cmd(&fb_u, "create-logical-partition:vendor_b:65536", fresp) == 0,
+                      "P1-03: resyncing clean super clears lp_state_uncertain lockout");
+
+                rec_fastbootd_free(&fb_u);
+                (void)unlink(fb_boot);
+                (void)rmdir(fb_map);
+                (void)rmdir(fb_byn);
+            }
+
+            if (sfd >= 0) close(sfd);
+        }
+        free(pri_snap);
+        free(cur_buf);
+        (void)unlink(sup_p);
+    }
+
+    /* === P0-01, P1-01, P1-02: Strict backup mount/unique/atomic + restore unmount/excl/partial === */
+    {
+        char sub[1024], byn[1100], mnt_p[1100], bk_parent[1100], bk_dir[1200], bk_dir2[1280];
+        snprintf(sub, sizeof(sub), "%s/p001_p101_p102", td);
+        snprintf(byn, sizeof(byn), "%s/byname", sub);
+        snprintf(mnt_p, sizeof(mnt_p), "%s/proc_mounts", sub);
+        snprintf(bk_parent, sizeof(bk_parent), "%s/bk_parent", sub);
+        (void)mkdir(sub, 0755);
+        (void)mkdir(byn, 0755);
+        (void)mkdir(bk_parent, 0755);
+
+        /* P1-02: verify_real_rw_mount rejects tmpfs/rootfs/ro and accepts real rw */
+        char mnt_txt[2560];
+        snprintf(mnt_txt, sizeof(mnt_txt),
+                 "rootfs / rootfs rw 0 0\n"
+                 "tmpfs /data tmpfs rw,nosuid 0 0\n"
+                 "/dev/block/sda1 /mnt/otg exfat ro 0 0\n"
+                 "%s/userdata %s f2fs rw,seclabel 0 0\n",
+                 byn, bk_parent);
+        core_write_str(mnt_p, mnt_txt, 0644);
+        char fst[32] = {0};
+        CHECK(rec_storage_verify_real_rw_mount("/data/media/0", mnt_p, fst, sizeof(fst), err, sizeof(err)) < 0,
+              "P1-02: rejects tmpfs /data mount for backup");
+        CHECK(rec_storage_verify_real_rw_mount("/mnt/otg/RecoveryBackup", mnt_p, fst, sizeof(fst), err, sizeof(err)) < 0,
+              "P1-02: rejects read-only /mnt/otg mount for backup");
+        CHECK(rec_storage_verify_real_rw_mount(bk_parent, mnt_p, fst, sizeof(fst), err, sizeof(err)) == 0 &&
+              strcmp(fst, "f2fs") == 0,
+              "P1-02: accepts real f2fs rw mount");
+
+        /* P1-02: pick_unique_backup_dir auto-increments on name collision */
+        char u1[1200], u2[1200];
+        snprintf(u1, sizeof(u1), "%s/20261214_120000", bk_parent);
+        (void)mkdir(u1, 0755);
+        CHECK(rec_storage_pick_unique_backup_dir(bk_parent, "20261214_120000", u2, sizeof(u2)) == 0 &&
+              strstr(u2, "20261214_120000_0001") != NULL,
+              "P1-02: pick_unique_backup_dir increments suffix on existing dir collision");
+        (void)mkdir(u2, 0755);
+        char u3[1200];
+        CHECK(rec_storage_pick_unique_backup_dir(bk_parent, "20261214_120000", u3, sizeof(u3)) == 0 &&
+              strstr(u3, "20261214_120000_0002") != NULL,
+              "P1-02: pick_unique_backup_dir advances to _0002 when _0001 exists");
+        (void)rmdir(u2);
+        (void)rmdir(u1);
+
+        /* Seed 3 partitions: boot_b (4K), init_boot_b (64K), vendor_boot_b (4K), userdata (4K) */
+        uint8_t b_img[4096], v_img[4096], u_img[4096];
+        uint8_t *ib_img = (uint8_t *)malloc(65536U);
+        CHECK(ib_img != NULL, "P1-01/P1-02: alloc 64K init_boot_b image");
+        if (ib_img) {
+            memset(b_img, 0x11U, sizeof(b_img));
+            memset(ib_img, 0x22U, 65536U);
+            memset(v_img, 0x33U, sizeof(v_img));
+            memset(u_img, 0x44U, sizeof(u_img));
+            char p[1240];
+            snprintf(p, sizeof(p), "%s/boot_b", byn); core_write_bytes(p, b_img, sizeof(b_img), 0644);
+            snprintf(p, sizeof(p), "%s/init_boot_b", byn); core_write_bytes(p, ib_img, 65536U, 0644);
+            snprintf(p, sizeof(p), "%s/vendor_boot_b", byn); core_write_bytes(p, v_img, sizeof(v_img), 0644);
+            snprintf(p, sizeof(p), "%s/userdata", byn); core_write_bytes(p, u_img, sizeof(u_img), 0644);
+
+            /* P1-02: strict backup refuses tmpfs when require_real_mount=1 */
+            snprintf(bk_dir, sizeof(bk_dir), "%s/bk_set1", bk_parent);
+            char tmpfs_mnt[1100];
+            snprintf(tmpfs_mnt, sizeof(tmpfs_mnt), "%s/proc_mounts_tmpfs", sub);
+            snprintf(mnt_txt, sizeof(mnt_txt), "tmpfs %s tmpfs rw 0 0\n", bk_parent);
+            core_write_str(tmpfs_mnt, mnt_txt, 0644);
+            uint32_t out_c = 99U;
+            CHECK(rec_storage_backup_selected_strict(byn, bk_dir, 0x07U, 1, tmpfs_mnt, 1,
+                                                     NULL, NULL, &out_c, err, sizeof(err)) < 0 &&
+                  access(bk_dir, F_OK) != 0,
+                  "P1-02: strict backup aborts on tmpfs mount without creating directory");
+
+            /* P1-02: strict backup fails closed if any selected source partition is missing */
+            CHECK(rec_storage_backup_selected_strict(byn, bk_dir,
+                                                     REC_BK_BIT_BOOT_B | REC_BK_BIT_SUPER, 1,
+                                                     mnt_p, 1, NULL, NULL, &out_c, err, sizeof(err)) < 0 &&
+                  access(bk_dir, F_OK) != 0,
+                  "P1-02: strict backup aborts before publish when a selected source is missing");
+
+            /* P1-02: strict backup succeeds atomically on real rw mount */
+            CHECK(rec_storage_backup_selected_strict(byn, bk_dir,
+                                                     0x07U | REC_BK_BIT_USERDATA, 1,
+                                                     mnt_p, 1, NULL, NULL, &out_c, err, sizeof(err)) == 0 &&
+                  out_c == 4U,
+                  "P1-02: strict backup atomically publishes verified 4-partition set");
+
+            /* P1-02: refusing to reuse existing backup dir */
+            char sentinel[1280];
+            snprintf(sentinel, sizeof(sentinel), "%s/sentinel.txt", bk_dir);
+            core_write_str(sentinel, "KEEP_ME", 0644);
+            CHECK(rec_storage_backup_selected_strict(byn, bk_dir, 0x07U, 1, mnt_p, 1,
+                                                     NULL, NULL, &out_c, err, sizeof(err)) < 0 &&
+                  access(sentinel, F_OK) == 0,
+                  "P1-02: refuses reusing existing backup directory and preserves contents");
+            (void)unlink(sentinel);
+
+            /* P0-01: self-overwrite conflict detection */
+            CHECK(rec_storage_check_restore_source_conflict("/data/media/0/RecoveryBackup/s1",
+                                                            byn, REC_BK_BIT_USERDATA, NULL,
+                                                            err, sizeof(err)) < 0 &&
+                  rec_storage_check_restore_source_conflict("/mnt/system/bk",
+                                                            byn, REC_BK_BIT_SUPER, NULL,
+                                                            err, sizeof(err)) < 0 &&
+                  rec_storage_check_restore_source_conflict(bk_dir, byn, REC_BK_BIT_USERDATA,
+                                                            mnt_p, err, sizeof(err)) < 0 &&
+                  rec_storage_check_restore_source_conflict("/mnt/otg/RecoveryBackup/s1",
+                                                            byn, REC_BK_BIT_USERDATA, NULL,
+                                                            err, sizeof(err)) == 0,
+                  "P0-01: blocks self-overwrite when backup resides on target userdata/super mount");
+
+            /* P0-01: prepare_hook failure aborts before touching target */
+            char clean_mnt[1100];
+            snprintf(clean_mnt, sizeof(clean_mnt), "%s/proc_mounts_clean", sub);
+            core_write_str(clean_mnt, "rootfs / rootfs rw 0 0\n", 0644);
+
+            uint8_t can4k[4096], rd4k[4096];
+            memset(can4k, 0xAAU, sizeof(can4k));
+            snprintf(p, sizeof(p), "%s/boot_b", byn); core_write_bytes(p, can4k, sizeof(can4k), 0644);
+
+            restore_hook_spy_t spy;
+            memset(&spy, 0, sizeof(spy));
+            spy.fail_prep = 1;
+            rec_restore_report_t rep;
+            CHECK(rec_storage_restore_selected_strict(bk_dir, byn, REC_BK_BIT_BOOT_B, 1,
+                                                      clean_mnt, test_restore_prep_spy,
+                                                      test_restore_post_spy, &spy,
+                                                      test_restore_prog_spy, &spy,
+                                                      &rep, err, sizeof(err)) < 0 &&
+                  rep.prep_failed == 1 && rep.succeeded_count == 0U && spy.saw_100 == 0,
+                  "P0-01: prepare_hook failure aborts restore cleanly with prep_failed=1");
+
+            /* P0-01: mounted /data in proc_mounts aborts userdata restore */
+            char busy_mnt[1100];
+            snprintf(busy_mnt, sizeof(busy_mnt), "%s/proc_mounts_busy", sub);
+            core_write_str(busy_mnt, "/dev/block/userdata /data f2fs rw 0 0\n", 0644);
+            memset(&spy, 0, sizeof(spy));
+            CHECK(rec_storage_restore_selected_strict(bk_dir, byn, REC_BK_BIT_USERDATA, 1,
+                                                      busy_mnt, test_restore_prep_spy,
+                                                      test_restore_post_spy, &spy,
+                                                      test_restore_prog_spy, &spy,
+                                                      &rep, err, sizeof(err)) < 0 &&
+                  rep.prep_failed == 1 && rep.succeeded_count == 0U,
+                  "P0-01: mounted /data aborts userdata restore before any write");
+
+            /* P0-01: flock exclusive lock on target aborts restore with busy error */
+            int lock_fd = open(p, O_RDWR | O_CLOEXEC);
+            CHECK(lock_fd >= 0 && flock(lock_fd, LOCK_EX | LOCK_NB) == 0, "P0-01: hold flock on boot_b");
+            memset(&spy, 0, sizeof(spy));
+            CHECK(rec_storage_restore_selected_strict(bk_dir, byn, REC_BK_BIT_BOOT_B, 1,
+                                                      clean_mnt, test_restore_prep_spy,
+                                                      test_restore_post_spy, &spy,
+                                                      test_restore_prog_spy, &spy,
+                                                      &rep, err, sizeof(err)) < 0 &&
+                  rep.prep_failed == 1 && rep.succeeded_count == 0U,
+                  "P0-01: busy flock-locked target aborts restore before any write");
+            if (lock_fd >= 0) { (void)flock(lock_fd, LOCK_UN); close(lock_fd); }
+
+            /* P1-01: pre-flight rejects undersized target BEFORE writing 1st partition! */
+            char ib_path[1240];
+            snprintf(ib_path, sizeof(ib_path), "%s/init_boot_b", byn);
+            core_write_bytes(ib_path, can4k, 1024U, 0644); /* 1 KiB < 64 KiB image! */
+            memset(&spy, 0, sizeof(spy));
+            CHECK(rec_storage_restore_selected_strict(bk_dir, byn, 0x07U, 1,
+                                                      clean_mnt, test_restore_prep_spy,
+                                                      test_restore_post_spy, &spy,
+                                                      test_restore_prog_spy, &spy,
+                                                      &rep, err, sizeof(err)) < 0 &&
+                  rep.succeeded_count == 0U && spy.saw_100 == 0,
+                  "P1-01: pre-flight rejects undersized 2nd target before writing 1st partition");
+            int cfd = open(p, O_RDONLY | O_CLOEXEC);
+            ssize_t cr = (cfd >= 0) ? read(cfd, rd4k, sizeof(rd4k)) : -1;
+            if (cfd >= 0) close(cfd);
+            CHECK(cr == 4096 && memcmp(rd4k, can4k, sizeof(can4k)) == 0,
+                  "P1-01: 1st partition boot_b remains 100% untouched after pre-flight reject");
+
+            /* Restore 64 KiB size on init_boot_b, then test real mid-write partial failure via RLIMIT_FSIZE */
+            core_write_bytes(ib_path, ib_img, 65536U, 0644);
+            fflush(NULL);
+            pid_t fpid = fork();
+            if (fpid == 0) {
+                (void)signal(SIGXFSZ, SIG_IGN);
+                struct rlimit rl;
+                rl.rlim_cur = 16384U;
+                rl.rlim_max = 16384U;
+                if (setrlimit(RLIMIT_FSIZE, &rl) != 0) _exit(2);
+                restore_hook_spy_t cspy;
+                memset(&cspy, 0, sizeof(cspy));
+                rec_restore_report_t crep;
+                char cerr[256] = {0};
+                int crc = rec_storage_restore_selected_strict(bk_dir, byn, 0x07U, 1,
+                                                              clean_mnt, test_restore_prep_spy,
+                                                              test_restore_post_spy, &cspy,
+                                                              test_restore_prog_spy, &cspy,
+                                                              &crep, cerr, sizeof(cerr));
+                int ok = (crc < 0 &&
+                          crep.succeeded_count == 1U &&
+                          crep.failed_count == 1U &&
+                          crep.unexecuted_count == 1U &&
+                          crep.succeeded_mask == REC_BK_BIT_BOOT_B &&
+                          crep.failed_mask == REC_BK_BIT_INIT_BOOT_B &&
+                          crep.unexecuted_mask == REC_BK_BIT_VENDOR_BOOT_B &&
+                          cspy.saw_100 == 0 &&
+                          cspy.post_calls == 1);
+                _exit(ok ? 0 : 10);
+            }
+            int fst_rc = 0;
+            CHECK(fpid > 0 && waitpid(fpid, &fst_rc, 0) == fpid &&
+                  WIFEXITED(fst_rc) && WEXITSTATUS(fst_rc) == 0,
+                  "P1-01: mid-write 2nd partition failure reports exact 1 ok / 1 fail / 1 unexecuted and NEVER 100%");
+
+            /* Clean full restore invokes prepare_hook + post_hook and reaches 100% ONLY on full success */
+            core_write_bytes(ib_path, ib_img, 65536U, 0644);
+            memset(&spy, 0, sizeof(spy));
+            CHECK(rec_storage_restore_selected_strict(bk_dir, byn, 0x07U, 1,
+                                                      clean_mnt, test_restore_prep_spy,
+                                                      test_restore_post_spy, &spy,
+                                                      test_restore_prog_spy, &spy,
+                                                      &rep, err, sizeof(err)) == 0 &&
+                  rep.succeeded_count == 3U && rep.failed_count == 0U && rep.unexecuted_count == 0U &&
+                  spy.prep_calls == 1 && spy.post_calls == 1 && spy.saw_100 == 1 &&
+                  spy.last_succeeded_mask == 0x07U && spy.last_failed_mask == 0U,
+                  "P0-01/P1-01: clean strict restore runs prep+post hooks and reports 3/3 100% only on full success");
+
+            /* P0-01 fault 4: post-restore super dm-linear remap failure MUST propagate error & NEVER report 100% */
+            memset(&spy, 0, sizeof(spy));
+            spy.fail_post = 1;
+            err[0] = '\0';
+            CHECK(rec_storage_restore_selected_strict(bk_dir, byn, REC_BK_BIT_BOOT_B, 1,
+                                                      clean_mnt, test_restore_prep_spy,
+                                                      test_restore_post_spy, &spy,
+                                                      test_restore_prog_spy, &spy,
+                                                      &rep, err, sizeof(err)) == -15 &&
+                  spy.post_calls == 1 && spy.saw_100 == 0 &&
+                  strstr(err, "remap failure") != NULL,
+                  "P0-01(4): post-restore dm-linear remap failure returns -15 and never claims 100%");
+
+            /* P0-01 faults 1..3 + sync failure: dm ctrl unavailable, DM_DEV_REMOVE EBUSY/EIO, deleted link w/ lingering kernel map */
+            {
+                char dmap[1240], ln_sys[1320], ln_ven[1320], ln_odm[1320];
+                snprintf(dmap, sizeof(dmap), "%s/dm_fault_map", sub);
+                snprintf(ln_sys, sizeof(ln_sys), "%s/system_b", dmap);
+                snprintf(ln_ven, sizeof(ln_ven), "%s/vendor_b", dmap);
+                snprintf(ln_odm, sizeof(ln_odm), "%s/odm_b", dmap);
+                (void)mkdir(dmap, 0755);
+                core_write_str(ln_sys, "lnk", 0644);
+                core_write_str(ln_ven, "lnk", 0644);
+
+                dm_fault_ctx_t dc;
+                memset(&dc, 0, sizeof(dc));
+                rec_lp_dm_ops_t dops = {
+                    dm_fault_open_ctrl, dm_fault_list, dm_fault_remove,
+                    dm_fault_status, dm_fault_close, &dc
+                };
+                uint32_t rm_cnt = 99U;
+
+                /* Fault 1: /dev/mapper/control unavailable -> returns -2, removed==0, symlinks NOT deleted! */
+                dc.fail_open = 1;
+                CHECK(rec_lp_teardown_dm_devices_with_ops(NULL, "/dev/mapper/control", dmap,
+                                                          NULL, NULL, &dops, &rm_cnt) == -2 &&
+                      rm_cnt == 0U && access(ln_sys, F_OK) == 0 && access(ln_ven, F_OK) == 0,
+                      "P0-01(1): unavailable dm control node fails closed (-2) without deleting symlinks");
+
+                /* Fault 2a: DM_DEV_REMOVE returns EBUSY on system_b and EIO on vendor_b -> fails closed, keeps links */
+                memset(&dc, 0, sizeof(dc));
+                dc.kernel_count = 3U;
+                snprintf(dc.kernel_names[0], 40U, "system_b"); dc.kernel_present[0] = 1; dc.fail_remove_errno[0] = EBUSY;
+                snprintf(dc.kernel_names[1], 40U, "vendor_b"); dc.kernel_present[1] = 1; dc.fail_remove_errno[1] = EIO;
+                snprintf(dc.kernel_names[2], 40U, "odm_b");    dc.kernel_present[2] = 1; dc.fail_remove_errno[2] = 0;
+                core_write_str(ln_odm, "lnk", 0644);
+                CHECK(rec_lp_teardown_dm_devices_with_ops(NULL, "/dev/mapper/control", dmap,
+                                                          NULL, NULL, &dops, &rm_cnt) == -4 &&
+                      rm_cnt == 1U &&
+                      access(ln_odm, F_OK) != 0 &&
+                      access(ln_sys, F_OK) == 0 &&
+                      access(ln_ven, F_OK) == 0,
+                      "P0-01(2): DM_DEV_REMOVE EBUSY/EIO fails closed (-4), keeps busy symlinks, counts only truly removed");
+
+                /* ENOENT (stale symlink with absent kernel mapping) succeeds and cleans stale symlink */
+                (void)unlink(ln_ven);
+                memset(&dc, 0, sizeof(dc));
+                CHECK(rec_lp_teardown_dm_devices_with_ops(NULL, "/dev/mapper/control", dmap,
+                                                          NULL, NULL, &dops, &rm_cnt) == 0 &&
+                      rm_cnt == 1U && access(ln_sys, F_OK) != 0,
+                      "P0-01(2b): ENOENT kernel absent is distinguished from error and cleans stale symlink");
+
+                /* Fault 3: mapper symlink already deleted & meta==NULL, but kernel mapping still exists! */
+                memset(&dc, 0, sizeof(dc));
+                dc.kernel_count = 1U;
+                snprintf(dc.kernel_names[0], 40U, "system_b");
+                dc.kernel_present[0] = 1;
+                dc.linger_after_remove[0] = 1; /* remove returns 0, yet DM_DEV_STATUS says still mapped! */
+                CHECK(rec_lp_teardown_dm_devices_with_ops(NULL, "/dev/mapper/control", dmap,
+                                                          NULL, NULL, &dops, &rm_cnt) == -6 &&
+                      rm_cnt == 0U && dc.remove_calls == 1 && dc.status_calls == 1,
+                      "P0-01(3a): deleted symlink with lingering kernel dm mapping detected via DM_LIST+STATUS (-6)");
+
+                /* Once kernel genuinely removes it, teardown succeeds and counts removed==1 */
+                dc.linger_after_remove[0] = 0;
+                CHECK(rec_lp_teardown_dm_devices_with_ops(NULL, "/dev/mapper/control", dmap,
+                                                          NULL, NULL, &dops, &rm_cnt) == 0 &&
+                      rm_cnt == 1U && dc.kernel_present[0] == 0,
+                      "P0-01(3b): deleted symlink with removable kernel mapping is discovered and removed");
+
+                /* rec_lp_sync_dm_linear propagates map failure instead of returning 0 */
+                rec_lp_metadata_t sm;
+                char ssup[1280];
+                snprintf(ssup, sizeof(ssup), "%s/dm_sync_sup.img", sub);
+                CHECK(rec_lp_init_empty_super_file(ssup, 4ULL * 1024ULL * 1024ULL, 65536U, 2U) == 0 &&
+                      rec_lp_parse_super(ssup, 1U, &sm, err, sizeof(err)) == 0 &&
+                      rec_lp_create_partition(&sm, "system_b", 65536ULL, err, sizeof(err)) == 0 &&
+                      rec_lp_sync_dm_linear(&sm, ssup, NULL, NULL, dmap, dm_failing_map_hook, NULL, &rm_cnt) < 0 &&
+                      rm_cnt == 0U,
+                      "P0-01(4b): rec_lp_sync_dm_linear returns negative error when mapping fails");
+                (void)unlink(ssup);
+                (void)rmdir(dmap);
+            }
+
+            /* P1-02 fallback regression: RENAME_NOREPLACE unsupported -> atomic mkdir(0700) + concurrent race */
+            {
+                char fb_stg[1240], fb_dst[1240], f1[1320], f2[1320], f3[1320];
+                snprintf(fb_stg, sizeof(fb_stg), "%s/p102_fb_stage", sub);
+                snprintf(fb_dst, sizeof(fb_dst), "%s/p102_fb_dst", sub);
+                (void)mkdir(fb_stg, 0755);
+                snprintf(f1, sizeof(f1), "%s/boot_b.img", fb_stg); core_write_str(f1, "BOOTDATA", 0644);
+                snprintf(f2, sizeof(f2), "%s/SHA256SUMS", fb_stg); core_write_str(f2, "0000  boot_b.img\n", 0644);
+                snprintf(f3, sizeof(f3), "%s/manifest.txt", fb_stg); core_write_str(f3, "format=uniohos-backup-v1\n", 0644);
+
+                /* (a) Pre-existing EMPTY dst_dir MUST NOT be replaced (inode preserved, rc == -2) */
+                CHECK(mkdir(fb_dst, 0700) == 0, "P1-02(fb): create pre-existing empty dst_dir");
+                struct stat st_before, st_after;
+                CHECK(lstat(fb_dst, &st_before) == 0 &&
+                      rec_storage_publish_dir_noreplace_ex(fb_stg, fb_dst, 1) == -2 &&
+                      lstat(fb_dst, &st_after) == 0 &&
+                      st_before.st_ino == st_after.st_ino &&
+                      access(f3, F_OK) == 0,
+                      "P1-02(fb): fallback NEVER replaces existing empty dst_dir (inode preserved, rc=-2)");
+                (void)rmdir(fb_dst);
+
+                /* (b) Clean publish via fallback moves payload, SHA256SUMS, and manifest.txt last, removes stage */
+                CHECK(rec_storage_publish_dir_noreplace_ex(fb_stg, fb_dst, 1) == 0 &&
+                      access(fb_stg, F_OK) != 0,
+                      "P1-02(fb): clean fallback publish succeeds and removes staging dir");
+                char d1[1320], d2[1320], d3[1320];
+                snprintf(d1, sizeof(d1), "%s/boot_b.img", fb_dst);
+                snprintf(d2, sizeof(d2), "%s/SHA256SUMS", fb_dst);
+                snprintf(d3, sizeof(d3), "%s/manifest.txt", fb_dst);
+                CHECK(access(d1, F_OK) == 0 && access(d2, F_OK) == 0 && access(d3, F_OK) == 0,
+                      "P1-02(fb): all staged files published into dst_dir");
+                (void)unlink(d1); (void)unlink(d2); (void)unlink(d3);
+                (void)rmdir(fb_dst);
+
+                /* (c) 2-thread concurrent fallback race: exactly 1 winner (0) and 1 loser (-2) every round */
+                int race_ok = 1;
+                for (int r = 0; r < 8; ++r) {
+                    pthread_barrier_t bar;
+                    if (pthread_barrier_init(&bar, NULL, 2U) != 0) { race_ok = 0; break; }
+                    pub_race_arg_t a0, a1;
+                    memset(&a0, 0, sizeof(a0));
+                    memset(&a1, 0, sizeof(a1));
+                    a0.bar = &bar; a1.bar = &bar;
+                    snprintf(a0.stage_dir, sizeof(a0.stage_dir), "%s/p102_r0_%d", sub, r);
+                    snprintf(a1.stage_dir, sizeof(a1.stage_dir), "%s/p102_r1_%d", sub, r);
+                    snprintf(a0.dst_dir, sizeof(a0.dst_dir), "%s/p102_rdst_%d", sub, r);
+                    snprintf(a1.dst_dir, sizeof(a1.dst_dir), "%s/p102_rdst_%d", sub, r);
+                    (void)mkdir(a0.stage_dir, 0755);
+                    (void)mkdir(a1.stage_dir, 0755);
+                    char sf[1360];
+                    snprintf(sf, sizeof(sf), "%s/boot_b.img", a0.stage_dir); core_write_str(sf, "WINNER0", 0644);
+                    snprintf(sf, sizeof(sf), "%s/manifest.txt", a0.stage_dir); core_write_str(sf, "from=0\n", 0644);
+                    snprintf(sf, sizeof(sf), "%s/boot_b.img", a1.stage_dir); core_write_str(sf, "WINNER1", 0644);
+                    snprintf(sf, sizeof(sf), "%s/manifest.txt", a1.stage_dir); core_write_str(sf, "from=1\n", 0644);
+
+                    pthread_t t0, t1;
+                    if (pthread_create(&t0, NULL, pub_race_worker, &a0) != 0 ||
+                        pthread_create(&t1, NULL, pub_race_worker, &a1) != 0) {
+                        race_ok = 0;
+                    } else {
+                        (void)pthread_join(t0, NULL);
+                        (void)pthread_join(t1, NULL);
+                        int wins = (a0.rc == 0 ? 1 : 0) + (a1.rc == 0 ? 1 : 0);
+                        int exists = (a0.rc == -2 ? 1 : 0) + (a1.rc == -2 ? 1 : 0);
+                        if (wins != 1 || exists != 1) race_ok = 0;
+                    }
+                    pthread_barrier_destroy(&bar);
+
+                    /* Clean up race round directories */
+                    const char *clean_dirs[3] = { a0.stage_dir, a1.stage_dir, a0.dst_dir };
+                    for (int ci = 0; ci < 3; ++ci) {
+                        snprintf(sf, sizeof(sf), "%s/boot_b.img", clean_dirs[ci]); (void)unlink(sf);
+                        snprintf(sf, sizeof(sf), "%s/manifest.txt", clean_dirs[ci]); (void)unlink(sf);
+                        (void)rmdir(clean_dirs[ci]);
+                    }
+                }
+                CHECK(race_ok == 1,
+                      "P1-02(fb): 2-thread concurrent fallback publish race guarantees exact 1 win / 1 EEXIST");
+            }
+
+            /* Clean up P0-01/P1-01/P1-02 scratch files */
+            snprintf(bk_dir2, sizeof(bk_dir2), "%s/boot_b.img", bk_dir); (void)unlink(bk_dir2);
+            snprintf(bk_dir2, sizeof(bk_dir2), "%s/init_boot_b.img", bk_dir); (void)unlink(bk_dir2);
+            snprintf(bk_dir2, sizeof(bk_dir2), "%s/vendor_boot_b.img", bk_dir); (void)unlink(bk_dir2);
+            snprintf(bk_dir2, sizeof(bk_dir2), "%s/userdata.img", bk_dir); (void)unlink(bk_dir2);
+            snprintf(bk_dir2, sizeof(bk_dir2), "%s/SHA256SUMS", bk_dir); (void)unlink(bk_dir2);
+            snprintf(bk_dir2, sizeof(bk_dir2), "%s/manifest.txt", bk_dir); (void)unlink(bk_dir2);
+            (void)rmdir(bk_dir);
+            snprintf(p, sizeof(p), "%s/boot_b", byn); (void)unlink(p);
+            snprintf(p, sizeof(p), "%s/init_boot_b", byn); (void)unlink(p);
+            snprintf(p, sizeof(p), "%s/vendor_boot_b", byn); (void)unlink(p);
+            snprintf(p, sizeof(p), "%s/userdata", byn); (void)unlink(p);
+            (void)unlink(tmpfs_mnt);
+            (void)unlink(clean_mnt);
+            (void)unlink(busy_mnt);
+            (void)unlink(mnt_p);
+            (void)rmdir(bk_parent);
+            (void)rmdir(byn);
+            (void)rmdir(sub);
+        }
+        free(ib_img);
+    }
+
+    /* === P1-04 & P1-06: BCAB peer health preservation, successful_boot=0, hw rollback, BCB clear verify === */
+    {
+        char misc_p[1280], sb_p[1280], sys_r[1280];
+        snprintf(misc_p, sizeof(misc_p), "%s/p104_misc.img", td);
+        snprintf(sb_p, sizeof(sb_p), "%s/p104_slot_bootable", td);
+        snprintf(sys_r, sizeof(sys_r), "%s/p104_sys", td);
+        uint8_t raw_misc[16384];
+        memset(raw_misc, 0, sizeof(raw_misc));
+        /* Build valid BCAB: active="_b", slot A: prio=10, tries=2, succ=1, verity=1;
+         * slot B: prio=15, tries=3, succ=1, verity=0 */
+        uint8_t *bcab = raw_misc + REC_BCAB_OFFSET;
+        memcpy(bcab, "_b", 2U);
+        put_le32_ut(bcab + 4U, 0x42414342U);
+        bcab[8] = 1U;
+        bcab[9] = 2U;
+        bcab[12] = (uint8_t)((1U << 7) | (2U << 4) | 10U);
+        bcab[13] = 1U;
+        bcab[14] = (uint8_t)((1U << 7) | (3U << 4) | 15U);
+        bcab[15] = 0U;
+        put_le32_ut(bcab + 28U, rec_crc32_ieee(bcab, 28U));
+        core_write_bytes(misc_p, raw_misc, sizeof(raw_misc), 0644);
+        core_write_str(sb_p, "", 0644);
+
+        CHECK(rec_boot_ctrl_switch_slot(misc_p, "_a", 42U, err, sizeof(err)) == 0,
+              "P1-04: rec_boot_ctrl_switch_slot to _a succeeds");
+        uint8_t got_bcab[32] = {0};
+        int mfd = open(misc_p, O_RDONLY | O_CLOEXEC);
+        ssize_t mr = (mfd >= 0) ? pread(mfd, got_bcab, sizeof(got_bcab), (off_t)REC_BCAB_OFFSET) : -1;
+        if (mfd >= 0) close(mfd);
+        uint8_t a_prio = (uint8_t)(got_bcab[12] & 0x0FU);
+        uint8_t a_tries = (uint8_t)((got_bcab[12] >> 4) & 0x07U);
+        uint8_t a_succ = (uint8_t)((got_bcab[12] >> 7) & 0x01U);
+        uint8_t a_ver = got_bcab[13];
+        uint8_t b_prio = (uint8_t)(got_bcab[14] & 0x0FU);
+        uint8_t b_tries = (uint8_t)((got_bcab[14] >> 4) & 0x07U);
+        uint8_t b_succ = (uint8_t)((got_bcab[14] >> 7) & 0x01U);
+        uint8_t b_ver = got_bcab[15];
+        CHECK(mr == 32 &&
+              a_prio == 15U && a_tries == 7U && a_succ == 0U && a_ver == 0U &&
+              b_prio == 14U && b_tries == 3U && b_succ == 1U && b_ver == 0U,
+              "P1-04: target slot marked pending (successful_boot=0, tries=7) while peer health preserved");
+
+        /* HW switch fails & rolls back misc + slot_bootable when UFS bootlu_sel is missing! */
+        (void)mkdir(sys_r, 0755);
+        uint8_t pre_hw[32];
+        memcpy(pre_hw, got_bcab, sizeof(pre_hw));
+        CHECK(rec_boot_ctrl_switch_slot_hw(misc_p, sb_p, sys_r, "_b", 43U, err, sizeof(err)) == -12 &&
+              strstr(err, "rollback verified") != NULL,
+              "P1-04: hw slot switch fails when no UFS bootlu_sel node exists with verified rollback");
+        mfd = open(misc_p, O_RDONLY | O_CLOEXEC);
+        mr = (mfd >= 0) ? pread(mfd, got_bcab, sizeof(got_bcab), (off_t)REC_BCAB_OFFSET) : -1;
+        if (mfd >= 0) close(mfd);
+        struct stat sbst;
+        CHECK(mr == 32 && memcmp(got_bcab, pre_hw, sizeof(pre_hw)) == 0 &&
+              stat(sb_p, &sbst) == 0 && sbst.st_size == 0,
+              "P1-04: failed hw slot switch restores both misc BCAB and original slot_bootable bytes");
+
+        /* P1-04 R2: hardware half-success rollback (misc + slot_bootable + bootlu[0] mutated, bootlu[1] fails!) */
+        {
+            char d1[1320], d2[1320], d3[1320], d4[1320], d5[1320], blu0[1400], blu1[1400];
+            snprintf(d1, sizeof(d1), "%s/devices", sys_r); (void)mkdir(d1, 0755);
+            snprintf(d2, sizeof(d2), "%s/platform", d1); (void)mkdir(d2, 0755);
+            snprintf(d3, sizeof(d3), "%s/soc", d2); (void)mkdir(d3, 0755);
+            snprintf(d4, sizeof(d4), "%s/e1a40000.dwc_ufs", d3); (void)mkdir(d4, 0755);
+            snprintf(d5, sizeof(d5), "%s/xring-ufs", d4); (void)mkdir(d5, 0755);
+            snprintf(blu0, sizeof(blu0), "%s/bootlu_sel", d5);
+            snprintf(blu1, sizeof(blu1), "%s/bootlu_sel", d4);
+
+            core_write_str(sb_p, "0 1", 0644);
+            core_write_str(blu0, "1\n", 0644);
+            core_write_str(blu1, "1\n", 0444); /* 2nd UFS node read-only -> half-success! */
+
+            int hrc = rec_boot_ctrl_switch_slot_hw(misc_p, sb_p, sys_r, "_b", 44U, err, sizeof(err));
+            char sb_got[32] = {0}, blu0_got[32] = {0};
+            int sfd2 = open(sb_p, O_RDONLY | O_CLOEXEC);
+            ssize_t sr2 = (sfd2 >= 0) ? read(sfd2, sb_got, sizeof(sb_got) - 1U) : -1;
+            if (sfd2 >= 0) close(sfd2);
+            int bfd0 = open(blu0, O_RDONLY | O_CLOEXEC);
+            ssize_t br0 = (bfd0 >= 0) ? read(bfd0, blu0_got, sizeof(blu0_got) - 1U) : -1;
+            if (bfd0 >= 0) close(bfd0);
+            mfd = open(misc_p, O_RDONLY | O_CLOEXEC);
+            mr = (mfd >= 0) ? pread(mfd, got_bcab, sizeof(got_bcab), (off_t)REC_BCAB_OFFSET) : -1;
+            if (mfd >= 0) close(mfd);
+
+            CHECK(hrc == -12 && strstr(err, "rollback verified") != NULL &&
+                  mr == 32 && memcmp(got_bcab, pre_hw, sizeof(pre_hw)) == 0 &&
+                  sr2 == 3 && strcmp(sb_got, "0 1") == 0 &&
+                  br0 > 0 && blu0_got[0] == '1',
+                  "P1-04: hw half-success restores misc, slot_bootable, and already-written bootlu_sel[0]");
+
+            /* Unconfirmed hardware rollback: step 3 chmods bootlu_sel[0] to 0444 so restore fails! */
+            hw_step_fault_t hf = { 3, blu0, 0444, 0 };
+            int urc = rec_boot_ctrl_switch_slot_hw_ex(misc_p, sb_p, sys_r, "_b", 45U,
+                                                      p104_hw_step_fault_cb, &hf,
+                                                      err, sizeof(err));
+            CHECK(urc == -14 && hf.fired == 1 &&
+                  strstr(err, "state uncertain") != NULL &&
+                  strstr(err, "rollback unconfirmed") != NULL &&
+                  strstr(err, "rolled back") == NULL &&
+                  strstr(err, "rollback verified") == NULL,
+                  "P1-04: failed bootlu_sel rollback reports state uncertain and NEVER claims rolled back");
+            (void)chmod(blu0, 0644);
+            core_write_str(blu0, "1\n", 0644);
+
+            /* Unconfirmed misc rollback: step 1 chmods misc_p to 0444 while sb_p is 0444! */
+            (void)chmod(sb_p, 0444);
+            hw_step_fault_t hf2 = { 1, misc_p, 0444, 0 };
+            int urc2 = rec_boot_ctrl_switch_slot_hw_ex(misc_p, sb_p, sys_r, "_b", 46U,
+                                                       p104_hw_step_fault_cb, &hf2,
+                                                       err, sizeof(err));
+            CHECK(urc2 == -14 && hf2.fired == 1 &&
+                  strstr(err, "state uncertain") != NULL &&
+                  strstr(err, "rollback unconfirmed") != NULL &&
+                  strstr(err, "rolled back") == NULL &&
+                  strstr(err, "rollback verified") == NULL,
+                  "P1-04: failed misc rollback reports state uncertain and NEVER claims rolled back");
+            (void)chmod(misc_p, 0644);
+            (void)chmod(sb_p, 0644);
+            (void)chmod(blu1, 0644);
+            (void)unlink(blu0);
+            (void)unlink(blu1);
+            (void)rmdir(d5);
+            (void)rmdir(d4);
+            (void)rmdir(d3);
+            (void)rmdir(d2);
+            (void)rmdir(d1);
+        }
+
+        /* P1-06: BCB clear fails on read-only misc and verifies 2048B zero readback on writable misc */
+        CHECK(rec_bcb_write(misc_p, "boot-updater", "recovery\n--user_wipe_data\n") == 0,
+              "P1-06: write wipe BCB");
+        CHECK(chmod(misc_p, 0444) == 0 && rec_bcb_clear(misc_p) < 0,
+              "P1-06: rec_bcb_clear returns error on read-only misc");
+        CHECK(chmod(misc_p, 0644) == 0 && rec_bcb_clear(misc_p) == 0,
+              "P1-06: rec_bcb_clear succeeds with fsync+readback on writable misc");
+        rec_bcb_msg_t bcb_chk;
+        CHECK(rec_bcb_read(misc_p, &bcb_chk) == 0 && bcb_chk.command[0] == '\0' && bcb_chk.recovery[0] == '\0',
+              "P1-06: cleared BCB reads back all zero");
+
+        (void)unlink(misc_p);
+        (void)unlink(sb_p);
+        (void)rmdir(sys_r);
+    }
+
+    /* === P1-07: Unknown battery blocks fastbootd writes & live refresh callback + UI no fake 86%/31C === */
+    {
+        char sup_p[1280], resp[FB_RESP_CAP];
+        snprintf(sup_p, sizeof(sup_p), "%s/p107_super.img", td);
+        CHECK(rec_lp_init_empty_super_file(sup_p, 8ULL * 1024ULL * 1024ULL, 65536U, 2U) == 0,
+              "P1-07: init super for fastbootd unknown-battery gate");
+        rec_fastbootd_ctx_t fb;
+        CHECK(rec_fastbootd_init(&fb, 8192U, "/nonexistent", "/nonexistent", sup_p) == 0 &&
+              fb.battery_valid == 0,
+              "P1-07: fastbootd starts with battery_valid==0 (no fake battery)");
+        CHECK(rec_fastbootd_handle_cmd(&fb, "getvar:battery-soc-ok", resp) == 0 &&
+              strcmp(resp, "OKAYno") == 0,
+              "P1-07: getvar:battery-soc-ok reports OKAYno when battery telemetry unknown");
+        CHECK(rec_fastbootd_handle_cmd(&fb, "create-logical-partition:vendor_b:65536", resp) == -6 &&
+              strstr(resp, "unknown") != NULL,
+              "P1-07: unknown battery blocks create-logical-partition fail-closed");
+
+        fb_batt_spy_t bspy = { 1, 80, 0 };
+        fb.battery_refresh_cb = test_fb_batt_refresh_cb;
+        fb.battery_refresh_ctx = &bspy;
+        CHECK(rec_fastbootd_handle_cmd(&fb, "getvar:battery-soc-ok", resp) == 0 &&
+              strcmp(resp, "OKAYyes") == 0 && bspy.calls >= 1 &&
+              rec_fastbootd_handle_cmd(&fb, "create-logical-partition:vendor_b:65536", resp) == 0,
+              "P1-07: live battery_refresh_cb 80% permits create-logical-partition");
+
+        /* Live drop to unknown telemetry MUST immediately block resize & delete! */
+        bspy.valid = 0;
+        bspy.pct = 0;
+        CHECK(rec_fastbootd_handle_cmd(&fb, "getvar:battery-soc-ok", resp) == 0 &&
+              strcmp(resp, "OKAYno") == 0 &&
+              rec_fastbootd_handle_cmd(&fb, "resize-logical-partition:vendor_b:131072", resp) == -6 &&
+              rec_fastbootd_handle_cmd(&fb, "delete-logical-partition:vendor_b", resp) == -6,
+              "P1-07: live telemetry loss immediately blocks resize/delete fail-closed");
+
+        /* Live drop to 12% MUST also block */
+        bspy.valid = 1;
+        bspy.pct = 12;
+        CHECK(rec_fastbootd_handle_cmd(&fb, "delete-logical-partition:vendor_b", resp) == -6,
+              "P1-07: live drop to 12% blocks delete-logical-partition fail-closed");
+        rec_fastbootd_free(&fb);
+        (void)unlink(sup_p);
+
+        /* UI starts with unknown telemetry (zero fake 86%/31C/B) & blocks internal userdata restore */
+        rec_pin_state_t pin;
+        memset(&pin, 0, sizeof(pin));
+        rec_ui_ctx_t ui;
+        memset(&ui, 0, sizeof(ui));
+        CHECK(rec_ui_init(&ui, NULL, REC_THEME_OLED_DARK, &pin, dummy_present_cb, NULL, NULL) == 0 &&
+              ui.telemetry.battery_valid == 0 &&
+              ui.telemetry.temp_valid == 0 &&
+              ui.telemetry.battery_pct == 0 &&
+              strcmp(ui.telemetry.running_slot, "UNKNOWN") == 0,
+              "P1-07/P1-05: rec_ui_init never fabricates 86%/31C/slot B");
+
+        rec_backup_set_entry_t bset;
+        memset(&bset, 0, sizeof(bset));
+        snprintf(bset.dir_path, sizeof(bset.dir_path), "/data/media/0/RecoveryBackup/set1");
+        snprintf(bset.display_name, sizeof(bset.display_name), "set1");
+        bset.avail_part_mask = REC_BK_BIT_BOOT_B | REC_BK_BIT_USERDATA;
+        bset.part_count = 2U;
+        bset.has_sha256sums = 1;
+        bset.from_otg = 0;
+        rec_ui_set_backup_sets(&ui, &bset, 1U);
+        ui.selected_backup_set_idx = 0U;
+        ui.pending_task_kind = REC_TASK_RESTORE;
+        ui.restore_part_mask = REC_BK_BIT_BOOT_B | REC_BK_BIT_USERDATA;
+        rec_ui_show_view(&ui, REC_VIEW_TASK_CONFIRM);
+        rec_ui_tick(&ui, 32U);
+        /* Bottom sheet y = 1920; Start button at (704..1320, 900..1064) inside sh -> screen (1048, 2902) */
+        rec_ui_set_pointer(&ui, 1048, 2902, 1);
+        rec_ui_tick(&ui, 32U);
+        rec_ui_set_pointer(&ui, 1048, 2902, 0);
+        rec_ui_tick(&ui, 32U);
+        CHECK(rec_ui_pop_action(&ui) == REC_ACT_NONE,
+              "P0-01: UI confirm sheet blocks executing internal userdata restore");
+        /* Without USERDATA bit, clicking Start dispatches REC_ACT_EXECUTE_CONFIRMED_TASK */
+        ui.restore_part_mask = REC_BK_BIT_BOOT_B;
+        rec_ui_show_view(&ui, REC_VIEW_TASK_CONFIRM);
+        rec_ui_tick(&ui, 32U);
+        rec_ui_set_pointer(&ui, 1048, 2902, 1);
+        rec_ui_tick(&ui, 32U);
+        rec_ui_set_pointer(&ui, 1048, 2902, 0);
+        rec_ui_tick(&ui, 32U);
+        CHECK(rec_ui_pop_action(&ui) == REC_ACT_EXECUTE_CONFIRMED_TASK,
+              "P0-01: UI confirm sheet allows safe non-userdata restore from internal backup");
+        rec_ui_destroy(&ui);
+    }
+}
+
+static double wcag_chan_lin(uint32_t c8) {
+    double v = (double)c8 / 255.0;
+    return (v <= 0.04045) ? (v / 12.92) : pow((v + 0.055) / 1.055, 2.4);
+}
+
+static double wcag_rel_lum(uint32_t rgb24) {
+    double r = wcag_chan_lin((rgb24 >> 16) & 0xFFU);
+    double g = wcag_chan_lin((rgb24 >> 8) & 0xFFU);
+    double b = wcag_chan_lin(rgb24 & 0xFFU);
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+}
+
+static double wcag_contrast(uint32_t fg, uint32_t bg) {
+    double l1 = wcag_rel_lum(fg);
+    double l2 = wcag_rel_lum(bg);
+    if (l1 < l2) {
+        double tmp = l1;
+        l1 = l2;
+        l2 = tmp;
+    }
+    return (l1 + 0.05) / (l2 + 0.05);
+}
+
+static int check_wcag_aa(uint32_t fg, uint32_t bg, const char *label) {
+    double r = wcag_contrast(fg, bg);
+    if (r < 4.5) {
+        fprintf(stderr, "WCAG FAIL %s fg=#%06X bg=#%06X ratio=%.2f:1 (< 4.5:1)\n",
+                label, fg & 0xFFFFFFU, bg & 0xFFFFFFU, r);
+        return 0;
+    }
+    return 1;
+}
+
+static void test_paeonia_sdf_preinit(void) {
+    /* Must run BEFORE any rec_intro_render_frame* call to verify standalone lazy init. */
+    const uint8_t *p_null = rec_intro_get_icon_sdf_planes(NULL, NULL, NULL, NULL, NULL, NULL, NULL);
+    CHECK(p_null != NULL, "rec_intro_get_icon_sdf_planes handles all-NULL out pointers before first render");
+
+    int w = 0, h = 0;
+    float spread = 0.0f, x0 = 0.0f, y0 = 0.0f, x1 = 0.0f, y1 = 0.0f;
+    const uint8_t *planes = rec_intro_get_icon_sdf_planes(&w, &h, &spread, &x0, &y0, &x1, &y1);
+    int dims_ok = (planes != NULL && planes == p_null &&
+                   w > 0 && h > 0 && w <= 1024 && h <= 1024 &&
+                   spread > 0.0f && x1 > x0 && y1 > y0);
+    int ch_ok = 0;
+    if (dims_ok) {
+        size_t ch_sz = (size_t)w * (size_t)h;
+        ch_ok = 1;
+        for (size_t c = 0U; c < 3U; ++c) {
+            const uint8_t *ch = planes + c * ch_sz;
+            int has_lo = 0, has_hi = 0;
+            for (size_t i = 0U; i < ch_sz; ++i) {
+                if (ch[i] < 128U) has_lo = 1;
+                if (ch[i] > 128U) has_hi = 1;
+                if (has_lo && has_hi) break;
+            }
+            if (!has_lo || !has_hi) ch_ok = 0;
+        }
+    }
+    CHECK(dims_ok == 1 && ch_ok == 1,
+          "rec_intro_get_icon_sdf_planes returns valid 3-channel SDF planes pre-render");
+}
+
+typedef struct {
+    rec_intro_pool_t *pool;
+    uint32_t *fb;
+    const uint32_t *home_ref;
+    int ok;
+} sdf_race_ctx_t;
+
+static void *sdf_getter_worker(void *arg) {
+    sdf_race_ctx_t *ctx = (sdf_race_ctx_t *)arg;
+    for (int i = 0; i < 64; ++i) {
+        int w = 0, h = 0;
+        float sp = 0.0f, x0 = 0.0f, y0 = 0.0f, x1 = 0.0f, y1 = 0.0f;
+        const uint8_t *p = rec_intro_get_icon_sdf_planes(&w, &h, &sp, &x0, &y0, &x1, &y1);
+        if (!p || w <= 0 || h <= 0 || sp <= 0.0f || x1 <= x0 || y1 <= y0) {
+            ctx->ok = 0;
+            return NULL;
+        }
+        size_t total = (size_t)w * (size_t)h * 3U;
+        volatile uint8_t s0 = p[0];
+        volatile uint8_t sm = p[total / 2U];
+        volatile uint8_t se = p[total - 1U];
+        (void)s0; (void)sm; (void)se;
+    }
+    ctx->ok = 1;
+    return NULL;
+}
+
+static void *sdf_render_worker(void *arg) {
+    sdf_race_ctx_t *ctx = (sdf_race_ctx_t *)arg;
+    int32_t dy0 = 0, dy1 = -1;
+    const uint32_t times[3] = { 1000U, 1280U, 3000U };
+    for (int i = 0; i < 3; ++i) {
+        rec_intro_render_frame_mt(ctx->pool, ctx->fb, ctx->home_ref, times[i],
+                                  0, 3199, &dy0, &dy1);
+        if (dy1 < dy0) {
+            ctx->ok = 0;
+            return NULL;
+        }
+    }
+    ctx->ok = 1;
+    return NULL;
+}
+
+typedef struct {
+    uint32_t last_cmd;
+    char last_payload[256];
+    size_t last_len;
+    int calls;
+} hdc_capture_ctx_t;
+
+static int capture_hdc_tx(const rec_hdc_pkt_hdr_t *hdr,
+                          const uint8_t *payload, size_t payload_len,
+                          void *user_ctx) {
+    hdc_capture_ctx_t *cap = (hdc_capture_ctx_t *)user_ctx;
+    if (!cap || !hdr) return -1;
+    cap->calls++;
+    cap->last_cmd = hdr->command;
+    size_t n = payload_len < (sizeof(cap->last_payload) - 1U)
+               ? payload_len : (sizeof(cap->last_payload) - 1U);
+    if (n > 0U && payload) memcpy(cap->last_payload, payload, n);
+    cap->last_payload[n] = '\0';
+    cap->last_len = n;
+    return 0;
+}
+
+static void test_paeonia_rebrand_and_wcag(const char *td) {
+    /* 1. TSan concurrent stress: rec_intro_get_icon_sdf_planes() alongside render_frame_mt() */
+    const size_t n_px = (size_t)1440U * (size_t)3200U;
+    uint32_t *home_ref = (uint32_t *)calloc(n_px, sizeof(uint32_t));
+    uint32_t *fb = (uint32_t *)calloc(n_px, sizeof(uint32_t));
+    rec_intro_pool_t *pool = rec_intro_pool_create(2U);
+    CHECK(home_ref && fb && pool, "allocate buffers for concurrent SDF getter TSan check");
+    if (home_ref && fb && pool) {
+        sdf_race_ctx_t c_get = { pool, fb, home_ref, 0 };
+        sdf_race_ctx_t c_ren = { pool, fb, home_ref, 0 };
+        pthread_t t1, t2;
+        int rc1 = pthread_create(&t1, NULL, sdf_getter_worker, &c_get);
+        int rc2 = pthread_create(&t2, NULL, sdf_render_worker, &c_ren);
+        if (rc1 == 0) (void)pthread_join(t1, NULL);
+        if (rc2 == 0) (void)pthread_join(t2, NULL);
+        CHECK(rc1 == 0 && rc2 == 0 && c_get.ok == 1 && c_ren.ok == 1,
+              "rec_intro_get_icon_sdf_planes() concurrent with render_frame_mt() race-free");
+    }
+    rec_intro_pool_destroy(pool);
+    free(fb);
+    free(home_ref);
+
+    /* 2. Brand copy & banner regressions */
+    rec_terminal_t term;
+    rec_term_init(&term, td);
+    char prompt_buf[384];
+    rec_term_format_prompt_line(&term, prompt_buf, sizeof(prompt_buf));
+    CHECK(strstr(term.out_buf, "PaeoniaOS Recovery Shell") != NULL &&
+          strstr(prompt_buf, "root@paeoniaos:") != NULL,
+          "terminal banner & prompt match PaeoniaOS Recovery branding");
+    /* P2-1 regression: long command clamp in rec_term_execute stays memory-safe under ASan */
+    char long_cmd[250];
+    memcpy(long_cmd, "echo ", 5U);
+    memset(long_cmd + 5U, 'a', 240U);
+    long_cmd[245] = '\0';
+    CHECK(rec_term_execute(&term, long_cmd) == 0 && rec_term_wait_done(&term, 3000U) == 0,
+          "P2-1: long command execute with clamped prompt_line completes cleanly");
+    rec_term_destroy(&term);
+
+    char sl_p[1280];
+    snprintf(sl_p, sizeof(sl_p), "%s/paeonia_hdc.bin", td);
+    hdc_capture_ctx_t hcap;
+    memset(&hcap, 0, sizeof(hcap));
+    rec_hdc_sideload_t sl;
+    if (rec_hdc_sideload_init(&sl, sl_p, 1, capture_hdc_tx, &hcap) == 0) {
+        rec_hdc_pkt_hdr_t cnxn;
+        memset(&cnxn, 0, sizeof(cnxn));
+        cnxn.command = HDC_WIRE_CMD_CNXN;
+        cnxn.magic = cnxn.command ^ 0xFFFFFFFFU;
+        cnxn.data_length = 0U;
+        CHECK(rec_hdc_sideload_feed_packet(&sl, &cnxn, NULL, 0U) == 0 &&
+              hcap.calls == 1 && strstr(hcap.last_payload, "hdcd=paeoniaos") != NULL,
+              "HDC sideload CNXN handshake advertises hdcd=paeoniaos");
+        rec_hdc_sideload_close(&sl);
+    } else {
+        CHECK(0, "HDC sideload init for handshake banner test");
+    }
+    (void)unlink(sl_p);
+
+    rec_sanitize_stats_t sstats;
+    memset(&sstats, 0, sizeof(sstats));
+    char sum_buf[1024];
+    CHECK(rec_log_format_sanitize_summary(&sstats, sum_buf, sizeof(sum_buf)) > 0 &&
+          strstr(sum_buf, "PaeoniaOS Local Sanitization Summary") != NULL &&
+          strstr(sum_buf, "engine=paeoniaos-c-sanitizer-v1") != NULL,
+          "log export sanitization summary carries PaeoniaOS header & engine tag");
+
+    /* Verify rec_storage_box passes BOTH PAEONIA_RECOVERY=23 and UNIOHOS_RECOVERY=23 */
+    {
+        static const char kEnvScript[] =
+            "#!/bin/sh\nprintf '%s|%s\\n' \"$PAEONIA_RECOVERY\" \"$UNIOHOS_RECOVERY\" > \"$0.env\"\n";
+        size_t slen = strlen(kEnvScript);
+        const core_zip_item_t env_items[] = {
+            { (const uint8_t *)"uniohos-module/", 15U, 0U, 0U, 0x0314U, 0x41ED0000U, 0U, NULL, 0U, 0U },
+            { (const uint8_t *)"uniohos-module/install.sh", 25U, 0U, 0U, 0x0314U, 0x81ED0000U,
+              rec_crc32_ieee((const uint8_t *)kEnvScript, slen),
+              (const uint8_t *)kEnvScript, (uint32_t)slen, (uint32_t)slen },
+        };
+        char zroot[1152], zfile[1280], stage[1280], envf[1320], st_msg[256];
+        snprintf(zroot, sizeof(zroot), "%s/paeonia_env_zip", td);
+        (void)mkdir(zroot, 0755);
+        snprintf(zfile, sizeof(zfile), "%s/env.zip", zroot);
+        snprintf(stage, sizeof(stage), "%s/stage", zroot);
+        snprintf(envf, sizeof(envf), "%s/uniohos-module/install.sh.env", stage);
+        int env_ok = 0;
+        if (core_write_std_zip(zfile, env_items, 2U, NULL, NULL) == 0 &&
+            rec_storage_install_zip_package(zfile, NULL, 0, NULL, stage, st_msg, sizeof(st_msg)) == 0) {
+            int efd = open(envf, O_RDONLY | O_CLOEXEC);
+            if (efd >= 0) {
+                char ebuf[32] = {0};
+                ssize_t nr = read(efd, ebuf, sizeof(ebuf) - 1U);
+                close(efd);
+                if (nr == 6 && strcmp(ebuf, "23|23\n") == 0) env_ok = 1;
+            }
+        }
+        CHECK(env_ok == 1, "module install.sh receives both PAEONIA_RECOVERY=23 and UNIOHOS_RECOVERY=23");
+        (void)unlink(envf);
+        char sf[1320];
+        snprintf(sf, sizeof(sf), "%s/uniohos-module/install.sh", stage);
+        (void)unlink(sf);
+        snprintf(sf, sizeof(sf), "%s/uniohos-module", stage);
+        (void)rmdir(sf);
+        (void)rmdir(stage);
+        (void)unlink(zfile);
+        (void)rmdir(zroot);
+    }
+
+    /* 3. Automated WCAG 2.1 AA (>= 4.5:1) contrast regression gate */
+    rec_ui_palette_tokens_t dp, lp;
+    rec_ui_get_palette_tokens(REC_THEME_OLED_DARK, &dp);
+    rec_ui_get_palette_tokens(REC_THEME_HMOS_LIGHT, &lp);
+
+    int dark_ok = 1;
+    dark_ok &= (dp.accent == 0x00D62846U && dp.accent_grad == 0x00AD1D38U && dp.danger_btn == 0x00B83412U);
+    dark_ok &= check_wcag_aa(dp.text_main, dp.bg, "dark text_main/bg");
+    dark_ok &= check_wcag_aa(dp.text_main, dp.sheet_bg, "dark text_main/sheet_bg");
+    dark_ok &= check_wcag_aa(dp.text_main, dp.card, "dark text_main/card");
+    dark_ok &= check_wcag_aa(dp.text_main, dp.card_inner, "dark text_main/card_inner");
+    dark_ok &= check_wcag_aa(dp.text_sub, dp.bg, "dark text_sub/bg");
+    dark_ok &= check_wcag_aa(dp.text_sub, dp.sheet_bg, "dark text_sub/sheet_bg");
+    dark_ok &= check_wcag_aa(dp.text_sub, dp.card, "dark text_sub/card");
+    dark_ok &= check_wcag_aa(dp.text_sub, dp.card_inner, "dark text_sub/card_inner");
+    dark_ok &= check_wcag_aa(dp.accent_text, dp.bg, "dark accent_text/bg");
+    dark_ok &= check_wcag_aa(dp.accent_text, dp.card, "dark accent_text/card");
+    dark_ok &= check_wcag_aa(dp.accent_text, dp.accent_soft, "dark accent_text/accent_soft");
+    dark_ok &= check_wcag_aa(dp.danger, dp.bg, "dark danger/bg");
+    dark_ok &= check_wcag_aa(dp.danger, dp.card, "dark danger/card");
+    dark_ok &= check_wcag_aa(dp.danger, dp.danger_soft, "dark danger/danger_soft");
+    dark_ok &= check_wcag_aa(dp.ok, dp.bg, "dark ok/bg");
+    dark_ok &= check_wcag_aa(dp.ok, dp.card, "dark ok/card");
+    dark_ok &= check_wcag_aa(dp.ok, dp.ok_soft, "dark ok/ok_soft");
+    dark_ok &= check_wcag_aa(0xFFFFFFU, dp.danger_btn, "dark white/danger_btn");
+    dark_ok &= check_wcag_aa(0xFFFFFFU, dp.accent, "dark white/accent");
+    dark_ok &= check_wcag_aa(0xFFFFFFU, dp.accent_grad, "dark white/accent_grad");
+    CHECK(dark_ok == 1, "WCAG 2.1 AA (>= 4.5:1) holds for all OLED dark palette & Tile 0/danger_btn tokens");
+
+    int light_ok = 1;
+    light_ok &= (lp.accent == 0x00D62846U && lp.accent_grad == 0x00AD1D38U &&
+                 lp.danger == 0x00B83412U && lp.danger_btn == 0x00B83412U);
+    light_ok &= check_wcag_aa(lp.text_main, lp.bg, "light text_main/bg");
+    light_ok &= check_wcag_aa(lp.text_main, lp.sheet_bg, "light text_main/sheet_bg");
+    light_ok &= check_wcag_aa(lp.text_main, lp.card, "light text_main/card");
+    light_ok &= check_wcag_aa(lp.text_main, lp.card_inner, "light text_main/card_inner");
+    light_ok &= check_wcag_aa(lp.text_sub, lp.bg, "light text_sub/bg");
+    light_ok &= check_wcag_aa(lp.text_sub, lp.sheet_bg, "light text_sub/sheet_bg");
+    light_ok &= check_wcag_aa(lp.text_sub, lp.card, "light text_sub/card");
+    light_ok &= check_wcag_aa(lp.text_sub, lp.card_inner, "light text_sub/card_inner");
+    light_ok &= check_wcag_aa(lp.accent_text, lp.bg, "light accent_text/bg");
+    light_ok &= check_wcag_aa(lp.accent_text, lp.card, "light accent_text/card");
+    light_ok &= check_wcag_aa(lp.accent_text, lp.accent_soft, "light accent_text/accent_soft");
+    light_ok &= check_wcag_aa(lp.danger, lp.bg, "light danger/bg");
+    light_ok &= check_wcag_aa(lp.danger, lp.card, "light danger/card");
+    light_ok &= check_wcag_aa(lp.danger, lp.danger_soft, "light danger/danger_soft");
+    light_ok &= check_wcag_aa(lp.ok, lp.bg, "light ok/bg");
+    light_ok &= check_wcag_aa(lp.ok, lp.card, "light ok/card");
+    light_ok &= check_wcag_aa(lp.ok, lp.ok_soft, "light ok/ok_soft");
+    light_ok &= check_wcag_aa(0xFFFFFFU, lp.danger_btn, "light white/danger_btn");
+    light_ok &= check_wcag_aa(0xFFFFFFU, lp.accent, "light white/accent");
+    light_ok &= check_wcag_aa(0xFFFFFFU, lp.accent_grad, "light white/accent_grad");
+    CHECK(light_ok == 1, "WCAG 2.1 AA (>= 4.5:1) holds for all Porcelain light palette & danger/Tile 0 tokens");
+
+    int chg_ok = 1;
+    chg_ok &= check_wcag_aa(0xFBF8F9U, 0x000000U, "charger pct/black");
+    chg_ok &= check_wcag_aa(0xEDE6EAU, 0x000000U, "charger status/black");
+    chg_ok &= check_wcag_aa(0xA89CA1U, 0x000000U, "charger telemetry/black");
+    chg_ok &= check_wcag_aa(0xFFA63BU, 0x000000U, "charger temp_alert/black");
+    chg_ok &= check_wcag_aa(0xFF7849U, 0x000000U, "charger warning/black");
+    chg_ok &= check_wcag_aa(0x90848AU, 0x000000U, "charger bottom_hint/black");
+    CHECK(chg_ok == 1, "WCAG 2.1 AA (>= 4.5:1) holds for all charger OLED text levels");
+}
+
 int main(void) {
-    printf("=== UniOHOS Recovery Standalone Core Host Test Suite ===\n");
+    printf("=== PaeoniaOS Recovery Standalone Core Host Test Suite ===\n");
     fflush(stdout);
 
     int fd_before = count_open_fds();
@@ -3119,6 +4964,7 @@ int main(void) {
         return 1;
     }
 
+    test_paeonia_sdf_preinit();
     test_crypto_and_lz4();
     test_boot_ctrl_and_pin(td);
     test_i18n_full_parity();
@@ -3129,6 +4975,8 @@ int main(void) {
     test_lvgl_ui_headless();
     test_charger_core_smoke(td);
     test_rfc1951_inflate_zip_and_term_fail(td);
+    test_codex_2p0_8p1_adversarial(td);
+    test_paeonia_rebrand_and_wcag(td);
 
     (void)rmdir(td);
 

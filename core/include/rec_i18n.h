@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0
  * rec_i18n.h - 100% Bilingual (Simplified Chinese / English) String Table
- * for UniOHOS Recovery. Concise natural labels, zero U+00B7 characters.
+ * for PaeoniaOS Recovery. Concise natural labels, zero U+00B7 characters.
  */
 #ifndef UNIOHOS_REC_I18N_H
 #define UNIOHOS_REC_I18N_H
@@ -441,6 +441,23 @@ typedef enum {
     REC_STR_FAULT_DATA_PARTIAL,
     REC_STR_FAULT_DATA_LOCKED,
     REC_STR_FAULT_MIRROR_NONE,
+
+    /* Safe Backup, Restore, Telemetry & Slot Guard Messages */
+    REC_STR_STG_BK_EXISTS,
+    REC_STR_STG_BK_NOT_MOUNTED,
+    REC_STR_STG_BK_MISSING_PART_FMT,
+    REC_STR_STG_BK_COMMIT_FAIL,
+    REC_STR_STG_RS_SELF_CONFLICT,
+    REC_STR_STG_RS_TARGET_BUSY_FMT,
+    REC_STR_STG_RS_CAP_TOO_SMALL_FMT,
+    REC_STR_STG_RS_PARTIAL_FMT,
+    REC_STR_MSG_RESTORE_SELF_BLOCKED,
+    REC_STR_MSG_POWER_UNKNOWN_BLOCK,
+    REC_STR_MSG_POWER_LOW_BLOCK_FMT,
+    REC_STR_MSG_SLOT_UNKNOWN_BLOCK,
+    REC_STR_MSG_WIPE_BCB_CLEAR_FAIL,
+    REC_STR_MSG_SUPER_REMAP_FAIL,
+    REC_STR_MSG_REBOOT_MISC_FAIL,
 
     REC_STR_COUNT
 } rec_str_id_t;

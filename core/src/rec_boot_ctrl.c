@@ -10,6 +10,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -121,9 +122,16 @@ int rec_bcb_write(const char *misc_path, const char *command, const char *recove
         snprintf(msg.recovery, sizeof(msg.recovery), "%s", recovery_args);
     }
     memcpy(raw, &msg, sizeof(msg));
-    int rc = (pwrite_exact(fd, raw, sizeof(raw), (off_t)REC_BCB_OFFSET) == 0 && fsync(fd) == 0)
-                 ? 0 : -2;
-    close(fd);
+    int rc = 0;
+    uint8_t verify_buf[REC_BCB_CLEAR_LEN];
+    if (pwrite_exact(fd, raw, sizeof(raw), (off_t)REC_BCB_OFFSET) != 0 ||
+        fsync(fd) != 0) {
+        rc = -2;
+    } else if (pread_exact(fd, verify_buf, sizeof(verify_buf), (off_t)REC_BCB_OFFSET) != 0 ||
+               memcmp(verify_buf, raw, sizeof(raw)) != 0) {
+        rc = -3;
+    }
+    if (close(fd) != 0 && rc == 0) rc = -4;
     return rc;
 }
 
@@ -132,10 +140,18 @@ int rec_bcb_clear(const char *misc_path) {
     int fd = open(path, O_RDWR | O_CLOEXEC);
     if (fd < 0) return -1;
     uint8_t zero_buf[REC_BCB_CLEAR_LEN];
+    uint8_t verify_buf[REC_BCB_CLEAR_LEN];
     memset(zero_buf, 0, sizeof(zero_buf));
-    int rc = (pwrite_exact(fd, zero_buf, sizeof(zero_buf), (off_t)REC_BCB_OFFSET) == 0 &&
-              fsync(fd) == 0) ? 0 : -2;
-    close(fd);
+    memset(verify_buf, 0xA5, sizeof(verify_buf));
+    int rc = 0;
+    if (pwrite_exact(fd, zero_buf, sizeof(zero_buf), (off_t)REC_BCB_OFFSET) != 0 ||
+        fsync(fd) != 0) {
+        rc = -2;
+    } else if (pread_exact(fd, verify_buf, sizeof(verify_buf), (off_t)REC_BCB_OFFSET) != 0 ||
+               !is_all_zero(verify_buf, sizeof(verify_buf))) {
+        rc = -3;
+    }
+    if (close(fd) != 0 && rc == 0) rc = -4;
     return rc;
 }
 
@@ -252,55 +268,139 @@ int djbc_unpack_block(const uint8_t raw[DJBC_BLOCK_SIZE], djbc_block_t *out) {
     return 1;
 }
 
-static int parse_proc_slot_token(const char *txt, char out_slot[4]) {
-    if (!txt || !txt[0] || !out_slot) return 0;
-    const char *key = "androidboot.slot_suffix";
-    const size_t klen = strlen(key);
-    int found = 0;
-    char chosen[4] = {0};
+static const char *bc_skip_hash_comment(const char *p, const char *end) {
+    while (p < end && *p != '\n' && *p != '\r') p++;
+    return p;
+}
 
-    const char *p = txt;
-    while ((p = strstr(p, key)) != NULL) {
-        if (p != txt && !isspace((unsigned char)p[-1]) && p[-1] != ';') {
-            p += klen;
+static const char *bc_skip_stmt_span(const char *p, const char *end) {
+    char qch = 0;
+    while (p < end) {
+        if (qch != 0) {
+            if (*p == '\n' || *p == '\r') return p;
+            if (*p == qch) qch = 0;
+            p++;
             continue;
         }
-        const char *q = p + klen;
-        while (*q == ' ' || *q == '\t') q++;
-        if (*q != '=') {
-            p += klen;
+        if (*p == '"' || *p == '\'') {
+            qch = *p++;
+            continue;
+        }
+        if (*p == ';' || *p == '\n' || *p == '\r') return p + 1;
+        if (*p == '#') return bc_skip_hash_comment(p, end);
+        p++;
+    }
+    return p;
+}
+
+static const char *bc_skip_cmdline_span(const char *p, const char *end) {
+    char qch = 0;
+    while (p < end) {
+        if (qch != 0) {
+            if (*p == '\n' || *p == '\r') return p;
+            if (*p == qch) qch = 0;
+            p++;
+            continue;
+        }
+        if (*p == '"' || *p == '\'') {
+            qch = *p++;
+            continue;
+        }
+        if (isspace((unsigned char)*p) || *p == ';') break;
+        p++;
+    }
+    return p;
+}
+
+/* Parse slot_suffix tokens with identical semantics to xring_stage1_router.c (zero _b fallback). */
+static void parse_slot_in_text(const char *txt, int is_bootconfig,
+                               int *out_seen_a, int *out_seen_b, int *out_invalid) {
+    if (out_seen_a) *out_seen_a = 0;
+    if (out_seen_b) *out_seen_b = 0;
+    if (out_invalid) *out_invalid = 0;
+    if (!txt || !txt[0]) return;
+
+    const char *key = "androidboot.slot_suffix";
+    const size_t klen = strlen(key);
+    int seen_a = 0, seen_b = 0, seen_inv = 0;
+    const char *p = txt;
+    const char *end = txt + strlen(txt);
+
+    while (p < end) {
+        while (p < end && (isspace((unsigned char)*p) || *p == ';')) p++;
+        if (p >= end) break;
+        if (is_bootconfig && *p == '#') {
+            p = bc_skip_hash_comment(p, end);
+            continue;
+        }
+        if (*p == '"' || *p == '\'') {
+            p = is_bootconfig ? bc_skip_stmt_span(p, end) : bc_skip_cmdline_span(p, end);
+            continue;
+        }
+        const char *tok_start = p;
+        while (p < end && !isspace((unsigned char)*p) && *p != '=' && *p != ';' &&
+               *p != '"' && *p != '\'' && !(is_bootconfig && *p == '#')) {
+            p++;
+        }
+        size_t tok_len = (size_t)(p - tok_start);
+        const char *q = p;
+        if (is_bootconfig) {
+            while (q < end && (*q == ' ' || *q == '\t')) q++;
+        }
+        if (q >= end || *q != '=') {
+            p = is_bootconfig ? bc_skip_stmt_span(p, end) : bc_skip_cmdline_span(p, end);
             continue;
         }
         q++;
-        while (*q == ' ' || *q == '\t') q++;
-        char quote_ch = 0;
-        if (*q == '"' || *q == '\'') {
-            quote_ch = *q;
-            q++;
+        if (is_bootconfig) {
+            while (q < end && (*q == ' ' || *q == '\t')) q++;
         }
-        if ((q[0] == '_' && (q[1] == 'a' || q[1] == 'b')) &&
-            ((quote_ch != 0 && q[2] == quote_ch &&
-              (q[3] == '\0' || isspace((unsigned char)q[3]) || q[3] == ';')) ||
-             (quote_ch == 0 &&
-              (q[2] == '\0' || isspace((unsigned char)q[2]) || q[2] == ';')))) {
-            if (found && (chosen[1] != q[1])) {
-                return -1; /* conflicting slot tokens */
+
+        if (tok_len == klen && memcmp(tok_start, key, klen) == 0) {
+            const char *v = q;
+            char quote_ch = 0;
+            if (v < end && (*v == '"' || *v == '\'')) {
+                quote_ch = *v++;
             }
-            chosen[0] = '_';
-            chosen[1] = q[1];
-            chosen[2] = '\0';
-            chosen[3] = '\0';
-            found = 1;
-        } else {
-            return -1; /* malformed or non-whitelisted slot_suffix */
+            int valid_end = 0;
+            if ((size_t)(end - v) >= 2U && v[0] == '_' && (v[1] == 'a' || v[1] == 'b')) {
+                const char *after = v + 2;
+                if (quote_ch != 0) {
+                    if (after < end && *after == quote_ch) {
+                        after++;
+                        if (is_bootconfig) {
+                            while (after < end && (*after == ' ' || *after == '\t')) after++;
+                            valid_end = (after == end || *after == '\n' || *after == '\r' ||
+                                         *after == ';' || *after == '#' || *after == '}');
+                        } else {
+                            valid_end = (after == end || isspace((unsigned char)*after) ||
+                                         *after == ';');
+                        }
+                    }
+                } else {
+                    if (is_bootconfig) {
+                        while (after < end && (*after == ' ' || *after == '\t')) after++;
+                        valid_end = (after == end || *after == '\n' || *after == '\r' ||
+                                     *after == ';' || *after == '#' || *after == '}');
+                    } else {
+                        valid_end = (after == end || isspace((unsigned char)*after) ||
+                                     *after == ';');
+                    }
+                }
+            }
+            if (valid_end) {
+                if (v[1] == 'a') seen_a = 1;
+                else seen_b = 1;
+            } else {
+                seen_inv = 1;
+            }
         }
-        p = q + 2;
+        p = is_bootconfig ? bc_skip_stmt_span(q, end) : bc_skip_cmdline_span(q, end);
     }
-    if (found) {
-        memcpy(out_slot, chosen, 4U);
-        return 1;
-    }
-    return 0;
+
+    if (out_seen_a) *out_seen_a = seen_a;
+    if (out_seen_b) *out_seen_b = seen_b;
+    if (out_invalid) *out_invalid = seen_inv;
 }
 
 static int read_small_proc_file(const char *path, char *out, size_t cap) {
@@ -329,14 +429,14 @@ int rec_boot_ctrl_resolve_slot_sources(const char *misc_path,
                                        const char *cmdline_text,
                                        const char *bootconfig_text,
                                        char out_slot[4]) {
-    if (!out_slot) return -1;
+    if (!out_slot) return REC_SLOT_RESOLVE_INVALID;
     memset(out_slot, 0, 4U);
     if (explicit_slot && explicit_slot[0]) {
         if (strcmp(explicit_slot, "_a") != 0 && strcmp(explicit_slot, "_b") != 0) {
-            return -1;
+            return REC_SLOT_RESOLVE_INVALID;
         }
         memcpy(out_slot, explicit_slot, 3U);
-        return 0;
+        return REC_SLOT_RESOLVE_OK;
     }
     /* Priority 1: valid BCAB active slot already recorded in misc+0x0800 */
     char bcab_slot[4] = {0};
@@ -344,28 +444,30 @@ int rec_boot_ctrl_resolve_slot_sources(const char *misc_path,
         rec_bcab_read_active_slot(misc_path, bcab_slot) == 0 &&
         (strcmp(bcab_slot, "_a") == 0 || strcmp(bcab_slot, "_b") == 0)) {
         memcpy(out_slot, bcab_slot, 3U);
-        return 0;
+        return REC_SLOT_RESOLVE_OK;
     }
-    /* Priority 2: active kernel /proc/cmdline or /proc/bootconfig slot_suffix */
-    char cmd_slot[4] = {0};
-    char bc_slot[4] = {0};
-    int has_cmd = (cmdline_text && cmdline_text[0]) ? parse_proc_slot_token(cmdline_text, cmd_slot) : 0;
-    int has_bc  = (bootconfig_text && bootconfig_text[0]) ? parse_proc_slot_token(bootconfig_text, bc_slot) : 0;
-    if (has_cmd == 1 && has_bc == 1 && strcmp(cmd_slot, bc_slot) == 0) {
-        memcpy(out_slot, cmd_slot, 3U);
-        return 0;
+    /* Priority 2: active kernel /proc/cmdline or /proc/bootconfig slot_suffix (fail-closed) */
+    int cmd_a = 0, cmd_b = 0, cmd_inv = 0;
+    int bc_a = 0, bc_b = 0, bc_inv = 0;
+    parse_slot_in_text(cmdline_text, 0, &cmd_a, &cmd_b, &cmd_inv);
+    parse_slot_in_text(bootconfig_text, 1, &bc_a, &bc_b, &bc_inv);
+
+    int any_a = (cmd_a || bc_a) ? 1 : 0;
+    int any_b = (cmd_b || bc_b) ? 1 : 0;
+    int any_inv = (cmd_inv || bc_inv) ? 1 : 0;
+
+    if ((any_a && any_b) || ((any_a || any_b) && any_inv)) {
+        return REC_SLOT_RESOLVE_CONFLICT;
     }
-    if (has_cmd == 1 && has_bc == 0) {
-        memcpy(out_slot, cmd_slot, 3U);
-        return 0;
+    if (!any_inv && (any_a || any_b)) {
+        out_slot[0] = '_';
+        out_slot[1] = any_a ? 'a' : 'b';
+        out_slot[2] = '\0';
+        out_slot[3] = '\0';
+        return REC_SLOT_RESOLVE_OK;
     }
-    if (has_bc == 1 && has_cmd == 0) {
-        memcpy(out_slot, bc_slot, 3U);
-        return 0;
-    }
-    /* Priority 3: safe default fallback "_b" */
-    memcpy(out_slot, "_b", 3U);
-    return 0;
+    /* Fail closed as UNKNOWN (never default to hardcoded "_b") */
+    return REC_SLOT_RESOLVE_UNKNOWN;
 }
 
 static int djbc_resolve_slot_hint(const char *misc_path, const char *explicit_slot,
@@ -374,12 +476,15 @@ static int djbc_resolve_slot_hint(const char *misc_path, const char *explicit_sl
         return rec_boot_ctrl_resolve_slot_sources(NULL, explicit_slot, NULL, NULL, out_slot);
     }
     char cmd_buf[4096];
-    char bc_buf[8192];
+    const size_t bc_cap = 36864U;
+    char *bc_buf = (char *)malloc(bc_cap);
     const char *cmd_p = (read_small_proc_file("/proc/cmdline", cmd_buf, sizeof(cmd_buf)) == 0)
                             ? cmd_buf : NULL;
-    const char *bc_p  = (read_small_proc_file("/proc/bootconfig", bc_buf, sizeof(bc_buf)) == 0)
+    const char *bc_p  = (bc_buf && read_small_proc_file("/proc/bootconfig", bc_buf, bc_cap) == 0)
                             ? bc_buf : NULL;
-    return rec_boot_ctrl_resolve_slot_sources(misc_path, NULL, cmd_p, bc_p, out_slot);
+    int rc = rec_boot_ctrl_resolve_slot_sources(misc_path, NULL, cmd_p, bc_p, out_slot);
+    free(bc_buf);
+    return rc;
 }
 
 int djbc_write_oneshot_slot(const char *misc_path, const char *slot_suffix,
@@ -399,8 +504,15 @@ int djbc_write_oneshot_slot(const char *misc_path, const char *slot_suffix,
     }
 
     char resolved_slot[4] = {0};
-    if (djbc_resolve_slot_hint(path, slot_suffix, resolved_slot) != 0) {
-        bc_set_err(err_buf, err_cap, "invalid DJBC slot_suffix (only _a or _b allowed)");
+    int rsrc = djbc_resolve_slot_hint(path, slot_suffix, resolved_slot);
+    if (rsrc != REC_SLOT_RESOLVE_OK) {
+        if (rsrc == REC_SLOT_RESOLVE_CONFLICT) {
+            bc_set_err(err_buf, err_cap, "conflicting slot_suffix across boot sources");
+        } else if (rsrc == REC_SLOT_RESOLVE_UNKNOWN) {
+            bc_set_err(err_buf, err_cap, "unable to resolve active slot_suffix (unknown)");
+        } else {
+            bc_set_err(err_buf, err_cap, "invalid DJBC slot_suffix (only _a or _b allowed)");
+        }
         return -1;
     }
 
@@ -447,7 +559,17 @@ int djbc_write_oneshot_slot(const char *misc_path, const char *slot_suffix,
         bc_set_err(err_buf, err_cap, "failed pwrite/fsync of DJBC at misc+0x1000");
         return -7;
     }
-    close(fd);
+    uint8_t verify_dj[DJBC_BLOCK_SIZE];
+    if (pread_exact(fd, verify_dj, sizeof(verify_dj), (off_t)DJBC_MISC_OFFSET) != 0 ||
+        memcmp(verify_dj, raw, sizeof(raw)) != 0) {
+        close(fd);
+        bc_set_err(err_buf, err_cap, "DJBC readback verification mismatch at misc+0x1000");
+        return -8;
+    }
+    if (close(fd) != 0) {
+        bc_set_err(err_buf, err_cap, "failed closing misc after DJBC write");
+        return -7;
+    }
     bc_set_err(err_buf, err_cap, "");
     return 0;
 }
@@ -497,10 +619,14 @@ int djbc_consume_oneshot(const char *misc_path, djbc_block_t *out_cmd) {
     int urc = djbc_unpack_block(raw, &parsed);
 
     uint8_t zero_blk[DJBC_BLOCK_SIZE];
+    uint8_t verify_blk[DJBC_BLOCK_SIZE];
     memset(zero_blk, 0, sizeof(zero_blk));
+    memset(verify_blk, 0xA5, sizeof(verify_blk));
     int clr_err = (pwrite_exact(fd, zero_blk, DJBC_BLOCK_SIZE, (off_t)DJBC_MISC_OFFSET) != 0 ||
-                   fsync(fd) != 0);
-    close(fd);
+                   fsync(fd) != 0 ||
+                   pread_exact(fd, verify_blk, DJBC_BLOCK_SIZE, (off_t)DJBC_MISC_OFFSET) != 0 ||
+                   !is_all_zero(verify_blk, DJBC_BLOCK_SIZE));
+    if (close(fd) != 0) clr_err = 1;
     if (clr_err) return -8;
     if (urc <= 0) return urc;
     if (out_cmd) *out_cmd = parsed;
@@ -538,6 +664,40 @@ int rec_bcab_read_active_slot(const char *misc_path, char out_slot_suffix[4]) {
     return -6;
 }
 
+static int restore_misc_fd_verified(int fd,
+                                    int have_bcab, const uint8_t orig_bcab[BCAB_STRUCT_LEN],
+                                    int have_dj, const uint8_t orig_dj[DJBC_BLOCK_SIZE]) {
+    int err = 0;
+    if (have_bcab) {
+        if (pwrite_exact(fd, orig_bcab, BCAB_STRUCT_LEN, (off_t)REC_BCAB_OFFSET) != 0) {
+            err = -2;
+        }
+    }
+    if (have_dj) {
+        if (pwrite_exact(fd, orig_dj, DJBC_BLOCK_SIZE, (off_t)DJBC_MISC_OFFSET) != 0) {
+            if (err == 0) err = -3;
+        }
+    }
+    if (fsync(fd) != 0) {
+        if (err == 0) err = -4;
+    }
+    if (err == 0 && have_bcab) {
+        uint8_t chk_bcab[BCAB_STRUCT_LEN];
+        if (pread_exact(fd, chk_bcab, sizeof(chk_bcab), (off_t)REC_BCAB_OFFSET) != 0 ||
+            memcmp(chk_bcab, orig_bcab, sizeof(chk_bcab)) != 0) {
+            err = -5;
+        }
+    }
+    if (err == 0 && have_dj) {
+        uint8_t chk_dj[DJBC_BLOCK_SIZE];
+        if (pread_exact(fd, chk_dj, sizeof(chk_dj), (off_t)DJBC_MISC_OFFSET) != 0 ||
+            memcmp(chk_dj, orig_dj, sizeof(chk_dj)) != 0) {
+            err = -6;
+        }
+    }
+    return err;
+}
+
 int rec_boot_ctrl_switch_slot(const char *misc_path, const char *target_slot_suffix,
                               uint32_t nonce, char *err_buf, size_t err_cap) {
     if (!target_slot_suffix ||
@@ -552,45 +712,58 @@ int rec_boot_ctrl_switch_slot(const char *misc_path, const char *target_slot_suf
         return -2;
     }
 
+    uint8_t old_bcab[BCAB_STRUCT_LEN];
     uint8_t bcab[BCAB_STRUCT_LEN];
+    memset(old_bcab, 0, sizeof(old_bcab));
     memset(bcab, 0, sizeof(bcab));
-    if (pread_exact(fd, bcab, sizeof(bcab), (off_t)REC_BCAB_OFFSET) != 0) {
+    if (pread_exact(fd, old_bcab, sizeof(old_bcab), (off_t)REC_BCAB_OFFSET) != 0) {
         close(fd);
         bc_set_err(err_buf, err_cap, "misc smaller than 0x0820");
         return -3;
     }
+    memcpy(bcab, old_bcab, sizeof(bcab));
 
-    /* Preserve existing BCAB metadata when valid; otherwise initialize clean AOSP v1 header */
-    if (get_le32(bcab + 4U) != BCAB_MAGIC_LE || bcab[8] != 1U) {
+    int old_bcab_valid = (get_le32(old_bcab + 4U) == BCAB_MAGIC_LE &&
+                          old_bcab[8] == 1U &&
+                          get_le32(old_bcab + 28U) == rec_crc32_ieee(old_bcab, 28U));
+
+    /* Preserve existing valid BCAB metadata (especially the peer slot's real health fields);
+     * otherwise initialize clean AOSP v1 header without fabricating successful_boot=1. */
+    int tgt_idx = (target_slot_suffix[1] == 'b') ? 1 : 0;
+    int oth_idx = 1 - tgt_idx;
+    if (!old_bcab_valid) {
         memset(bcab, 0, sizeof(bcab));
         put_le32(bcab + 4U, BCAB_MAGIC_LE);
         bcab[8] = 1U;  /* BOOT_CTRL_VERSION = 1 */
         bcab[9] = 2U;  /* nb_slot = 2 */
+        bcab[12 + oth_idx * 2] = 14U; /* priority=14, tries=0, successful_boot=0 */
+        bcab[12 + oth_idx * 2 + 1] = 0U;
+    } else {
+        /* Keep peer slot tries_remaining, successful_boot, and verity_corrupted intact;
+         * only lower priority to 14 if it was >= 15 so the newly selected slot boots first. */
+        uint8_t oth_b0 = bcab[12 + oth_idx * 2];
+        uint8_t oth_prio = (uint8_t)(oth_b0 & 0x0FU);
+        if (oth_prio >= 15U) {
+            oth_prio = 14U;
+        }
+        bcab[12 + oth_idx * 2] = (uint8_t)((oth_b0 & 0xF0U) | oth_prio);
     }
     memset(bcab, 0, 4U);
     memcpy(bcab, target_slot_suffix, 2U);
 
-    /* Update slot_info[0] (_a) & slot_info[1] (_b): priority(4b) | tries(3b)<<4 | ok(1b)<<7 */
-    int tgt_idx = (target_slot_suffix[1] == 'b') ? 1 : 0;
-    int oth_idx = 1 - tgt_idx;
-    bcab[12 + tgt_idx * 2] = (uint8_t)(15U | (7U << 4) | (1U << 7));
+    /* Newly switched target slot starts unverified (successful_boot=0, tries_remaining=7,
+     * priority=15, verity_corrupted=0); real OS boot marks successful_boot=1 once healthy. */
+    bcab[12 + tgt_idx * 2] = (uint8_t)(15U | (7U << 4));
     bcab[12 + tgt_idx * 2 + 1] = 0U;
-    bcab[12 + oth_idx * 2] = (uint8_t)(14U | (7U << 4) | (1U << 7));
-    bcab[12 + oth_idx * 2 + 1] = 0U;
 
     uint32_t crc = rec_crc32_ieee(bcab, 28U);
     put_le32(bcab + 28U, crc);
 
-    if (pwrite_exact(fd, bcab, sizeof(bcab), (off_t)REC_BCAB_OFFSET) != 0) {
-        close(fd);
-        bc_set_err(err_buf, err_cap, "failed writing BCAB at misc+0x0800");
-        return -4;
-    }
-
-    /* Also update DJBC slot_hint at misc+0x1000 if safe (zero or DJBC) */
-    uint8_t cur_dj[DJBC_BLOCK_SIZE];
-    if (pread_exact(fd, cur_dj, sizeof(cur_dj), (off_t)DJBC_MISC_OFFSET) == 0 &&
-        (is_all_zero(cur_dj, sizeof(cur_dj)) || memcmp(cur_dj, DJBC_MAGIC_STR, 4U) == 0)) {
+    uint8_t old_dj[DJBC_BLOCK_SIZE];
+    uint8_t raw_dj[DJBC_BLOCK_SIZE];
+    int write_dj = 0;
+    if (pread_exact(fd, old_dj, sizeof(old_dj), (off_t)DJBC_MISC_OFFSET) == 0 &&
+        (is_all_zero(old_dj, sizeof(old_dj)) || memcmp(old_dj, DJBC_MAGIC_STR, 4U) == 0)) {
         djbc_block_t blk;
         memset(&blk, 0, sizeof(blk));
         blk.magic = DJBC_MAGIC_LE;
@@ -599,14 +772,75 @@ int rec_boot_ctrl_switch_slot(const char *misc_path, const char *target_slot_suf
         blk.target_mode = DJBC_MODE_NORMAL;
         memcpy(blk.slot_hint, target_slot_suffix, 3U);
         blk.nonce = nonce;
-        uint8_t raw_dj[DJBC_BLOCK_SIZE];
-        if (djbc_pack_block(&blk, raw_dj) == 0) {
-            (void)pwrite_exact(fd, raw_dj, sizeof(raw_dj), (off_t)DJBC_MISC_OFFSET);
+        if (djbc_pack_block(&blk, raw_dj) != 0) {
+            close(fd);
+            bc_set_err(err_buf, err_cap, "failed packing DJBC slot_hint");
+            return -5;
+        }
+        write_dj = 1;
+    }
+
+    if (pwrite_exact(fd, bcab, sizeof(bcab), (off_t)REC_BCAB_OFFSET) != 0) {
+        int rb = restore_misc_fd_verified(fd, 1, old_bcab, 0, old_dj);
+        int cl = close(fd);
+        bc_set_err(err_buf, err_cap,
+                   (rb == 0 && cl == 0)
+                       ? "failed writing BCAB at misc+0x0800 (rollback verified)"
+                       : "failed writing BCAB at misc+0x0800 (state uncertain; rollback unconfirmed)");
+        return (rb == 0 && cl == 0) ? -4 : -14;
+    }
+
+    if (write_dj) {
+        if (pwrite_exact(fd, raw_dj, sizeof(raw_dj), (off_t)DJBC_MISC_OFFSET) != 0) {
+            int rb = restore_misc_fd_verified(fd, 1, old_bcab, 1, old_dj);
+            int cl = close(fd);
+            bc_set_err(err_buf, err_cap,
+                       (rb == 0 && cl == 0)
+                           ? "failed writing DJBC at misc+0x1000 (rollback verified)"
+                           : "failed writing DJBC at misc+0x1000 (state uncertain; rollback unconfirmed)");
+            return (rb == 0 && cl == 0) ? -6 : -14;
         }
     }
 
-    (void)fsync(fd);
-    close(fd);
+    if (fsync(fd) != 0) {
+        int rb = restore_misc_fd_verified(fd, 1, old_bcab, write_dj, old_dj);
+        int cl = close(fd);
+        bc_set_err(err_buf, err_cap,
+                   (rb == 0 && cl == 0)
+                       ? "fsync failed after misc slot switch write (rollback verified)"
+                       : "fsync failed after misc slot switch write (state uncertain; rollback unconfirmed)");
+        return (rb == 0 && cl == 0) ? -7 : -14;
+    }
+
+    uint8_t verify_bcab[BCAB_STRUCT_LEN];
+    if (pread_exact(fd, verify_bcab, sizeof(verify_bcab), (off_t)REC_BCAB_OFFSET) != 0 ||
+        memcmp(verify_bcab, bcab, sizeof(bcab)) != 0) {
+        int rb = restore_misc_fd_verified(fd, 1, old_bcab, write_dj, old_dj);
+        int cl = close(fd);
+        bc_set_err(err_buf, err_cap,
+                   (rb == 0 && cl == 0)
+                       ? "BCAB readback verification mismatch (rollback verified)"
+                       : "BCAB readback verification mismatch (state uncertain; rollback unconfirmed)");
+        return (rb == 0 && cl == 0) ? -8 : -14;
+    }
+    if (write_dj) {
+        uint8_t verify_dj[DJBC_BLOCK_SIZE];
+        if (pread_exact(fd, verify_dj, sizeof(verify_dj), (off_t)DJBC_MISC_OFFSET) != 0 ||
+            memcmp(verify_dj, raw_dj, sizeof(raw_dj)) != 0) {
+            int rb = restore_misc_fd_verified(fd, 1, old_bcab, 1, old_dj);
+            int cl = close(fd);
+            bc_set_err(err_buf, err_cap,
+                       (rb == 0 && cl == 0)
+                           ? "DJBC readback verification mismatch (rollback verified)"
+                           : "DJBC readback verification mismatch (state uncertain; rollback unconfirmed)");
+            return (rb == 0 && cl == 0) ? -8 : -14;
+        }
+    }
+
+    if (close(fd) != 0) {
+        bc_set_err(err_buf, err_cap, "close failed after misc slot switch");
+        return -7;
+    }
     bc_set_err(err_buf, err_cap, "");
     return 0;
 }
@@ -676,22 +910,109 @@ int rec_boot_ctrl_inspect_slot(const char *by_name_dir, const char *super_path,
     return 0;
 }
 
-static void write_small_node_str(const char *path, const char *s, int include_nul) {
-    if (!path || !path[0] || !s) return;
+static int write_small_node_bytes(const char *path, const char *buf, size_t n, int *out_touched) {
+    if (out_touched) *out_touched = 0;
+    if (!path || !path[0] || (!buf && n > 0U)) return -1;
     int fd = open(path, O_WRONLY | O_CLOEXEC);
-    if (fd < 0) return;
-    size_t n = strlen(s) + (include_nul ? 1U : 0U);
-    ssize_t wr = write(fd, s, n);
-    (void)wr;
-    close(fd);
+    if (fd < 0) return -1;
+    if (out_touched) *out_touched = 1;
+    size_t sent = 0U;
+    while (sent < n) {
+        ssize_t wr = write(fd, buf + sent, n - sent);
+        if (wr < 0) {
+            if (errno == EINTR) continue;
+            close(fd);
+            return -2;
+        }
+        if (wr == 0) {
+            close(fd);
+            return -2;
+        }
+        sent += (size_t)wr;
+    }
+    struct stat st;
+    if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) {
+        if (ftruncate(fd, (off_t)n) != 0) {
+            close(fd);
+            return -3;
+        }
+    }
+    if (fsync(fd) != 0 && errno != EINVAL && errno != EROFS) {
+        close(fd);
+        return -3;
+    }
+    if (close(fd) != 0) return -4;
+    return 0;
 }
 
-int rec_boot_ctrl_switch_slot_hw(const char *misc_path,
-                                 const char *slot_bootable_dev,
-                                 const char *sys_root,
-                                 const char *target_slot_suffix,
-                                 uint32_t nonce,
-                                 char *err_buf, size_t err_cap) {
+static int write_small_node_str(const char *path, const char *s, int include_nul, int *out_touched) {
+    if (!s) return -1;
+    return write_small_node_bytes(path, s, strlen(s) + (include_nul ? 1U : 0U), out_touched);
+}
+
+static int read_small_node_str(const char *path, char *out, size_t cap, int *out_is_chr) {
+    if (out_is_chr) *out_is_chr = 0;
+    if (!path || !path[0] || !out || cap < 2U) return -1;
+    out[0] = '\0';
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        struct stat st;
+        if (stat(path, &st) == 0 && S_ISCHR(st.st_mode) && out_is_chr) {
+            *out_is_chr = 1;
+        }
+        return -1;
+    }
+    struct stat st;
+    if (fstat(fd, &st) == 0 && S_ISCHR(st.st_mode) && out_is_chr) {
+        *out_is_chr = 1;
+    }
+    ssize_t r;
+    do {
+        r = read(fd, out, cap - 1U);
+    } while (r < 0 && errno == EINTR);
+    close(fd);
+    if (r < 0) return -2;
+    out[r] = '\0';
+    return (int)r;
+}
+
+static int parse_bootlu_value(const char *txt, unsigned int *out_val) {
+    if (!txt || !out_val) return -1;
+    const char *p = txt;
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    if (!*p) return -1;
+    char *endp = NULL;
+    errno = 0;
+    unsigned long v = strtoul(p, &endp, 0);
+    if (errno != 0 || endp == p) return -1;
+    while (*endp == ' ' || *endp == '\t' || *endp == '\r' || *endp == '\n') endp++;
+    if (*endp != '\0') return -1;
+    *out_val = (unsigned int)v;
+    return 0;
+}
+
+static int rollback_misc_slot_snapshot(const char *misc_path,
+                                       int have_bcab, const uint8_t orig_bcab[BCAB_STRUCT_LEN],
+                                       int have_dj, const uint8_t orig_dj[DJBC_BLOCK_SIZE]) {
+    if (!have_bcab && !have_dj) return 0;
+    const char *path = (misc_path && misc_path[0]) ? misc_path : REC_MISC_DEFAULT_PATH;
+    int fd = open(path, O_RDWR | O_CLOEXEC);
+    if (fd < 0) return -1;
+    int err = restore_misc_fd_verified(fd, have_bcab, orig_bcab, have_dj, orig_dj);
+    if (close(fd) != 0 && err == 0) {
+        err = -7;
+    }
+    return err;
+}
+
+int rec_boot_ctrl_switch_slot_hw_ex(const char *misc_path,
+                                    const char *slot_bootable_dev,
+                                    const char *sys_root,
+                                    const char *target_slot_suffix,
+                                    uint32_t nonce,
+                                    rec_boot_ctrl_hw_step_hook_t step_hook,
+                                    void *hook_ctx,
+                                    char *err_buf, size_t err_cap) {
     if (!target_slot_suffix ||
         (strcmp(target_slot_suffix, "_a") != 0 && strcmp(target_slot_suffix, "_b") != 0)) {
         bc_set_err(err_buf, err_cap, "invalid target slot suffix");
@@ -700,32 +1021,224 @@ int rec_boot_ctrl_switch_slot_hw(const char *misc_path,
     unsigned int slot_idx = (target_slot_suffix[1] == 'b') ? 1U : 0U;
     unsigned int bootlu   = slot_idx + 1U; /* XRING O1: _a -> LUN 1, _b -> LUN 2 */
 
-    /* 1. Update misc BCAB (0x0800) + DJBC (0x1000) — zero physical GPT sector writes */
-    int rc = rec_boot_ctrl_switch_slot(misc_path, target_slot_suffix, nonce, err_buf, err_cap);
-    if (rc != 0) return rc;
+    /* Snapshot misc BCAB + DJBC so failed hardware slot sync rolls back with verified readback */
+    uint8_t orig_bcab[BCAB_STRUCT_LEN];
+    uint8_t orig_dj[DJBC_BLOCK_SIZE];
+    int have_orig_bcab = 0;
+    int have_orig_dj = 0;
+    int orig_slot_idx = -1;
+    {
+        const char *mpath = (misc_path && misc_path[0]) ? misc_path : REC_MISC_DEFAULT_PATH;
+        int mfd = open(mpath, O_RDONLY | O_CLOEXEC);
+        if (mfd >= 0) {
+            have_orig_bcab = (pread_exact(mfd, orig_bcab, sizeof(orig_bcab), (off_t)REC_BCAB_OFFSET) == 0);
+            have_orig_dj   = (pread_exact(mfd, orig_dj, sizeof(orig_dj), (off_t)DJBC_MISC_OFFSET) == 0);
+            close(mfd);
+            if (have_orig_bcab &&
+                get_le32(orig_bcab + 4U) == BCAB_MAGIC_LE &&
+                orig_bcab[8] == 1U &&
+                get_le32(orig_bcab + 28U) == rec_crc32_ieee(orig_bcab, 28U)) {
+                if (orig_bcab[0] == '_' && orig_bcab[1] == 'a') orig_slot_idx = 0;
+                else if (orig_bcab[0] == '_' && orig_bcab[1] == 'b') orig_slot_idx = 1;
+            }
+        }
+    }
 
-    /* 2. Coordinate XRING O1 `ab_slot_bootable_ctrl.ko` (`/dev/slot_bootable`: `"%u 1\0"`) */
+    /* Pre-snapshot /dev/slot_bootable before any write */
     const char *sb_dev = (slot_bootable_dev && slot_bootable_dev[0])
                              ? slot_bootable_dev
                              : "/dev/slot_bootable";
-    char sb_cmd[16];
-    snprintf(sb_cmd, sizeof(sb_cmd), "%u 1", slot_idx);
-    write_small_node_str(sb_dev, sb_cmd, 1);
+    char sb_orig_buf[32];
+    size_t sb_orig_len = 0U;
+    int sb_is_chr = 0;
+    int have_sb_orig = 0;
+    int sb_modified = 0;
+    {
+        int rn = read_small_node_str(sb_dev, sb_orig_buf, sizeof(sb_orig_buf), &sb_is_chr);
+        if (rn >= 0 && !sb_is_chr) {
+            have_sb_orig = 1;
+            sb_orig_len = (size_t)rn;
+        }
+    }
 
-    /* 3. Coordinate XRING UFS `bootlu_sel` (`"1\0"` for A, `"2\0"` for B):
-     *    Real dijun silicon uses `e1a40000.dwc_ufs/xring-ufs/bootlu_sel`; keep `e0200000.ufshci` as fallback. */
+    /* Pre-snapshot all existing UFS bootlu_sel nodes before any write */
     const char *sr = (sys_root && sys_root[0]) ? sys_root : "/sys";
-    char blu_s[8], p_node[384];
-    snprintf(blu_s, sizeof(blu_s), "%u", bootlu);
     static const char *const kUfsBootluPaths[4] = {
         "devices/platform/soc/e1a40000.dwc_ufs/xring-ufs/bootlu_sel",
         "devices/platform/soc/e1a40000.dwc_ufs/bootlu_sel",
         "devices/platform/soc/e0200000.ufshci/xring-ufs/bootlu_sel",
         "devices/platform/soc/e0200000.ufshci/bootlu_sel"
     };
+    char bootlu_paths[4][384];
+    int bootlu_exists[4] = {0, 0, 0, 0};
+    int bootlu_have_orig[4] = {0, 0, 0, 0};
+    unsigned int bootlu_orig_val[4] = {0U, 0U, 0U, 0U};
+    int bootlu_modified[4] = {0, 0, 0, 0};
     for (int ui = 0; ui < 4; ++ui) {
-        snprintf(p_node, sizeof(p_node), "%s/%s", sr, kUfsBootluPaths[ui]);
-        write_small_node_str(p_node, blu_s, 1);
+        snprintf(bootlu_paths[ui], sizeof(bootlu_paths[ui]), "%s/%s", sr, kUfsBootluPaths[ui]);
+        if (access(bootlu_paths[ui], F_OK) == 0) {
+            bootlu_exists[ui] = 1;
+            char rb[32];
+            int bchr = 0;
+            unsigned int v = 0U;
+            if (read_small_node_str(bootlu_paths[ui], rb, sizeof(rb), &bchr) > 0 &&
+                parse_bootlu_value(rb, &v) == 0) {
+                bootlu_have_orig[ui] = 1;
+                bootlu_orig_val[ui] = v;
+                if (orig_slot_idx < 0 && (v == 1U || v == 2U)) {
+                    orig_slot_idx = (int)(v - 1U);
+                }
+            }
+        }
     }
+
+    /* 1. Update misc BCAB (0x0800) + DJBC (0x1000) -- zero physical GPT sector writes */
+    int rc = rec_boot_ctrl_switch_slot(misc_path, target_slot_suffix, nonce, err_buf, err_cap);
+    if (rc != 0) return rc;
+    if (step_hook) step_hook(1, hook_ctx);
+
+    const char *fail_reason = NULL;
+    int fail_rc = 0;
+
+    /* 2. Coordinate XRING O1 `ab_slot_bootable_ctrl.ko` (`/dev/slot_bootable`: `"%u 1\0"`) */
+    char sb_cmd[16];
+    snprintf(sb_cmd, sizeof(sb_cmd), "%u 1", slot_idx);
+    {
+        int touched = 0;
+        if (write_small_node_str(sb_dev, sb_cmd, 1, &touched) != 0) {
+            if (touched) sb_modified = 1;
+            fail_reason = "failed writing /dev/slot_bootable";
+            fail_rc = -10;
+            goto rollback_all;
+        }
+        sb_modified = 1;
+    }
+    {
+        char rb[32];
+        int is_chr = 0;
+        int rn = read_small_node_str(sb_dev, rb, sizeof(rb), &is_chr);
+        if (rn > 0) {
+            if (strncmp(rb, sb_cmd, strlen(sb_cmd)) != 0) {
+                fail_reason = "slot_bootable readback verification mismatch";
+                fail_rc = -11;
+                goto rollback_all;
+            }
+        } else if (!is_chr) {
+            fail_reason = "cannot read back slot_bootable state";
+            fail_rc = -11;
+            goto rollback_all;
+        }
+    }
+    if (step_hook) step_hook(2, hook_ctx);
+
+    /* 3. Coordinate & readback-verify XRING UFS `bootlu_sel` (`"1\0"` for A, `"2\0"` for B):
+     *    Real dijun silicon uses `e1a40000.dwc_ufs/xring-ufs/bootlu_sel`; keep `e0200000.ufshci` as fallback. */
+    char blu_s[8];
+    snprintf(blu_s, sizeof(blu_s), "%u", bootlu);
+    int verified_bootlu_nodes = 0;
+    for (int ui = 0; ui < 4; ++ui) {
+        if (!bootlu_exists[ui]) continue;
+        int touched = 0;
+        if (write_small_node_str(bootlu_paths[ui], blu_s, 1, &touched) != 0) {
+            if (touched) bootlu_modified[ui] = 1;
+            fail_reason = "failed writing UFS bootlu_sel";
+            fail_rc = -12;
+            goto rollback_all;
+        }
+        bootlu_modified[ui] = 1;
+        char rb[32];
+        int is_chr = 0;
+        unsigned int got_blu = 0U;
+        if (read_small_node_str(bootlu_paths[ui], rb, sizeof(rb), &is_chr) <= 0 ||
+            parse_bootlu_value(rb, &got_blu) != 0 ||
+            got_blu != bootlu) {
+            fail_reason = "UFS bootlu_sel readback verification mismatch";
+            fail_rc = -13;
+            goto rollback_all;
+        }
+        verified_bootlu_nodes++;
+        if (step_hook) step_hook(3 + ui, hook_ctx);
+    }
+    if (verified_bootlu_nodes == 0) {
+        fail_reason = "no UFS bootlu_sel sysfs node available";
+        fail_rc = -12;
+        goto rollback_all;
+    }
+
+    bc_set_err(err_buf, err_cap, "");
     return 0;
+
+rollback_all: {
+        int rb_ok = 1;
+        for (int ui = 3; ui >= 0; --ui) {
+            if (!bootlu_modified[ui]) continue;
+            if (!bootlu_have_orig[ui]) {
+                rb_ok = 0;
+                continue;
+            }
+            char orig_s[8];
+            snprintf(orig_s, sizeof(orig_s), "%u", bootlu_orig_val[ui]);
+            if (write_small_node_str(bootlu_paths[ui], orig_s, 1, NULL) != 0) {
+                rb_ok = 0;
+                continue;
+            }
+            char vrb[32];
+            int vchr = 0;
+            unsigned int got_v = 0U;
+            if (read_small_node_str(bootlu_paths[ui], vrb, sizeof(vrb), &vchr) <= 0 ||
+                parse_bootlu_value(vrb, &got_v) != 0 ||
+                got_v != bootlu_orig_val[ui]) {
+                rb_ok = 0;
+            }
+        }
+        if (sb_modified) {
+            if (have_sb_orig) {
+                if (write_small_node_bytes(sb_dev, sb_orig_buf, sb_orig_len, NULL) != 0) {
+                    rb_ok = 0;
+                } else {
+                    char vrb[32];
+                    int vchr = 0;
+                    int vrn = read_small_node_str(sb_dev, vrb, sizeof(vrb), &vchr);
+                    if (vrn != (int)sb_orig_len ||
+                        (sb_orig_len > 0U && memcmp(vrb, sb_orig_buf, sb_orig_len) != 0)) {
+                        rb_ok = 0;
+                    }
+                }
+            } else if (sb_is_chr && orig_slot_idx >= 0) {
+                char orig_sb_cmd[16];
+                snprintf(orig_sb_cmd, sizeof(orig_sb_cmd), "%d 1", orig_slot_idx);
+                if (write_small_node_str(sb_dev, orig_sb_cmd, 1, NULL) != 0) {
+                    rb_ok = 0;
+                }
+            } else {
+                rb_ok = 0;
+            }
+        }
+        if (rollback_misc_slot_snapshot(misc_path, have_orig_bcab, orig_bcab,
+                                        have_orig_dj, orig_dj) != 0) {
+            rb_ok = 0;
+        }
+        char msg[160];
+        if (rb_ok) {
+            snprintf(msg, sizeof(msg), "%s; rollback verified",
+                     fail_reason ? fail_reason : "hw slot switch failed");
+            bc_set_err(err_buf, err_cap, msg);
+            return fail_rc;
+        }
+        snprintf(msg, sizeof(msg), "%s; state uncertain; rollback unconfirmed",
+                 fail_reason ? fail_reason : "hw slot switch failed");
+        bc_set_err(err_buf, err_cap, msg);
+        return -14;
+    }
+}
+
+int rec_boot_ctrl_switch_slot_hw(const char *misc_path,
+                                 const char *slot_bootable_dev,
+                                 const char *sys_root,
+                                 const char *target_slot_suffix,
+                                 uint32_t nonce,
+                                 char *err_buf, size_t err_cap) {
+    return rec_boot_ctrl_switch_slot_hw_ex(misc_path, slot_bootable_dev, sys_root,
+                                           target_slot_suffix, nonce, NULL, NULL,
+                                           err_buf, err_cap);
 }

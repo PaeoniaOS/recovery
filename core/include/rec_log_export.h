@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0
  * rec_log_export.h - Pure C11 Offline Sanitized Fault Bundle Exporter
- * for UniOHOS Recovery (chipset-agnostic core module).
+ * for PaeoniaOS Recovery (chipset-agnostic core module).
  *
  * Guarantees:
  *   - Strict allowlist collection (pstore, dmesg, recovery *.log, read-only /data logs)

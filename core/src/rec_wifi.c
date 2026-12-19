@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0
  * rec_wifi.c - On-Demand Lazy MT6639 Wi-Fi + Zero-Dep RFC 2131 DHCPv4 +
- * Parallel Wireless HDC (`hdcd -t` TCP :5555) Engine for UniOHOS Recovery.
+ * Parallel Wireless HDC (`hdcd -t` TCP :5555) Engine for PaeoniaOS Recovery.
  */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
@@ -445,7 +445,7 @@ static int dhcp4_send_raw(int raw_fd, int ifindex, const uint8_t mac[6],
         memcpy(&d->options[oi], &srv_id_be, 4U); oi += 4U;
     }
     /* Hostname */
-    const char *hn = "uniohos-rec";
+    const char *hn = "paeoniaos-rec";
     size_t hlen = strlen(hn);
     d->options[oi++] = 12U; d->options[oi++] = (uint8_t)hlen;
     memcpy(&d->options[oi], hn, hlen); oi += hlen;
@@ -1190,7 +1190,7 @@ static int hw_bringup_mt6639(rec_wifi_ctx_t *ctx) {
 
 static const char kRecWifiSimScan[] =
     "bssid / frequency / signal level / flags / ssid\n"
-    "aa:bb:cc:dd:ee:01\t5180\t-46\t[WPA2-PSK+SAE-CCMP][ESS]\tUniOHOS-5G\n"
+    "aa:bb:cc:dd:ee:01\t5180\t-46\t[WPA2-PSK+SAE-CCMP][ESS]\tPaeoniaOS-5G\n"
     "aa:bb:cc:dd:ee:99\t6855\t-89\t[WPA2-SAE-CCMP][ESS]\tLab-WiFi7-6G\n"
     "aa:bb:cc:dd:ee:02\t6155\t-54\t[WPA2-SAE-CCMP][ESS]\tLab-WiFi7-6G\n"
     "aa:bb:cc:dd:ee:03\t2437\t-64\t[ESS]\tGuest-Open\n"

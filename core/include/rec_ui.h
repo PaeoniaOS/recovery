@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0
- * rec_ui.h - UniOHOS Recovery Pixel-Refined LVGL v9.2 + TinyTTF + 16x SDF UI
+ * rec_ui.h - PaeoniaOS Recovery Pixel-Refined LVGL v9.2 + TinyTTF + 16x SDF UI
  * (`1440x3200` @ `120fps` / `640 DPI`, Default `OLED Pure Black #000000` + One-Tap
- * `Soft Light #F1F3F5`, 100% Bilingual `zh-CN`/`en-US`, Punch-Hole `[680,44,80,80]`
+ * `Soft Porcelain Light #F6F3F4`, 100% Bilingual `zh-CN`/`en-US`, Punch-Hole `[680,44,80,80]`
  * Avoidance, Safe `128px` Corner Margins, Dual-Slot Preflight, 3-State Native
  * `HDC Sideload`, Per-Partition `MS_REMOUNT`, File Manager & Humanized Terminal).
  */
@@ -29,13 +29,21 @@
 #define REC_UI_HOME_ITEMS         12
 #define REC_UI_ADV_ITEMS          4
 
-/* Canonical UniOHOS Color Tokens */
-#define REC_BG_HMOS_LIGHT_RGB24   0x00F1F3F5U
-#define REC_BG_OLED_DARK_RGB24    0x00000000U
-#define REC_ACCENT_HMOS_BLUE      0x000A59F7U
-#define REC_ACCENT_GRAD_BLUE      0x002E74FFU
-#define REC_DANGER_HMOS_RED       0x00E84026U
-#define REC_READY_HMOS_GREEN      0x0000A870U
+/* Canonical PaeoniaOS Color Tokens */
+#define REC_BG_PAEONIA_LIGHT_RGB24  0x00F6F3F4U
+#define REC_BG_OLED_DARK_RGB24      0x00000000U
+#define REC_ACCENT_PAEONIA_CRIMSON  0x00D62846U
+#define REC_ACCENT_PAEONIA_GRAD     0x00AD1D38U
+#define REC_DANGER_PAEONIA_ORANGE   0x00B83412U
+#define REC_DANGER_PAEONIA_BTN      0x00B83412U
+#define REC_READY_PAEONIA_JADE      0x0023644CU
+
+/* Legacy macro aliases retained for external compatibility */
+#define REC_BG_HMOS_LIGHT_RGB24     REC_BG_PAEONIA_LIGHT_RGB24
+#define REC_ACCENT_HMOS_BLUE        REC_ACCENT_PAEONIA_CRIMSON
+#define REC_ACCENT_GRAD_BLUE        REC_ACCENT_PAEONIA_GRAD
+#define REC_DANGER_HMOS_RED         REC_DANGER_PAEONIA_ORANGE
+#define REC_READY_HMOS_GREEN        REC_READY_PAEONIA_JADE
 
 typedef enum {
     REC_THEME_HMOS_LIGHT = 0,
@@ -187,11 +195,12 @@ typedef struct {
     int battery_pct;             /* 0..100 */
     int voltage_mv;
     int power_mw;
+    int temp_valid;
     int batt_temp_deci_c;        /* e.g. 312 => 31.2 C */
     int soc_temp_deci_c;         /* e.g. 315 => 31.5 C */
-    char running_slot[8];        /* Immutable before reboot: "B" or "A" */
-    char next_boot_slot[8];      /* Staged next boot slot: "B" or "A" */
-    char active_slot[8];         /* Alias kept in sync with running_slot */
+    char running_slot[12];       /* Immutable before reboot: "B", "A", "UNKNOWN", or "CONFLICT" */
+    char next_boot_slot[12];     /* Staged next boot slot: "B", "A", "UNKNOWN", or "CONFLICT" */
+    char active_slot[12];        /* Alias kept in sync with running_slot */
     uint32_t display_hz;         /* 120 */
     int usb_mode;                /* 1=ACM Ready, 2=Fastbootd, 3=HDC Sideload */
     int usb_shell_ready;
@@ -405,6 +414,28 @@ int rec_ui_init(rec_ui_ctx_t *ui,
                 void *cb_user_ctx);
 
 void rec_ui_destroy(rec_ui_ctx_t *ui);
+
+typedef struct {
+    uint32_t bg;
+    uint32_t sheet_bg;
+    uint32_t card;
+    uint32_t card_inner;
+    uint32_t card_focus;
+    uint32_t accent;
+    uint32_t accent_grad;
+    uint32_t accent_soft;
+    uint32_t accent_text;
+    uint32_t danger;
+    uint32_t danger_btn;
+    uint32_t danger_soft;
+    uint32_t ok;
+    uint32_t ok_soft;
+    uint32_t text_main;
+    uint32_t text_sub;
+    uint32_t divider;
+} rec_ui_palette_tokens_t;
+
+void rec_ui_get_palette_tokens(rec_ui_theme_t theme, rec_ui_palette_tokens_t *out);
 
 uint32_t rec_ui_current_bg_rgb24(const rec_ui_ctx_t *ui);
 

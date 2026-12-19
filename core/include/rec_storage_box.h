@@ -115,6 +115,29 @@ typedef struct {
     uint32_t total_manifest_entries;
 } rec_export_stats_t;
 
+typedef struct {
+    uint32_t requested_mask;
+    uint32_t succeeded_mask;
+    uint32_t failed_mask;
+    uint32_t unexecuted_mask;
+    uint32_t succeeded_count;
+    uint32_t failed_count;
+    uint32_t unexecuted_count;
+    int prep_failed;
+} rec_restore_report_t;
+
+typedef int (*rec_restore_prepare_hook_t)(uint32_t target_mask,
+                                          const char *src_backup_dir,
+                                          const char *by_name_dir,
+                                          void *hook_ctx,
+                                          char *err_buf, size_t err_cap);
+
+typedef int (*rec_restore_post_hook_t)(uint32_t succeeded_mask,
+                                       uint32_t failed_mask,
+                                       const char *by_name_dir,
+                                       void *hook_ctx,
+                                       char *err_buf, size_t err_cap);
+
 int rec_storage_build_f2fs_spec(const char *userdata_blk,
                                 char *mkfs_cmd_out, size_t mkfs_cap,
                                 char *mount_opts_out, size_t opts_cap);
@@ -145,6 +168,26 @@ int rec_storage_get_selinux_phase(const char *dijun_vendor_dir);
 
 /* 11-Partition Multi-Select Backup, Set Discovery & Selective Restore */
 const char *rec_storage_backup_part_name(uint32_t idx);
+int rec_storage_verify_real_rw_mount(const char *dir_path,
+                                     const char *proc_mounts_path,
+                                     char *out_fstype, size_t fstype_cap,
+                                     char *err_buf, size_t err_cap);
+int rec_storage_pick_unique_backup_dir(const char *parent_dir,
+                                       const char *base_name,
+                                       char *out_dir, size_t out_cap);
+int rec_storage_publish_dir_noreplace_ex(const char *stage_dir,
+                                         const char *dst_dir,
+                                         int force_fallback);
+int rec_storage_backup_selected_strict(const char *by_name_dir,
+                                       const char *dst_backup_dir,
+                                       uint32_t part_mask,
+                                       int verify_checksum,
+                                       const char *proc_mounts_path,
+                                       int require_real_mount,
+                                       rec_task_progress_cb_t progress_cb,
+                                       void *user_ctx,
+                                       uint32_t *out_count,
+                                       char *err_buf, size_t err_cap);
 int rec_storage_backup_selected_prog(const char *by_name_dir,
                                      const char *dst_backup_dir,
                                      uint32_t part_mask,
@@ -171,6 +214,23 @@ int rec_storage_backup_boot_chain_b(const char *by_name_dir,
 uint32_t rec_storage_scan_backup_sets(const char *internal_parent,
                                       const char *otg_parent,
                                       rec_backup_set_entry_t out_sets[REC_MAX_BACKUP_SETS]);
+int rec_storage_check_restore_source_conflict(const char *src_backup_dir,
+                                              const char *by_name_dir,
+                                              uint32_t target_mask,
+                                              const char *proc_mounts_path,
+                                              char *err_buf, size_t err_cap);
+int rec_storage_restore_selected_strict(const char *src_backup_dir,
+                                        const char *by_name_dir,
+                                        uint32_t selected_part_mask,
+                                        int verify_checksum,
+                                        const char *proc_mounts_path,
+                                        rec_restore_prepare_hook_t prepare_hook,
+                                        rec_restore_post_hook_t post_hook,
+                                        void *hook_ctx,
+                                        rec_task_progress_cb_t progress_cb,
+                                        void *user_ctx,
+                                        rec_restore_report_t *out_report,
+                                        char *err_buf, size_t err_cap);
 int rec_storage_restore_selected_ex(const char *src_backup_dir,
                                     const char *by_name_dir,
                                     uint32_t selected_part_mask,
@@ -230,7 +290,7 @@ int rec_storage_flash_image_file(const char *img_path,
                                  char *err_buf, size_t err_cap);
 
 /* Install `.zip` / `.sota` package (supports DSOT v2.1, `uniohos-module/install.sh`
- * UniOHOS extension modules, and standard `META-INF/.../update-binary`) */
+ * PaeoniaOS extension modules, and standard `META-INF/.../update-binary`) */
 int rec_storage_install_zip_package(const char *pkg_path,
                                     const char *pub_der_path,
                                     int verify_signature,

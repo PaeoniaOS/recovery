@@ -19,14 +19,20 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/ioctl.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
+#include <sys/syscall.h>
 #include <sys/sysmacros.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
+
+#ifndef RENAME_NOREPLACE
+#define RENAME_NOREPLACE (1U << 0)
+#endif
 
 #define REC_STORAGE_IO_BUF_BYTES      (2U * 1024U * 1024U)
 #define REC_STORAGE_WDT_STEP_BYTES    (32ULL * 1024ULL * 1024ULL)
@@ -872,10 +878,12 @@ int rec_storage_get_selinux_phase(const char *dijun_vendor_dir) {
     return (rec_storage_get_selinux_mode(dijun_vendor_dir) == REC_SELINUX_PERMISSIVE) ? 1 : 2;
 }
 
-static int copy_with_sha256_prog(const char *src_path, const char *dst_path,
-                                 char hex_sha[65], uint64_t max_bytes,
-                                 rec_task_progress_cb_t progress_cb, void *user_ctx,
-                                 uint32_t pct_hint, const char *prog_msg) {
+static int copy_with_sha256_prog_len(const char *src_path, const char *dst_path,
+                                     char hex_sha[65], uint64_t max_bytes,
+                                     rec_task_progress_cb_t progress_cb, void *user_ctx,
+                                     uint32_t pct_hint, const char *prog_msg,
+                                     uint64_t *out_written) {
+    if (out_written) *out_written = 0ULL;
     int sfd = open(src_path, O_RDONLY | O_CLOEXEC);
     if (sfd < 0) return -1;
     int dfd = open(dst_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
@@ -922,14 +930,30 @@ static int copy_with_sha256_prog(const char *src_path, const char *dst_path,
         }
     }
     free(buf);
-    (void)fsync(dfd);
-    close(dfd);
+    if (fsync(dfd) != 0) {
+        close(dfd);
+        close(sfd);
+        return -5;
+    }
+    if (close(dfd) != 0) {
+        close(sfd);
+        return -5;
+    }
     close(sfd);
 
     uint8_t digest[32];
     rec_sha256_final(&ctx, digest);
     rec_hex_encode(digest, 32U, hex_sha);
+    if (out_written) *out_written = total;
     return 0;
+}
+
+static int copy_with_sha256_prog(const char *src_path, const char *dst_path,
+                                 char hex_sha[65], uint64_t max_bytes,
+                                 rec_task_progress_cb_t progress_cb, void *user_ctx,
+                                 uint32_t pct_hint, const char *prog_msg) {
+    return copy_with_sha256_prog_len(src_path, dst_path, hex_sha, max_bytes,
+                                     progress_cb, user_ctx, pct_hint, prog_msg, NULL);
 }
 
 static int copy_with_sha256(const char *src_path, const char *dst_path,
@@ -1021,9 +1045,11 @@ const char *rec_storage_flash_target_title(uint32_t idx, int is_en) {
     return is_en ? kEn[idx] : kZh[idx];
 }
 
-static int copy_raw_stream_prog(const char *src_path, const char *dst_path,
-                                rec_task_progress_cb_t progress_cb, void *user_ctx,
-                                uint32_t pct_hint, const char *prog_msg) {
+static int copy_raw_stream_prog_len(const char *src_path, const char *dst_path,
+                                    rec_task_progress_cb_t progress_cb, void *user_ctx,
+                                    uint32_t pct_hint, const char *prog_msg,
+                                    uint64_t *out_written) {
+    if (out_written) *out_written = 0ULL;
     int sfd = open(src_path, O_RDONLY | O_CLOEXEC);
     if (sfd < 0) return -1;
     int dfd = open(dst_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
@@ -1059,9 +1085,715 @@ static int copy_raw_stream_prog(const char *src_path, const char *dst_path,
         }
     }
     free(buf);
-    (void)fsync(dfd);
-    close(dfd);
+    if (fsync(dfd) != 0) {
+        close(dfd);
+        close(sfd);
+        return -5;
+    }
+    if (close(dfd) != 0) {
+        close(sfd);
+        return -5;
+    }
     close(sfd);
+    if (out_written) *out_written = total;
+    return 0;
+}
+
+static int fsync_dir_path(const char *dir_path) {
+    if (!dir_path || !dir_path[0]) return -1;
+    int dfd = open(dir_path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dfd < 0) return -1;
+    int rc = fsync(dfd);
+    int saved_err = errno;
+    if (close(dfd) != 0 && rc == 0) rc = -1;
+    if (rc != 0 && saved_err == EINVAL) return 0;
+    return rc == 0 ? 0 : -1;
+}
+
+static void cleanup_staging_dir(const char *dir_path) {
+    if (!dir_path || !dir_path[0]) return;
+    DIR *d = opendir(dir_path);
+    if (d) {
+        struct dirent *de;
+        while ((de = readdir(d)) != NULL) {
+            if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+            char fp[768];
+            int n = snprintf(fp, sizeof(fp), "%s/%s", dir_path, de->d_name);
+            if (n > 0 && (size_t)n < sizeof(fp)) {
+                (void)unlink(fp);
+            }
+        }
+        closedir(d);
+    }
+    (void)rmdir(dir_path);
+}
+
+static int query_path_device_bytes(const char *path, uint64_t *out_bytes) {
+    if (out_bytes) *out_bytes = 0ULL;
+    if (!path || !path[0] || !out_bytes) return -1;
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    struct stat st;
+    if (fstat(fd, &st) != 0) {
+        close(fd);
+        return -2;
+    }
+    uint64_t bsz = 0ULL;
+    if (S_ISBLK(st.st_mode)) {
+        if (ioctl(fd, BLKGETSIZE64, &bsz) != 0 || bsz == 0ULL) {
+            close(fd);
+            return -3;
+        }
+    } else if (S_ISREG(st.st_mode)) {
+        if (st.st_size < 0) {
+            close(fd);
+            return -3;
+        }
+        bsz = (uint64_t)st.st_size;
+    } else {
+        close(fd);
+        return -4;
+    }
+    close(fd);
+    *out_bytes = bsz;
+    return 0;
+}
+
+static int read_proc_mounts_text(const char *proc_mounts_path, char **out_buf) {
+    if (out_buf) *out_buf = NULL;
+    if (!out_buf) return -1;
+    const char *mp = (proc_mounts_path && proc_mounts_path[0]) ? proc_mounts_path : "/proc/mounts";
+    int fd = open(mp, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    const size_t cap = 65536U;
+    char *buf = (char *)malloc(cap);
+    if (!buf) { close(fd); return -2; }
+    size_t got = 0U;
+    while (got < cap - 1U) {
+        ssize_t r = read(fd, buf + got, cap - 1U - got);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            free(buf);
+            close(fd);
+            return -3;
+        }
+        if (r == 0) break;
+        got += (size_t)r;
+    }
+    close(fd);
+    buf[got] = '\0';
+    *out_buf = buf;
+    return 0;
+}
+
+static int mount_opts_has_token(const char *opts, const char *tok) {
+    if (!opts || !tok || !tok[0]) return 0;
+    size_t tlen = strlen(tok);
+    const char *p = opts;
+    while (*p) {
+        const char *comma = strchr(p, ',');
+        size_t len = comma ? (size_t)(comma - p) : strlen(p);
+        if (len == tlen && strncmp(p, tok, tlen) == 0) return 1;
+        if (!comma) break;
+        p = comma + 1;
+    }
+    return 0;
+}
+
+static int is_pseudo_ram_fstype(const char *fst) {
+    if (!fst || !fst[0]) return 1;
+    static const char *const kPseudoFs[] = {
+        "tmpfs", "rootfs", "ramfs", "proc", "sysfs", "devtmpfs",
+        "devpts", "cgroup", "cgroup2", "securityfs", "pstore",
+        "tracefs", "debugfs", "bpf", "autofs", "mqueue",
+        "hugetlbfs", "configfs", "fusectl"
+    };
+    for (size_t i = 0U; i < sizeof(kPseudoFs) / sizeof(kPseudoFs[0]); ++i) {
+        if (strcmp(fst, kPseudoFs[i]) == 0) return 1;
+    }
+    return 0;
+}
+
+static int resolve_path_best_effort(const char *in_path, int allow_host_realpath,
+                                    char *out_path, size_t out_cap) {
+    if (!in_path || in_path[0] != '/' || !out_path || out_cap < 2U) return -1;
+    if (strstr(in_path, "/../") != NULL || strcmp(in_path, "/..") == 0) return -1;
+    size_t n = strlen(in_path);
+    if (n >= 3U && strcmp(in_path + n - 3U, "/..") == 0) return -1;
+
+    char clean[512];
+    if (n >= sizeof(clean)) return -1;
+    memcpy(clean, in_path, n + 1U);
+    while (n > 1U && clean[n - 1U] == '/') clean[--n] = '\0';
+
+    if (allow_host_realpath) {
+        char probe[512];
+        memcpy(probe, clean, n + 1U);
+        char tail[512] = "";
+        for (;;) {
+            char rp[PATH_MAX];
+            if (realpath(probe, rp) != NULL) {
+                if (tail[0]) {
+                    int w = snprintf(out_path, out_cap, "%s%s",
+                                     (strcmp(rp, "/") == 0) ? "" : rp, tail);
+                    if (w <= 0 || (size_t)w >= out_cap) return -1;
+                } else {
+                    int w = snprintf(out_path, out_cap, "%s", rp);
+                    if (w <= 0 || (size_t)w >= out_cap) return -1;
+                }
+                return 0;
+            }
+            char *sl = strrchr(probe, '/');
+            if (!sl || sl == probe) break;
+            char next_tail[512];
+            int tw = snprintf(next_tail, sizeof(next_tail), "%s%s", sl, tail);
+            if (tw <= 0 || (size_t)tw >= sizeof(next_tail)) break;
+            memcpy(tail, next_tail, (size_t)tw + 1U);
+            *sl = '\0';
+        }
+    }
+
+    int w = snprintf(out_path, out_cap, "%s", clean);
+    return (w > 0 && (size_t)w < out_cap) ? 0 : -1;
+}
+
+static int find_longest_mount_for_path(const char *resolved_path,
+                                       const char *proc_mounts_path,
+                                       char *out_dev, size_t dev_cap,
+                                       char *out_mp, size_t mp_cap,
+                                       char *out_fst, size_t fst_cap,
+                                       char *out_opts, size_t opts_cap) {
+    if (out_dev && dev_cap) out_dev[0] = '\0';
+    if (out_mp && mp_cap) out_mp[0] = '\0';
+    if (out_fst && fst_cap) out_fst[0] = '\0';
+    if (out_opts && opts_cap) out_opts[0] = '\0';
+    if (!resolved_path || resolved_path[0] != '/') return -1;
+
+    char *mt = NULL;
+    if (read_proc_mounts_text(proc_mounts_path, &mt) != 0) return -1;
+
+    int found = 0;
+    size_t best_len = 0U;
+    const char *line = mt;
+    while (*line) {
+        const char *nl = strchr(line, '\n');
+        size_t llen = nl ? (size_t)(nl - line) : strlen(line);
+        if (llen > 0U && llen < 768U) {
+            char row[768];
+            memcpy(row, line, llen);
+            row[llen] = '\0';
+            char dev[256] = {0}, dir[256] = {0}, fst[64] = {0}, opts[256] = {0};
+            if (sscanf(row, "%255s %255s %63s %255s", dev, dir, fst, opts) == 4) {
+                if (path_is_within_root(resolved_path, dir)) {
+                    size_t mlen = strlen(dir);
+                    if (!found || mlen >= best_len) {
+                        found = 1;
+                        best_len = mlen;
+                        if (out_dev && dev_cap) snprintf(out_dev, dev_cap, "%s", dev);
+                        if (out_mp && mp_cap) snprintf(out_mp, mp_cap, "%s", dir);
+                        if (out_fst && fst_cap) snprintf(out_fst, fst_cap, "%s", fst);
+                        if (out_opts && opts_cap) snprintf(out_opts, opts_cap, "%s", opts);
+                    }
+                }
+            }
+        }
+        if (!nl) break;
+        line = nl + 1;
+    }
+
+    free(mt);
+    return found ? 0 : -2;
+}
+
+int rec_storage_verify_real_rw_mount(const char *dir_path,
+                                     const char *proc_mounts_path,
+                                     char *out_fstype, size_t fstype_cap,
+                                     char *err_buf, size_t err_cap) {
+    if (out_fstype && fstype_cap) out_fstype[0] = '\0';
+    if (!dir_path || dir_path[0] != '/') {
+        if (err_buf && err_cap) {
+            snprintf(err_buf, err_cap, "%s", rec_tr(rec_i18n_get_active_lang(), REC_STR_STG_BK_NOT_MOUNTED));
+        }
+        return -1;
+    }
+    int use_host_rp = (!proc_mounts_path || strcmp(proc_mounts_path, "/proc/mounts") == 0) ? 1 : 0;
+    char resolved[512];
+    if (resolve_path_best_effort(dir_path, use_host_rp, resolved, sizeof(resolved)) != 0) {
+        if (err_buf && err_cap) {
+            snprintf(err_buf, err_cap, "%s", rec_tr(rec_i18n_get_active_lang(), REC_STR_STG_BK_NOT_MOUNTED));
+        }
+        return -1;
+    }
+
+    char dev[256], mp[256], fst[64], opts[256];
+    if (find_longest_mount_for_path(resolved, proc_mounts_path,
+                                    dev, sizeof(dev), mp, sizeof(mp),
+                                    fst, sizeof(fst), opts, sizeof(opts)) != 0) {
+        if (err_buf && err_cap) {
+            snprintf(err_buf, err_cap, "%s", rec_tr(rec_i18n_get_active_lang(), REC_STR_STG_BK_NOT_MOUNTED));
+        }
+        return -2;
+    }
+    if (is_pseudo_ram_fstype(fst) || !mount_opts_has_token(opts, "rw")) {
+        if (err_buf && err_cap) {
+            snprintf(err_buf, err_cap, "%s", rec_tr(rec_i18n_get_active_lang(), REC_STR_STG_BK_NOT_MOUNTED));
+        }
+        return -3;
+    }
+    if (out_fstype && fstype_cap) {
+        snprintf(out_fstype, fstype_cap, "%s", fst);
+    }
+    return 0;
+}
+
+int rec_storage_pick_unique_backup_dir(const char *parent_dir,
+                                       const char *base_name,
+                                       char *out_dir, size_t out_cap) {
+    if (!parent_dir || !parent_dir[0] || !base_name || !base_name[0] ||
+        !out_dir || out_cap < 4U) {
+        return -1;
+    }
+    if (strchr(base_name, '/') != NULL || strstr(base_name, "..") != NULL) {
+        return -1;
+    }
+    char parent_clean[384];
+    size_t plen = strlen(parent_dir);
+    if (plen >= sizeof(parent_clean)) return -1;
+    memcpy(parent_clean, parent_dir, plen + 1U);
+    while (plen > 1U && parent_clean[plen - 1U] == '/') parent_clean[--plen] = '\0';
+
+    struct stat st;
+    char cand[512];
+    int n = snprintf(cand, sizeof(cand), "%s/%s", parent_clean, base_name);
+    if (n > 0 && (size_t)n < sizeof(cand) && (size_t)n < out_cap) {
+        if (lstat(cand, &st) != 0 && errno == ENOENT) {
+            memcpy(out_dir, cand, (size_t)n + 1U);
+            return 0;
+        }
+    }
+    for (unsigned int seq = 1U; seq <= 9999U; ++seq) {
+        n = snprintf(cand, sizeof(cand), "%s/%s_%04u", parent_clean, base_name, seq);
+        if (n <= 0 || (size_t)n >= sizeof(cand) || (size_t)n >= out_cap) return -2;
+        if (lstat(cand, &st) != 0 && errno == ENOENT) {
+            memcpy(out_dir, cand, (size_t)n + 1U);
+            return 0;
+        }
+    }
+    return -3;
+}
+
+static int move_staged_file_noreplace(const char *src_path, const char *dst_path) {
+    if (!src_path || !dst_path) return -1;
+    if (link(src_path, dst_path) == 0) {
+        if (unlink(src_path) != 0) {
+            (void)unlink(dst_path);
+            return -3;
+        }
+        return 0;
+    }
+    if (errno == EEXIST) return -2;
+    if (errno != EPERM && errno != EOPNOTSUPP && errno != ENOSYS && errno != EMLINK) {
+        return -3;
+    }
+    /* Filesystems without hard links (e.g. FAT32/exFAT): dst_dir was exclusively created via
+     * atomic mkdir(dst_dir, 0700), so verify dst_path absent before renaming staged file in. */
+    struct stat st;
+    if (lstat(dst_path, &st) == 0 || errno != ENOENT) return -2;
+    if (rename(src_path, dst_path) != 0) {
+        return (errno == EEXIST) ? -2 : -3;
+    }
+    return 0;
+}
+
+int rec_storage_publish_dir_noreplace_ex(const char *stage_dir,
+                                         const char *dst_dir,
+                                         int force_fallback) {
+    if (!stage_dir || !stage_dir[0] || !dst_dir || !dst_dir[0]) return -1;
+#ifdef SYS_renameat2
+    if (!force_fallback) {
+        long r = syscall(SYS_renameat2, AT_FDCWD, stage_dir, AT_FDCWD, dst_dir, RENAME_NOREPLACE);
+        if (r == 0) return 0;
+        if (errno == EEXIST) return -2;
+        if (errno != ENOSYS && errno != EINVAL && errno != EOPNOTSUPP) return -3;
+    }
+#else
+    (void)force_fallback;
+#endif
+    /* Safe fallback when RENAME_NOREPLACE is unsupported: NEVER use lstat()+rename() (which
+     * races and silently replaces an empty directory created concurrently at dst_dir).
+     * Instead, claim dst_dir atomically via mkdir(dst_dir, 0700) and move staged files in,
+     * placing SHA256SUMS second-to-last and manifest.txt last as the commit marker. */
+    if (mkdir(dst_dir, 0700) != 0) {
+        return (errno == EEXIST) ? -2 : -3;
+    }
+
+    char payload_names[64][128];
+    uint32_t payload_cnt = 0U;
+    int has_sums = 0;
+    int has_manifest = 0;
+
+    DIR *d = opendir(stage_dir);
+    if (!d) {
+        (void)rmdir(dst_dir);
+        return -3;
+    }
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+        char sp[768];
+        int sn = snprintf(sp, sizeof(sp), "%s/%s", stage_dir, de->d_name);
+        struct stat st;
+        if (sn <= 0 || (size_t)sn >= sizeof(sp) || lstat(sp, &st) != 0 || !S_ISREG(st.st_mode)) {
+            closedir(d);
+            (void)rmdir(dst_dir);
+            return -3;
+        }
+        if (strcmp(de->d_name, "manifest.txt") == 0) {
+            has_manifest = 1;
+        } else if (strcmp(de->d_name, "SHA256SUMS") == 0) {
+            has_sums = 1;
+        } else {
+            if (payload_cnt >= 64U || strlen(de->d_name) >= sizeof(payload_names[0])) {
+                closedir(d);
+                (void)rmdir(dst_dir);
+                return -3;
+            }
+            snprintf(payload_names[payload_cnt], sizeof(payload_names[0]), "%s", de->d_name);
+            payload_cnt++;
+        }
+    }
+    closedir(d);
+
+    for (uint32_t i = 0U; i < payload_cnt; ++i) {
+        char sp[768], dp[768];
+        int sn = snprintf(sp, sizeof(sp), "%s/%s", stage_dir, payload_names[i]);
+        int dn = snprintf(dp, sizeof(dp), "%s/%s", dst_dir, payload_names[i]);
+        if (sn <= 0 || (size_t)sn >= sizeof(sp) || dn <= 0 || (size_t)dn >= sizeof(dp) ||
+            move_staged_file_noreplace(sp, dp) != 0) {
+            cleanup_staging_dir(dst_dir);
+            return -3;
+        }
+    }
+    if (has_sums) {
+        char sp[768], dp[768];
+        int sn = snprintf(sp, sizeof(sp), "%s/SHA256SUMS", stage_dir);
+        int dn = snprintf(dp, sizeof(dp), "%s/SHA256SUMS", dst_dir);
+        if (sn <= 0 || (size_t)sn >= sizeof(sp) || dn <= 0 || (size_t)dn >= sizeof(dp) ||
+            move_staged_file_noreplace(sp, dp) != 0) {
+            cleanup_staging_dir(dst_dir);
+            return -3;
+        }
+    }
+    if (has_manifest) {
+        char sp[768], dp[768];
+        int sn = snprintf(sp, sizeof(sp), "%s/manifest.txt", stage_dir);
+        int dn = snprintf(dp, sizeof(dp), "%s/manifest.txt", dst_dir);
+        if (sn <= 0 || (size_t)sn >= sizeof(sp) || dn <= 0 || (size_t)dn >= sizeof(dp) ||
+            move_staged_file_noreplace(sp, dp) != 0) {
+            cleanup_staging_dir(dst_dir);
+            return -3;
+        }
+    }
+    if (fsync_dir_path(dst_dir) != 0) {
+        cleanup_staging_dir(dst_dir);
+        return -3;
+    }
+    if (rmdir(stage_dir) != 0) {
+        cleanup_staging_dir(dst_dir);
+        return -3;
+    }
+    return 0;
+}
+
+static int atomic_publish_dir_noreplace(const char *stage_dir, const char *dst_dir) {
+    return rec_storage_publish_dir_noreplace_ex(stage_dir, dst_dir, 0);
+}
+
+int rec_storage_backup_selected_strict(const char *by_name_dir,
+                                       const char *dst_backup_dir,
+                                       uint32_t part_mask,
+                                       int verify_checksum,
+                                       const char *proc_mounts_path,
+                                       int require_real_mount,
+                                       rec_task_progress_cb_t progress_cb,
+                                       void *user_ctx,
+                                       uint32_t *out_count,
+                                       char *err_buf, size_t err_cap) {
+    if (out_count) *out_count = 0U;
+    uint32_t eff_mask = part_mask & REC_BK_MASK_ALL;
+    if (!dst_backup_dir || !dst_backup_dir[0] || eff_mask == 0U) {
+        if (err_buf && err_cap) {
+            snprintf(err_buf, err_cap, "%s", rec_tr(rec_i18n_get_active_lang(), REC_STR_STG_BK_NO_PARTS));
+        }
+        return -1;
+    }
+
+    /* Normalize dst_backup_dir and split into parent + leaf without trailing slash */
+    char dst_clean[448];
+    size_t dlen = strlen(dst_backup_dir);
+    if (dlen >= sizeof(dst_clean) || strstr(dst_backup_dir, "..") != NULL) {
+        if (err_buf && err_cap) {
+            snprintf(err_buf, err_cap, "%s", rec_tr(rec_i18n_get_active_lang(), REC_STR_STG_BK_MKDIR_FAIL));
+        }
+        return -2;
+    }
+    memcpy(dst_clean, dst_backup_dir, dlen + 1U);
+    while (dlen > 1U && dst_clean[dlen - 1U] == '/') dst_clean[--dlen] = '\0';
+
+    const char *sl = strrchr(dst_clean, '/');
+    char parent_dir[384];
+    char leaf_name[128];
+    if (!sl) {
+        if (strlen(dst_clean) >= sizeof(leaf_name)) {
+            if (err_buf && err_cap) {
+                snprintf(err_buf, err_cap, "%s", rec_tr(rec_i18n_get_active_lang(), REC_STR_STG_BK_MKDIR_FAIL));
+            }
+            return -2;
+        }
+        snprintf(parent_dir, sizeof(parent_dir), ".");
+        memcpy(leaf_name, dst_clean, strlen(dst_clean) + 1U);
+    } else if (sl == dst_clean) {
+        size_t ll = strlen(sl + 1);
+        if (ll >= sizeof(leaf_name)) {
+            if (err_buf && err_cap) {
+                snprintf(err_buf, err_cap, "%s", rec_tr(rec_i18n_get_active_lang(), REC_STR_STG_BK_MKDIR_FAIL));
+            }
+            return -2;
+        }
+        snprintf(parent_dir, sizeof(parent_dir), "/");
+        memcpy(leaf_name, sl + 1, ll + 1U);
+    } else {
+        size_t pl = (size_t)(sl - dst_clean);
+        size_t ll = strlen(sl + 1);
+        if (pl >= sizeof(parent_dir) || ll >= sizeof(leaf_name)) {
+            if (err_buf && err_cap) {
+                snprintf(err_buf, err_cap, "%s", rec_tr(rec_i18n_get_active_lang(), REC_STR_STG_BK_MKDIR_FAIL));
+            }
+            return -2;
+        }
+        memcpy(parent_dir, dst_clean, pl);
+        parent_dir[pl] = '\0';
+        memcpy(leaf_name, sl + 1, ll + 1U);
+    }
+    if (!leaf_name[0] || strcmp(leaf_name, ".") == 0 || strcmp(leaf_name, "..") == 0) {
+        if (err_buf && err_cap) {
+            snprintf(err_buf, err_cap, "%s", rec_tr(rec_i18n_get_active_lang(), REC_STR_STG_BK_MKDIR_FAIL));
+        }
+        return -2;
+    }
+
+    if (require_real_mount) {
+        if (rec_storage_verify_real_rw_mount(parent_dir, proc_mounts_path,
+                                             NULL, 0U, err_buf, err_cap) != 0) {
+            return -2;
+        }
+    }
+
+    /* Strictly forbid reusing/overwriting an existing backup directory */
+    struct stat exist_st;
+    if (lstat(dst_clean, &exist_st) == 0 || errno != ENOENT) {
+        if (err_buf && err_cap) {
+            snprintf(err_buf, err_cap, "%s", rec_tr(rec_i18n_get_active_lang(), REC_STR_STG_BK_EXISTS));
+        }
+        return -2;
+    }
+
+    const char *src_dir = (by_name_dir && by_name_dir[0]) ? by_name_dir : "/dev/block/by-name";
+
+    /* Pre-flight ALL selected source partitions BEFORE creating staging dir or writing bytes */
+    uint32_t total_wanted = 0U;
+    uint64_t expect_len[REC_BK_PART_COUNT];
+    memset(expect_len, 0, sizeof(expect_len));
+    for (uint32_t i = 0U; i < REC_BK_PART_COUNT; ++i) {
+        if ((eff_mask & (1U << i)) == 0U) continue;
+        char sp[512];
+        snprintf(sp, sizeof(sp), "%s/%s", src_dir, kBackupPartsAll[i]);
+        if (access(sp, R_OK) != 0 || query_path_device_bytes(sp, &expect_len[i]) != 0 ||
+            expect_len[i] == 0ULL) {
+            if (err_buf && err_cap) {
+                snprintf(err_buf, err_cap,
+                         rec_tr(rec_i18n_get_active_lang(), REC_STR_STG_BK_MISSING_PART_FMT),
+                         kBackupPartsAll[i]);
+            }
+            return -4;
+        }
+        total_wanted++;
+    }
+    if (total_wanted == 0U) {
+        if (err_buf && err_cap) {
+            snprintf(err_buf, err_cap, "%s", rec_tr(rec_i18n_get_active_lang(), REC_STR_STG_BK_NO_READABLE));
+        }
+        return -4;
+    }
+
+    if (mkdir_p_local(parent_dir, 0700) != 0) {
+        if (err_buf && err_cap) {
+            snprintf(err_buf, err_cap, "%s", rec_tr(rec_i18n_get_active_lang(), REC_STR_STG_BK_MKDIR_FAIL));
+        }
+        return -2;
+    }
+
+    /* Exclusively create unique staging directory inside parent_dir */
+    char stage_dir[640];
+    int stage_ok = 0;
+    unsigned long pid_v = (unsigned long)getpid();
+    for (unsigned int attempt = 0U; attempt < 256U; ++attempt) {
+        int sn = snprintf(stage_dir, sizeof(stage_dir), "%s/.tmp_%.48s_%lu_%u",
+                          parent_dir, leaf_name, pid_v, attempt);
+        if (sn <= 0 || (size_t)sn >= sizeof(stage_dir)) break;
+        if (mkdir(stage_dir, 0700) == 0) {
+            stage_ok = 1;
+            break;
+        }
+        if (errno != EEXIST) break;
+    }
+    if (!stage_ok) {
+        if (err_buf && err_cap) {
+            snprintf(err_buf, err_cap, "%s", rec_tr(rec_i18n_get_active_lang(), REC_STR_STG_BK_MKDIR_FAIL));
+        }
+        return -2;
+    }
+
+    int mfd = -1;
+    if (verify_checksum) {
+        char sums_path[768];
+        snprintf(sums_path, sizeof(sums_path), "%s/SHA256SUMS", stage_dir);
+        mfd = open(sums_path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+        if (mfd < 0) {
+            cleanup_staging_dir(stage_dir);
+            if (err_buf && err_cap) {
+                snprintf(err_buf, err_cap, "%s", rec_tr(rec_i18n_get_active_lang(), REC_STR_STG_BK_COMMIT_FAIL));
+            }
+            return -3;
+        }
+    }
+
+    uint32_t ok_cnt = 0U;
+    uint32_t saved_mask = 0U;
+    uint64_t total_bytes = 0ULL;
+    for (uint32_t i = 0U; i < REC_BK_PART_COUNT; ++i) {
+        if ((eff_mask & (1U << i)) == 0U) continue;
+        char sp[512], dp[768], hex[65];
+        snprintf(sp, sizeof(sp), "%s/%s", src_dir, kBackupPartsAll[i]);
+        snprintf(dp, sizeof(dp), "%s/%s.img", stage_dir, kBackupPartsAll[i]);
+
+        char bk_msg[128];
+        snprintf(bk_msg, sizeof(bk_msg),
+                 rec_tr(rec_i18n_get_active_lang(), REC_STR_STG_BK_PART_FMT),
+                 kBackupPartsAll[i]);
+        uint32_t pct = (ok_cnt * 90U) / total_wanted;
+        if (progress_cb) {
+            progress_cb(pct, bk_msg, user_ctx);
+        }
+
+        uint64_t written_len = 0ULL;
+        int rc = verify_checksum
+                     ? copy_with_sha256_prog_len(sp, dp, hex, 0ULL, progress_cb, user_ctx,
+                                                 pct, bk_msg, &written_len)
+                     : copy_raw_stream_prog_len(sp, dp, progress_cb, user_ctx,
+                                                pct, bk_msg, &written_len);
+        struct stat st;
+        if (rc != 0 || stat(dp, &st) != 0 || !S_ISREG(st.st_mode) ||
+            (uint64_t)st.st_size != expect_len[i] || written_len != expect_len[i]) {
+            if (mfd >= 0) close(mfd);
+            cleanup_staging_dir(stage_dir);
+            if (err_buf && err_cap) {
+                snprintf(err_buf, err_cap,
+                         rec_tr(rec_i18n_get_active_lang(), REC_STR_STG_BK_IO_FAIL_FMT),
+                         kBackupPartsAll[i]);
+            }
+            return -4;
+        }
+        if (verify_checksum) {
+            char disk_hex[65];
+            if (compute_file_sha256(dp, disk_hex) != 0 || strcmp(disk_hex, hex) != 0) {
+                if (mfd >= 0) close(mfd);
+                cleanup_staging_dir(stage_dir);
+                if (err_buf && err_cap) {
+                    snprintf(err_buf, err_cap,
+                             rec_tr(rec_i18n_get_active_lang(), REC_STR_STG_BK_IO_FAIL_FMT),
+                             kBackupPartsAll[i]);
+                }
+                return -5;
+            }
+            char line[160];
+            int ln = snprintf(line, sizeof(line), "%s  %s.img\n", hex, kBackupPartsAll[i]);
+            if (ln <= 0 || (size_t)ln >= sizeof(line) ||
+                write_all_retry(mfd, (const uint8_t *)line, (size_t)ln) != 0) {
+                close(mfd);
+                cleanup_staging_dir(stage_dir);
+                if (err_buf && err_cap) {
+                    snprintf(err_buf, err_cap, "%s",
+                             rec_tr(rec_i18n_get_active_lang(), REC_STR_STG_BK_COMMIT_FAIL));
+                }
+                return -5;
+            }
+        }
+        total_bytes += (uint64_t)st.st_size;
+        saved_mask |= (1U << i);
+        ok_cnt++;
+    }
+
+    if (mfd >= 0) {
+        int fsrc = fsync(mfd);
+        int clrc = close(mfd);
+        if (fsrc != 0 || clrc != 0) {
+            cleanup_staging_dir(stage_dir);
+            if (err_buf && err_cap) {
+                snprintf(err_buf, err_cap, "%s",
+                         rec_tr(rec_i18n_get_active_lang(), REC_STR_STG_BK_COMMIT_FAIL));
+            }
+            return -5;
+        }
+    }
+
+    if (ok_cnt != total_wanted || saved_mask != eff_mask) {
+        cleanup_staging_dir(stage_dir);
+        if (err_buf && err_cap) {
+            snprintf(err_buf, err_cap, "%s",
+                     rec_tr(rec_i18n_get_active_lang(), REC_STR_STG_BK_COMMIT_FAIL));
+        }
+        return -5;
+    }
+
+    /* Write human- & machine-readable backup manifest and sync staging directory */
+    char man_path[768], man_txt[256];
+    snprintf(man_path, sizeof(man_path), "%s/manifest.txt", stage_dir);
+    snprintf(man_txt, sizeof(man_txt),
+             "format=uniohos-backup-v1\npart_count=%u\npart_mask=0x%03X\nbytes=%llu\nverified=%d\n",
+             ok_cnt, saved_mask, (unsigned long long)total_bytes, verify_checksum ? 1 : 0);
+    if (inplace_write_conf(man_path, man_txt) != 0 || fsync_dir_path(stage_dir) != 0) {
+        cleanup_staging_dir(stage_dir);
+        if (err_buf && err_cap) {
+            snprintf(err_buf, err_cap, "%s",
+                     rec_tr(rec_i18n_get_active_lang(), REC_STR_STG_BK_COMMIT_FAIL));
+        }
+        return -5;
+    }
+
+    /* Atomically publish staging directory -> dst_clean without overwriting existing dir */
+    int pub_rc = atomic_publish_dir_noreplace(stage_dir, dst_clean);
+    if (pub_rc != 0) {
+        cleanup_staging_dir(stage_dir);
+        if (err_buf && err_cap) {
+            snprintf(err_buf, err_cap, "%s",
+                     rec_tr(rec_i18n_get_active_lang(),
+                            pub_rc == -2 ? REC_STR_STG_BK_EXISTS : REC_STR_STG_BK_COMMIT_FAIL));
+        }
+        return (pub_rc == -2) ? -2 : -6;
+    }
+    if (fsync_dir_path(parent_dir) != 0) {
+        if (err_buf && err_cap) {
+            snprintf(err_buf, err_cap, "%s",
+                     rec_tr(rec_i18n_get_active_lang(), REC_STR_STG_BK_COMMIT_FAIL));
+        }
+        return -6;
+    }
+
+    if (progress_cb) {
+        progress_cb(100U, rec_tr(rec_i18n_get_active_lang(), REC_STR_STG_BK_DONE), user_ctx);
+    }
+    if (out_count) *out_count = ok_cnt;
     return 0;
 }
 
@@ -1073,105 +1805,13 @@ int rec_storage_backup_selected_prog(const char *by_name_dir,
                                      void *user_ctx,
                                      uint32_t *out_count,
                                      char *err_buf, size_t err_cap) {
-    if (out_count) *out_count = 0U;
-    uint32_t eff_mask = part_mask & REC_BK_MASK_ALL;
-    if (!dst_backup_dir || !dst_backup_dir[0] || eff_mask == 0U) {
-        if (err_buf && err_cap) {
-            snprintf(err_buf, err_cap, "%s", rec_tr(rec_i18n_get_active_lang(), REC_STR_STG_BK_NO_PARTS));
-        }
-        return -1;
-    }
-    const char *src_dir = (by_name_dir && by_name_dir[0]) ? by_name_dir : "/dev/block/by-name";
-    if (mkdir_p_local(dst_backup_dir, 0700) != 0) {
-        if (err_buf && err_cap) {
-            snprintf(err_buf, err_cap, "%s", rec_tr(rec_i18n_get_active_lang(), REC_STR_STG_BK_MKDIR_FAIL));
-        }
-        return -2;
-    }
-
-    uint32_t total_wanted = 0U;
-    for (uint32_t i = 0U; i < REC_BK_PART_COUNT; ++i) {
-        if (eff_mask & (1U << i)) total_wanted++;
-    }
-
-    int mfd = -1;
-    if (verify_checksum) {
-        char sums_path[512];
-        snprintf(sums_path, sizeof(sums_path), "%s/SHA256SUMS", dst_backup_dir);
-        mfd = open(sums_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
-        if (mfd < 0) return -3;
-    }
-
-    uint32_t ok_cnt = 0U;
-    uint32_t saved_mask = 0U;
-    uint64_t total_bytes = 0ULL;
-    for (uint32_t i = 0U; i < REC_BK_PART_COUNT; ++i) {
-        if ((eff_mask & (1U << i)) == 0U) continue;
-        char sp[512], dp[512], hex[65];
-        snprintf(sp, sizeof(sp), "%s/%s", src_dir, kBackupPartsAll[i]);
-        if (access(sp, R_OK) != 0) continue;
-        snprintf(dp, sizeof(dp), "%s/%s.img", dst_backup_dir, kBackupPartsAll[i]);
-
-        char bk_msg[128];
-        snprintf(bk_msg, sizeof(bk_msg),
-                 rec_tr(rec_i18n_get_active_lang(), REC_STR_STG_BK_PART_FMT),
-                 kBackupPartsAll[i]);
-        uint32_t pct = total_wanted > 0U ? (ok_cnt * 95U) / total_wanted : 10U;
-        if (progress_cb) {
-            progress_cb(pct, bk_msg, user_ctx);
-        }
-
-        int rc = verify_checksum
-                     ? copy_with_sha256_prog(sp, dp, hex, 0ULL, progress_cb, user_ctx, pct, bk_msg)
-                     : copy_raw_stream_prog(sp, dp, progress_cb, user_ctx, pct, bk_msg);
-        if (rc != 0) {
-            if (mfd >= 0) close(mfd);
-            if (err_buf && err_cap) {
-                snprintf(err_buf, err_cap,
-                         rec_tr(rec_i18n_get_active_lang(), REC_STR_STG_BK_IO_FAIL_FMT),
-                         kBackupPartsAll[i]);
-            }
-            return -4;
-        }
-        struct stat st;
-        if (stat(dp, &st) == 0 && st.st_size > 0) {
-            total_bytes += (uint64_t)st.st_size;
-        }
-        if (mfd >= 0) {
-            char line[160];
-            int ln = snprintf(line, sizeof(line), "%s  %s.img\n", hex, kBackupPartsAll[i]);
-            if (ln > 0) {
-                ssize_t wr = write(mfd, line, (size_t)ln);
-                (void)wr;
-            }
-        }
-        saved_mask |= (1U << i);
-        ok_cnt++;
-    }
-    if (mfd >= 0) {
-        (void)fsync(mfd);
-        close(mfd);
-    }
-    if (ok_cnt == 0U) {
-        if (err_buf && err_cap) {
-            snprintf(err_buf, err_cap, "%s", rec_tr(rec_i18n_get_active_lang(), REC_STR_STG_BK_NO_READABLE));
-        }
-        return -4;
-    }
-
-    /* Write human- & machine-readable backup manifest */
-    char man_path[512], man_txt[256];
-    snprintf(man_path, sizeof(man_path), "%s/manifest.txt", dst_backup_dir);
-    snprintf(man_txt, sizeof(man_txt),
-             "format=uniohos-backup-v1\npart_count=%u\npart_mask=0x%03X\nbytes=%llu\nverified=%d\n",
-             ok_cnt, saved_mask, (unsigned long long)total_bytes, verify_checksum ? 1 : 0);
-    (void)inplace_write_conf(man_path, man_txt);
-
-    if (progress_cb) {
-        progress_cb(100U, rec_tr(rec_i18n_get_active_lang(), REC_STR_STG_BK_DONE), user_ctx);
-    }
-    if (out_count) *out_count = ok_cnt;
-    return 0;
+    int req_mnt = (dst_backup_dir &&
+                   (path_is_within_root(dst_backup_dir, "/data") ||
+                    path_is_within_root(dst_backup_dir, "/mnt/otg"))) ? 1 : 0;
+    return rec_storage_backup_selected_strict(by_name_dir, dst_backup_dir, part_mask,
+                                              verify_checksum, NULL, req_mnt,
+                                              progress_cb, user_ctx,
+                                              out_count, err_buf, err_cap);
 }
 
 int rec_storage_backup_selected_ex(const char *by_name_dir,
@@ -1275,77 +1915,364 @@ uint32_t rec_storage_scan_backup_sets(const char *internal_parent,
     return cnt;
 }
 
-int rec_storage_restore_selected_ex(const char *src_backup_dir,
-                                    const char *by_name_dir,
-                                    uint32_t selected_part_mask,
-                                    int verify_checksum,
-                                    rec_task_progress_cb_t progress_cb,
-                                    void *user_ctx,
-                                    uint32_t *out_count,
-                                    char *err_buf, size_t err_cap) {
-    if (out_count) *out_count = 0U;
+static int find_sha256_manifest_entry(const char *sums_txt, const char *part_name,
+                                      char out_hex[65]) {
+    if (!sums_txt || !part_name || !out_hex) return -1;
+    out_hex[0] = '\0';
+    char fname[64];
+    snprintf(fname, sizeof(fname), "%s.img", part_name);
+    size_t flen = strlen(fname);
+
+    const char *line = sums_txt;
+    while (*line) {
+        const char *nl = strchr(line, '\n');
+        size_t llen = nl ? (size_t)(nl - line) : strlen(line);
+        while (llen > 0U && (line[llen - 1U] == '\r' || line[llen - 1U] == ' ' || line[llen - 1U] == '\t')) {
+            llen--;
+        }
+        if (llen == 64U + 2U + flen &&
+            line[64] == ' ' && line[65] == ' ' &&
+            memcmp(line + 66, fname, flen) == 0) {
+            int hex_ok = 1;
+            for (size_t k = 0U; k < 64U; ++k) {
+                if (!isxdigit((unsigned char)line[k])) { hex_ok = 0; break; }
+            }
+            if (hex_ok) {
+                for (size_t k = 0U; k < 64U; ++k) {
+                    out_hex[k] = (char)tolower((unsigned char)line[k]);
+                }
+                out_hex[64] = '\0';
+                return 0;
+            }
+        }
+        if (!nl) break;
+        line = nl + 1;
+    }
+    return -1;
+}
+
+static uint32_t count_mask_bits(uint32_t m) {
+    uint32_t c = 0U;
+    for (uint32_t i = 0U; i < REC_BK_PART_COUNT; ++i) {
+        if (m & (1U << i)) c++;
+    }
+    return c;
+}
+
+static int is_logical_mount_path(const char *p) {
+    if (!p || !p[0]) return 0;
+    for (int id = 0; id < (int)REC_MNT_ENTRY_COUNT; ++id) {
+        const rec_mnt_spec_t *sp = rec_storage_get_mount_spec((rec_mnt_id_t)id);
+        if (sp && sp->is_logical && sp->mount_point &&
+            path_is_within_root(p, sp->mount_point)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int path_matches_block_target(const char *cand_dev, const char *target_dev_path) {
+    if (!cand_dev || !cand_dev[0] || !target_dev_path || !target_dev_path[0]) return 0;
+    if (strcmp(cand_dev, target_dev_path) == 0) return 1;
+    char rp_cand[PATH_MAX], rp_tgt[PATH_MAX];
+    const char *c_cmp = realpath(cand_dev, rp_cand) ? rp_cand : cand_dev;
+    const char *t_cmp = realpath(target_dev_path, rp_tgt) ? rp_tgt : target_dev_path;
+    if (strcmp(c_cmp, t_cmp) == 0) return 1;
+    struct stat st_c, st_t;
+    if (stat(cand_dev, &st_c) == 0 && stat(target_dev_path, &st_t) == 0 &&
+        S_ISBLK(st_c.st_mode) && S_ISBLK(st_t.st_mode) &&
+        st_c.st_rdev == st_t.st_rdev) {
+        return 1;
+    }
+    return 0;
+}
+
+int rec_storage_check_restore_source_conflict(const char *src_backup_dir,
+                                              const char *by_name_dir,
+                                              uint32_t target_mask,
+                                              const char *proc_mounts_path,
+                                              char *err_buf, size_t err_cap) {
     if (!src_backup_dir || !src_backup_dir[0]) return -1;
-    uint32_t want_mask = selected_part_mask & REC_BK_MASK_ALL;
-    if (want_mask == 0U) {
+    if ((target_mask & (REC_BK_BIT_USERDATA | REC_BK_BIT_SUPER)) == 0U) return 0;
+
+    int use_host_rp = (!proc_mounts_path || strcmp(proc_mounts_path, "/proc/mounts") == 0) ? 1 : 0;
+    char resolved_src[512];
+    if (resolve_path_best_effort(src_backup_dir, use_host_rp,
+                                 resolved_src, sizeof(resolved_src)) != 0) {
+        snprintf(resolved_src, sizeof(resolved_src), "%s", src_backup_dir);
+    }
+
+    const char *dst_dir = (by_name_dir && by_name_dir[0]) ? by_name_dir : "/dev/block/by-name";
+
+    if (target_mask & REC_BK_BIT_USERDATA) {
+        if (path_is_within_root(resolved_src, "/data") ||
+            path_is_within_root(src_backup_dir, "/data")) {
+            if (err_buf && err_cap) {
+                snprintf(err_buf, err_cap, "%s",
+                         rec_tr(rec_i18n_get_active_lang(), REC_STR_STG_RS_SELF_CONFLICT));
+            }
+            return -10;
+        }
+    }
+    if (target_mask & REC_BK_BIT_SUPER) {
+        if (is_logical_mount_path(resolved_src) || is_logical_mount_path(src_backup_dir)) {
+            if (err_buf && err_cap) {
+                snprintf(err_buf, err_cap,
+                         rec_tr(rec_i18n_get_active_lang(), REC_STR_STG_RS_TARGET_BUSY_FMT),
+                         "super");
+            }
+            return -10;
+        }
+    }
+
+    char mdev[256], mmp[256], mfst[64], mopts[256];
+    int has_mnt = (find_longest_mount_for_path(resolved_src, proc_mounts_path,
+                                               mdev, sizeof(mdev), mmp, sizeof(mmp),
+                                               mfst, sizeof(mfst), mopts, sizeof(mopts)) == 0);
+    struct stat src_st;
+    int has_src_st = (stat(resolved_src, &src_st) == 0);
+
+    if (target_mask & REC_BK_BIT_USERDATA) {
+        char ud_path[512];
+        snprintf(ud_path, sizeof(ud_path), "%s/userdata", dst_dir);
+        if (has_mnt &&
+            (strcmp(mmp, "/data") == 0 || path_matches_block_target(mdev, ud_path))) {
+            if (err_buf && err_cap) {
+                snprintf(err_buf, err_cap, "%s",
+                         rec_tr(rec_i18n_get_active_lang(), REC_STR_STG_RS_SELF_CONFLICT));
+            }
+            return -10;
+        }
+        struct stat ud_st;
+        if (has_src_st && stat(ud_path, &ud_st) == 0 && S_ISBLK(ud_st.st_mode) &&
+            src_st.st_dev == ud_st.st_rdev) {
+            if (err_buf && err_cap) {
+                snprintf(err_buf, err_cap, "%s",
+                         rec_tr(rec_i18n_get_active_lang(), REC_STR_STG_RS_SELF_CONFLICT));
+            }
+            return -10;
+        }
+    }
+
+    if (target_mask & REC_BK_BIT_SUPER) {
+        char sup_path[512];
+        snprintf(sup_path, sizeof(sup_path), "%s/super", dst_dir);
+        if (has_mnt &&
+            (is_logical_mount_path(mmp) ||
+             strncmp(mdev, "/dev/block/mapper/", 18) == 0 ||
+             strncmp(mdev, "/dev/block/dm-", 14) == 0 ||
+             strncmp(mdev, "/dev/mapper/", 12) == 0 ||
+             path_matches_block_target(mdev, sup_path))) {
+            if (err_buf && err_cap) {
+                snprintf(err_buf, err_cap,
+                         rec_tr(rec_i18n_get_active_lang(), REC_STR_STG_RS_TARGET_BUSY_FMT),
+                         "super");
+            }
+            return -10;
+        }
+        struct stat sup_st;
+        if (has_src_st && stat(sup_path, &sup_st) == 0 && S_ISBLK(sup_st.st_mode) &&
+            src_st.st_dev == sup_st.st_rdev) {
+            if (err_buf && err_cap) {
+                snprintf(err_buf, err_cap,
+                         rec_tr(rec_i18n_get_active_lang(), REC_STR_STG_RS_TARGET_BUSY_FMT),
+                         "super");
+            }
+            return -10;
+        }
+    }
+
+    return 0;
+}
+
+static int verify_restore_targets_unmounted(const char *by_name_dir,
+                                            uint32_t target_mask,
+                                            const char *proc_mounts_path,
+                                            char *err_buf, size_t err_cap) {
+    if ((target_mask & (REC_BK_BIT_USERDATA | REC_BK_BIT_SUPER)) == 0U) return 0;
+
+    char *mt = NULL;
+    if (read_proc_mounts_text(proc_mounts_path, &mt) != 0) {
+        if (err_buf && err_cap) {
+            snprintf(err_buf, err_cap,
+                     rec_tr(rec_i18n_get_active_lang(), REC_STR_STG_RS_TARGET_BUSY_FMT),
+                     (target_mask & REC_BK_BIT_USERDATA) ? "userdata" : "super");
+        }
+        return -11;
+    }
+
+    const char *dst_dir = (by_name_dir && by_name_dir[0]) ? by_name_dir : "/dev/block/by-name";
+    char ud_path[512], sup_path[512];
+    snprintf(ud_path, sizeof(ud_path), "%s/userdata", dst_dir);
+    snprintf(sup_path, sizeof(sup_path), "%s/super", dst_dir);
+
+    const char *busy_part = NULL;
+    const char *line = mt;
+    while (*line) {
+        const char *nl = strchr(line, '\n');
+        size_t llen = nl ? (size_t)(nl - line) : strlen(line);
+        if (llen > 0U && llen < 768U) {
+            char row[768];
+            memcpy(row, line, llen);
+            row[llen] = '\0';
+            char dev[256] = {0}, dir[256] = {0}, fst[64] = {0}, opts[256] = {0};
+            if (sscanf(row, "%255s %255s %63s %255s", dev, dir, fst, opts) >= 3) {
+                if ((target_mask & REC_BK_BIT_USERDATA) != 0U) {
+                    if (strcmp(dir, "/data") == 0 || path_matches_block_target(dev, ud_path)) {
+                        busy_part = "userdata";
+                        break;
+                    }
+                }
+                if ((target_mask & REC_BK_BIT_SUPER) != 0U) {
+                    if (is_logical_mount_path(dir) ||
+                        strncmp(dev, "/dev/block/mapper/", 18) == 0 ||
+                        strncmp(dev, "/dev/block/dm-", 14) == 0 ||
+                        strncmp(dev, "/dev/mapper/", 12) == 0 ||
+                        path_matches_block_target(dev, sup_path)) {
+                        busy_part = "super";
+                        break;
+                    }
+                }
+            }
+        }
+        if (!nl) break;
+        line = nl + 1;
+    }
+    free(mt);
+
+    if (busy_part) {
+        if (err_buf && err_cap) {
+            snprintf(err_buf, err_cap,
+                     rec_tr(rec_i18n_get_active_lang(), REC_STR_STG_RS_TARGET_BUSY_FMT),
+                     busy_part);
+        }
+        return -11;
+    }
+    return 0;
+}
+
+int rec_storage_restore_selected_strict(const char *src_backup_dir,
+                                        const char *by_name_dir,
+                                        uint32_t selected_part_mask,
+                                        int verify_checksum,
+                                        const char *proc_mounts_path,
+                                        rec_restore_prepare_hook_t prepare_hook,
+                                        rec_restore_post_hook_t post_hook,
+                                        void *hook_ctx,
+                                        rec_task_progress_cb_t progress_cb,
+                                        void *user_ctx,
+                                        rec_restore_report_t *out_report,
+                                        char *err_buf, size_t err_cap) {
+    rec_restore_report_t rep;
+    memset(&rep, 0, sizeof(rep));
+    if (out_report) memset(out_report, 0, sizeof(*out_report));
+
+    if (!src_backup_dir || !src_backup_dir[0]) return -1;
+
+    uint32_t eff_mask = 0U;
+    for (uint32_t i = 0U; i < REC_BK_PART_COUNT; ++i) {
+        if ((selected_part_mask & (1U << i)) == 0U) continue;
+        if (!is_restore_safe_backup_part(kBackupPartsAll[i])) continue;
+        eff_mask |= (1U << i);
+    }
+    rep.requested_mask = eff_mask;
+    if (eff_mask == 0U) {
+        rep.prep_failed = 1;
+        if (out_report) *out_report = rep;
         if (err_buf && err_cap) {
             snprintf(err_buf, err_cap, "%s", rec_tr(rec_i18n_get_active_lang(), REC_STR_STG_RS_NO_PARTS));
         }
         return -1;
     }
-    const char *dst_dir = (by_name_dir && by_name_dir[0]) ? by_name_dir : "/dev/block/by-name";
 
-    char sums_txt[4096] = {0};
+    const char *dst_dir = (by_name_dir && by_name_dir[0]) ? by_name_dir : "/dev/block/by-name";
+    uint32_t total_parts = count_mask_bits(eff_mask);
+
+    /* Phase 1: Pre-flight backup manifest, EVERY selected image, sizes, and SHA-256 */
+    char sums_txt[16384];
+    memset(sums_txt, 0, sizeof(sums_txt));
     if (verify_checksum) {
         char sums_path[512];
         snprintf(sums_path, sizeof(sums_path), "%s/SHA256SUMS", src_backup_dir);
         int mfd = open(sums_path, O_RDONLY | O_CLOEXEC);
         if (mfd < 0) {
+            rep.prep_failed = 1;
+            rep.unexecuted_mask = eff_mask;
+            rep.unexecuted_count = total_parts;
+            if (out_report) *out_report = rep;
             if (err_buf && err_cap) {
-                snprintf(err_buf, err_cap, "%s", rec_tr(rec_i18n_get_active_lang(), REC_STR_STG_RS_NO_MANIFEST));
+                snprintf(err_buf, err_cap, "%s",
+                         rec_tr(rec_i18n_get_active_lang(), REC_STR_STG_RS_NO_MANIFEST));
             }
             return -2;
         }
-        ssize_t sr = read(mfd, sums_txt, sizeof(sums_txt) - 1U);
+        size_t sgot = 0U;
+        while (sgot < sizeof(sums_txt) - 1U) {
+            ssize_t sr = read(mfd, sums_txt + sgot, sizeof(sums_txt) - 1U - sgot);
+            if (sr < 0) {
+                if (errno == EINTR) continue;
+                close(mfd);
+                rep.prep_failed = 1;
+                rep.unexecuted_mask = eff_mask;
+                rep.unexecuted_count = total_parts;
+                if (out_report) *out_report = rep;
+                return -3;
+            }
+            if (sr == 0) break;
+            sgot += (size_t)sr;
+        }
         close(mfd);
-        if (sr <= 0) return -3;
-        sums_txt[sr] = '\0';
+        if (sgot == 0U) {
+            rep.prep_failed = 1;
+            rep.unexecuted_mask = eff_mask;
+            rep.unexecuted_count = total_parts;
+            if (out_report) *out_report = rep;
+            if (err_buf && err_cap) {
+                snprintf(err_buf, err_cap, "%s",
+                         rec_tr(rec_i18n_get_active_lang(), REC_STR_STG_RS_NO_MANIFEST));
+            }
+            return -3;
+        }
+        sums_txt[sgot] = '\0';
     }
 
-    uint32_t present_mask = 0U;
-    uint32_t total_parts = 0U;
+    if (verify_checksum && progress_cb) {
+        progress_cb(10U, rec_tr(rec_i18n_get_active_lang(), REC_STR_STG_RS_VERIFYING), user_ctx);
+    }
+
+    uint64_t img_sizes[REC_BK_PART_COUNT];
+    memset(img_sizes, 0, sizeof(img_sizes));
     for (uint32_t i = 0U; i < REC_BK_PART_COUNT; ++i) {
-        if ((want_mask & (1U << i)) == 0U) continue;
-        if (!is_restore_safe_backup_part(kBackupPartsAll[i])) continue;
+        if ((eff_mask & (1U << i)) == 0U) continue;
         char img_p[512];
         snprintf(img_p, sizeof(img_p), "%s/%s.img", src_backup_dir, kBackupPartsAll[i]);
-        if (verify_checksum) {
-            char name_tag[64];
-            snprintf(name_tag, sizeof(name_tag), "  %s.img", kBackupPartsAll[i]);
-            if (strstr(sums_txt, name_tag) != NULL) {
-                present_mask |= (1U << i);
-                total_parts++;
+        struct stat ist;
+        if (stat(img_p, &ist) != 0 || !S_ISREG(ist.st_mode) || ist.st_size <= 0 ||
+            access(img_p, R_OK) != 0) {
+            rep.prep_failed = 1;
+            rep.failed_mask = (1U << i);
+            rep.failed_count = 1U;
+            rep.unexecuted_mask = eff_mask & ~(1U << i);
+            rep.unexecuted_count = count_mask_bits(rep.unexecuted_mask);
+            if (out_report) *out_report = rep;
+            if (err_buf && err_cap) {
+                snprintf(err_buf, err_cap,
+                         rec_tr(rec_i18n_get_active_lang(), REC_STR_STG_RS_MISSING_IMG_FMT),
+                         kBackupPartsAll[i]);
             }
-        } else if (access(img_p, R_OK) == 0) {
-            present_mask |= (1U << i);
-            total_parts++;
+            return -4;
         }
-    }
-    if (present_mask == 0U) {
-        if (err_buf && err_cap) {
-            snprintf(err_buf, err_cap, "%s", rec_tr(rec_i18n_get_active_lang(), REC_STR_STG_RS_NO_IMAGES));
-        }
-        return -3;
-    }
+        img_sizes[i] = (uint64_t)ist.st_size;
 
-    if (verify_checksum) {
-        if (progress_cb) {
-            progress_cb(10U, rec_tr(rec_i18n_get_active_lang(), REC_STR_STG_RS_VERIFYING), user_ctx);
-        }
-        for (uint32_t i = 0U; i < REC_BK_PART_COUNT; ++i) {
-            if ((present_mask & (1U << i)) == 0U) continue;
-            char img_p[512], actual_hex[65], expect_tag[112];
-            snprintf(img_p, sizeof(img_p), "%s/%s.img", src_backup_dir, kBackupPartsAll[i]);
-            if (compute_file_sha256(img_p, actual_hex) != 0) {
+        if (verify_checksum) {
+            char expect_hex[65], actual_hex[65];
+            if (find_sha256_manifest_entry(sums_txt, kBackupPartsAll[i], expect_hex) != 0) {
+                rep.prep_failed = 1;
+                rep.failed_mask = (1U << i);
+                rep.failed_count = 1U;
+                rep.unexecuted_mask = eff_mask & ~(1U << i);
+                rep.unexecuted_count = count_mask_bits(rep.unexecuted_mask);
+                if (out_report) *out_report = rep;
                 if (err_buf && err_cap) {
                     snprintf(err_buf, err_cap,
                              rec_tr(rec_i18n_get_active_lang(), REC_STR_STG_RS_MISSING_IMG_FMT),
@@ -1353,8 +2280,14 @@ int rec_storage_restore_selected_ex(const char *src_backup_dir,
                 }
                 return -4;
             }
-            snprintf(expect_tag, sizeof(expect_tag), "%s  %s.img", actual_hex, kBackupPartsAll[i]);
-            if (strstr(sums_txt, expect_tag) == NULL) {
+            if (compute_file_sha256(img_p, actual_hex) != 0 ||
+                !rec_ct_memeq((const uint8_t *)actual_hex, (const uint8_t *)expect_hex, 64U)) {
+                rep.prep_failed = 1;
+                rep.failed_mask = (1U << i);
+                rep.failed_count = 1U;
+                rep.unexecuted_mask = eff_mask & ~(1U << i);
+                rep.unexecuted_count = count_mask_bits(rep.unexecuted_mask);
+                if (out_report) *out_report = rep;
                 if (err_buf && err_cap) {
                     snprintf(err_buf, err_cap,
                              rec_tr(rec_i18n_get_active_lang(), REC_STR_STG_RS_HASH_MISMATCH_FMT),
@@ -1365,47 +2298,196 @@ int rec_storage_restore_selected_ex(const char *src_backup_dir,
         }
     }
 
-    uint32_t restored = 0U;
-    size_t buf_sz = 0U;
-    uint8_t *buf = alloc_storage_io_buf(&buf_sz);
-    if (!buf) return -8;
+    /* Phase 2: Prevent self-destructive restore (e.g. backup on target userdata/super) */
+    if (rec_storage_check_restore_source_conflict(src_backup_dir, dst_dir, eff_mask,
+                                                  proc_mounts_path, err_buf, err_cap) != 0) {
+        rep.prep_failed = 1;
+        rep.unexecuted_mask = eff_mask;
+        rep.unexecuted_count = total_parts;
+        if (out_report) *out_report = rep;
+        return -10;
+    }
+
+    /* Phase 3: Platform preparation (stop users, sync, strict umount, dm-linear teardown) */
+    if (prepare_hook) {
+        char prep_err[192] = "";
+        if (prepare_hook(eff_mask, src_backup_dir, dst_dir, hook_ctx,
+                         prep_err, sizeof(prep_err)) != 0) {
+            rep.prep_failed = 1;
+            rep.unexecuted_mask = eff_mask;
+            rep.unexecuted_count = total_parts;
+            if (out_report) *out_report = rep;
+            if (err_buf && err_cap) {
+                snprintf(err_buf, err_cap, "%s",
+                         prep_err[0]
+                             ? prep_err
+                             : rec_tr(rec_i18n_get_active_lang(), REC_STR_STG_RS_TARGET_BUSY_FMT));
+            }
+            return -11;
+        }
+    }
+
+    /* Phase 4: Verify userdata/super targets are genuinely unmounted before exclusive open */
+    if (verify_restore_targets_unmounted(dst_dir, eff_mask, proc_mounts_path,
+                                         err_buf, err_cap) != 0) {
+        rep.prep_failed = 1;
+        rep.unexecuted_mask = eff_mask;
+        rep.unexecuted_count = total_parts;
+        if (out_report) *out_report = rep;
+        return -11;
+    }
+
+    /* Phase 5: Pre-flight ALL targets BEFORE first write (open exclusively + verify capacity) */
+    int dfds[REC_BK_PART_COUNT];
+    for (uint32_t i = 0U; i < REC_BK_PART_COUNT; ++i) dfds[i] = -1;
 
     for (uint32_t i = 0U; i < REC_BK_PART_COUNT; ++i) {
-        if ((present_mask & (1U << i)) == 0U) continue;
-        char img_p[512], part_p[512];
-        snprintf(img_p, sizeof(img_p), "%s/%s.img", src_backup_dir, kBackupPartsAll[i]);
+        if ((eff_mask & (1U << i)) == 0U) continue;
+        char part_p[512];
         snprintf(part_p, sizeof(part_p), "%s/%s", dst_dir, kBackupPartsAll[i]);
+        struct stat tst;
+        if (stat(part_p, &tst) != 0 || (!S_ISBLK(tst.st_mode) && !S_ISREG(tst.st_mode))) {
+            for (uint32_t j = 0U; j < i; ++j) {
+                if (dfds[j] >= 0) { close(dfds[j]); dfds[j] = -1; }
+            }
+            rep.prep_failed = 1;
+            rep.failed_mask = (1U << i);
+            rep.failed_count = 1U;
+            rep.unexecuted_mask = eff_mask & ~(1U << i);
+            rep.unexecuted_count = count_mask_bits(rep.unexecuted_mask);
+            if (out_report) *out_report = rep;
+            if (err_buf && err_cap) {
+                snprintf(err_buf, err_cap,
+                         rec_tr(rec_i18n_get_active_lang(), REC_STR_STG_FL_OPEN_TGT_FMT),
+                         kBackupPartsAll[i]);
+            }
+            return -6;
+        }
+
+        int open_flags = O_WRONLY | O_CLOEXEC;
+        if (S_ISBLK(tst.st_mode)) open_flags |= O_EXCL;
+        int dfd = open(part_p, open_flags);
+        if (dfd < 0) {
+            int oe = errno;
+            for (uint32_t j = 0U; j < i; ++j) {
+                if (dfds[j] >= 0) { close(dfds[j]); dfds[j] = -1; }
+            }
+            rep.prep_failed = 1;
+            rep.failed_mask = (1U << i);
+            rep.failed_count = 1U;
+            rep.unexecuted_mask = eff_mask & ~(1U << i);
+            rep.unexecuted_count = count_mask_bits(rep.unexecuted_mask);
+            if (out_report) *out_report = rep;
+            if (err_buf && err_cap) {
+                snprintf(err_buf, err_cap,
+                         rec_tr(rec_i18n_get_active_lang(),
+                                oe == EBUSY ? REC_STR_STG_RS_TARGET_BUSY_FMT : REC_STR_STG_FL_OPEN_TGT_FMT),
+                         kBackupPartsAll[i]);
+            }
+            return (oe == EBUSY) ? -12 : -6;
+        }
+
+        uint64_t cap_bytes = 0ULL;
+        if (S_ISBLK(tst.st_mode)) {
+            if (ioctl(dfd, BLKGETSIZE64, &cap_bytes) != 0) cap_bytes = 0ULL;
+        } else {
+            if (flock(dfd, LOCK_EX | LOCK_NB) != 0) {
+                close(dfd);
+                for (uint32_t j = 0U; j < i; ++j) {
+                    if (dfds[j] >= 0) { close(dfds[j]); dfds[j] = -1; }
+                }
+                rep.prep_failed = 1;
+                rep.failed_mask = (1U << i);
+                rep.failed_count = 1U;
+                rep.unexecuted_mask = eff_mask & ~(1U << i);
+                rep.unexecuted_count = count_mask_bits(rep.unexecuted_mask);
+                if (out_report) *out_report = rep;
+                if (err_buf && err_cap) {
+                    snprintf(err_buf, err_cap,
+                             rec_tr(rec_i18n_get_active_lang(), REC_STR_STG_RS_TARGET_BUSY_FMT),
+                             kBackupPartsAll[i]);
+                }
+                return -12;
+            }
+            cap_bytes = (tst.st_size > 0) ? (uint64_t)tst.st_size : 0ULL;
+        }
+
+        if (cap_bytes < img_sizes[i]) {
+            close(dfd);
+            for (uint32_t j = 0U; j < i; ++j) {
+                if (dfds[j] >= 0) { close(dfds[j]); dfds[j] = -1; }
+            }
+            rep.prep_failed = 1;
+            rep.failed_mask = (1U << i);
+            rep.failed_count = 1U;
+            rep.unexecuted_mask = eff_mask & ~(1U << i);
+            rep.unexecuted_count = count_mask_bits(rep.unexecuted_mask);
+            if (out_report) *out_report = rep;
+            if (err_buf && err_cap) {
+                snprintf(err_buf, err_cap,
+                         rec_tr(rec_i18n_get_active_lang(), REC_STR_STG_RS_CAP_TOO_SMALL_FMT),
+                         kBackupPartsAll[i]);
+            }
+            return -7;
+        }
+        dfds[i] = dfd;
+    }
+
+    size_t buf_sz = 0U;
+    uint8_t *buf = alloc_storage_io_buf(&buf_sz);
+    if (!buf) {
+        for (uint32_t j = 0U; j < REC_BK_PART_COUNT; ++j) {
+            if (dfds[j] >= 0) { close(dfds[j]); dfds[j] = -1; }
+        }
+        rep.prep_failed = 1;
+        rep.unexecuted_mask = eff_mask;
+        rep.unexecuted_count = total_parts;
+        if (out_report) *out_report = rep;
+        return -8;
+    }
+
+    /* Phase 6: Write EVERY selected partition, checking read, write, length, fsync, and close */
+    int write_rc = 0;
+    const char *first_fail_part = NULL;
+    for (uint32_t i = 0U; i < REC_BK_PART_COUNT; ++i) {
+        if ((eff_mask & (1U << i)) == 0U) continue;
+        char img_p[512];
+        snprintf(img_p, sizeof(img_p), "%s/%s.img", src_backup_dir, kBackupPartsAll[i]);
 
         char rmsg[128];
         snprintf(rmsg, sizeof(rmsg),
                  rec_tr(rec_i18n_get_active_lang(), REC_STR_STG_RS_PART_FMT),
                  kBackupPartsAll[i]);
-        uint32_t pct = 20U + (total_parts > 0U ? (restored * 75U) / total_parts : 0U);
+        uint32_t pct = 20U + (total_parts > 0U ? (rep.succeeded_count * 75U) / total_parts : 0U);
         if (progress_cb) {
             progress_cb(pct, rmsg, user_ctx);
         }
 
         int sfd = open(img_p, O_RDONLY | O_CLOEXEC);
-        if (sfd < 0) { free(buf); return -6; }
+        if (sfd < 0) {
+            rep.failed_mask |= (1U << i);
+            rep.failed_count++;
+            first_fail_part = kBackupPartsAll[i];
+            write_rc = -6;
+            break;
+        }
         (void)posix_fadvise(sfd, 0, 0, POSIX_FADV_SEQUENTIAL);
-        int dfd = open(part_p, O_WRONLY | O_CLOEXEC);
-        if (dfd < 0) { close(sfd); continue; }
 
+        int dfd = dfds[i];
+        int part_err = 0;
         uint64_t written_part = 0ULL;
         uint64_t next_cb = REC_STORAGE_WDT_STEP_BYTES;
         for (;;) {
             ssize_t r = read(sfd, buf, buf_sz);
             if (r < 0) {
                 if (errno == EINTR) continue;
-                free(buf);
-                close(dfd); close(sfd);
-                return -8;
+                part_err = -8;
+                break;
             }
             if (r == 0) break;
             if (write_all_retry(dfd, buf, (size_t)r) != 0) {
-                free(buf);
-                close(dfd); close(sfd);
-                return -9;
+                part_err = -9;
+                break;
             }
             written_part += (uint64_t)r;
             if (progress_cb && written_part >= next_cb) {
@@ -1413,17 +2495,96 @@ int rec_storage_restore_selected_ex(const char *src_backup_dir,
                 next_cb = written_part + REC_STORAGE_WDT_STEP_BYTES;
             }
         }
-        (void)fsync(dfd);
-        close(dfd);
         close(sfd);
-        restored++;
+
+        if (part_err == 0 && written_part != img_sizes[i]) {
+            part_err = -9;
+        }
+        if (part_err == 0 && fsync(dfd) != 0) {
+            part_err = -13;
+        }
+        int clrc = close(dfd);
+        dfds[i] = -1;
+        if (part_err == 0 && clrc != 0) {
+            part_err = -13;
+        }
+
+        if (part_err != 0) {
+            rep.failed_mask |= (1U << i);
+            rep.failed_count++;
+            first_fail_part = kBackupPartsAll[i];
+            write_rc = part_err;
+            break;
+        }
+        rep.succeeded_mask |= (1U << i);
+        rep.succeeded_count++;
     }
+
     free(buf);
-    if (progress_cb && restored > 0U) {
+    for (uint32_t j = 0U; j < REC_BK_PART_COUNT; ++j) {
+        if (dfds[j] >= 0) { close(dfds[j]); dfds[j] = -1; }
+    }
+
+    rep.unexecuted_mask = eff_mask & ~(rep.succeeded_mask | rep.failed_mask);
+    rep.unexecuted_count = count_mask_bits(rep.unexecuted_mask);
+
+    /* Phase 7: Post-restore hook (re-probe filesystems & rebuild dm-linear mappings) */
+    int post_rc = 0;
+    char post_err[192] = "";
+    if (post_hook && (rep.succeeded_mask != 0U || rep.failed_mask != 0U)) {
+        post_rc = post_hook(rep.succeeded_mask, rep.failed_mask, dst_dir, hook_ctx,
+                            post_err, sizeof(post_err));
+    }
+
+    if (out_report) *out_report = rep;
+
+    /* NEVER report 100% success if ANY selected item failed, remained unexecuted, or post_hook failed */
+    if (write_rc != 0 || rep.succeeded_mask != eff_mask ||
+        rep.failed_count != 0U || rep.unexecuted_count != 0U) {
+        if (err_buf && err_cap) {
+            char summary[192];
+            snprintf(summary, sizeof(summary),
+                     rec_tr(rec_i18n_get_active_lang(), REC_STR_STG_RS_PARTIAL_FMT),
+                     rep.succeeded_count, rep.failed_count, rep.unexecuted_count);
+            if (first_fail_part) {
+                snprintf(err_buf, err_cap, "%s [%s]", summary, first_fail_part);
+            } else {
+                snprintf(err_buf, err_cap, "%s", summary);
+            }
+        }
+        return (write_rc != 0) ? write_rc : -14;
+    }
+
+    if (post_rc != 0) {
+        if (err_buf && err_cap) {
+            snprintf(err_buf, err_cap, "%s",
+                     post_err[0] ? post_err : "post-restore reprobe/remap failed");
+        }
+        return -15;
+    }
+
+    if (progress_cb) {
         progress_cb(100U, rec_tr(rec_i18n_get_active_lang(), REC_STR_STG_RS_DONE), user_ctx);
     }
-    if (out_count) *out_count = restored;
-    return restored > 0U ? 0 : -7;
+    return 0;
+}
+
+int rec_storage_restore_selected_ex(const char *src_backup_dir,
+                                    const char *by_name_dir,
+                                    uint32_t selected_part_mask,
+                                    int verify_checksum,
+                                    rec_task_progress_cb_t progress_cb,
+                                    void *user_ctx,
+                                    uint32_t *out_count,
+                                    char *err_buf, size_t err_cap) {
+    rec_restore_report_t rep;
+    int rc = rec_storage_restore_selected_strict(src_backup_dir, by_name_dir,
+                                                 selected_part_mask, verify_checksum,
+                                                 NULL, NULL, NULL, NULL,
+                                                 progress_cb, user_ctx,
+                                                 &rep, err_buf, err_cap);
+    if (out_count) *out_count = rep.succeeded_count;
+    return rc;
 }
 
 int rec_storage_restore_backup_ex(const char *src_backup_dir,
@@ -1431,8 +2592,64 @@ int rec_storage_restore_backup_ex(const char *src_backup_dir,
                                   int verify_checksum,
                                   uint32_t *out_count,
                                   char *err_buf, size_t err_cap) {
+    if (out_count) *out_count = 0U;
+    if (!src_backup_dir || !src_backup_dir[0]) return -1;
+
+    uint32_t avail_mask = 0U;
+    if (verify_checksum) {
+        char sums_path[512];
+        snprintf(sums_path, sizeof(sums_path), "%s/SHA256SUMS", src_backup_dir);
+        int mfd = open(sums_path, O_RDONLY | O_CLOEXEC);
+        if (mfd < 0) {
+            if (err_buf && err_cap) {
+                snprintf(err_buf, err_cap, "%s",
+                         rec_tr(rec_i18n_get_active_lang(), REC_STR_STG_RS_NO_MANIFEST));
+            }
+            return -2;
+        }
+        char sums_txt[16384];
+        size_t sgot = 0U;
+        while (sgot < sizeof(sums_txt) - 1U) {
+            ssize_t sr = read(mfd, sums_txt + sgot, sizeof(sums_txt) - 1U - sgot);
+            if (sr < 0) {
+                if (errno == EINTR) continue;
+                close(mfd);
+                return -3;
+            }
+            if (sr == 0) break;
+            sgot += (size_t)sr;
+        }
+        close(mfd);
+        sums_txt[sgot] = '\0';
+        for (uint32_t i = 0U; i < REC_BK_PART_COUNT; ++i) {
+            if (!is_restore_safe_backup_part(kBackupPartsAll[i])) continue;
+            char hex[65];
+            if (find_sha256_manifest_entry(sums_txt, kBackupPartsAll[i], hex) == 0) {
+                avail_mask |= (1U << i);
+            }
+        }
+    } else {
+        for (uint32_t i = 0U; i < REC_BK_PART_COUNT; ++i) {
+            if (!is_restore_safe_backup_part(kBackupPartsAll[i])) continue;
+            char img_p[512];
+            snprintf(img_p, sizeof(img_p), "%s/%s.img", src_backup_dir, kBackupPartsAll[i]);
+            struct stat st;
+            if (stat(img_p, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0) {
+                avail_mask |= (1U << i);
+            }
+        }
+    }
+
+    if (avail_mask == 0U) {
+        if (err_buf && err_cap) {
+            snprintf(err_buf, err_cap, "%s",
+                     rec_tr(rec_i18n_get_active_lang(), REC_STR_STG_RS_NO_IMAGES));
+        }
+        return -3;
+    }
+
     return rec_storage_restore_selected_ex(src_backup_dir, by_name_dir,
-                                           REC_BK_MASK_ALL, verify_checksum,
+                                           avail_mask, verify_checksum,
                                            NULL, NULL, out_count, err_buf, err_cap);
 }
 
@@ -1440,8 +2657,9 @@ int rec_storage_restore_boot_chain_b(const char *src_backup_dir,
                                      const char *by_name_dir,
                                      uint32_t *out_count,
                                      char *err_buf, size_t err_cap) {
-    return rec_storage_restore_backup_ex(src_backup_dir, by_name_dir,
-                                         1, out_count, err_buf, err_cap);
+    return rec_storage_restore_selected_ex(src_backup_dir, by_name_dir,
+                                           0x07U, 1, NULL, NULL,
+                                           out_count, err_buf, err_cap);
 }
 
 int rec_storage_is_img_flash_target_allowed(const char *part_name, int *out_is_logical) {
@@ -3653,6 +4871,7 @@ static int run_installer_script(const char *script_path, const char *arg1,
         char *envp[] = {
             "PATH=/bin:/sbin:/usr/bin",
             "LD_LIBRARY_PATH=/lib:/lib64:/lib64/platformsdk:/lib64/chipset-sdk-sp",
+            "PAEONIA_RECOVERY=23",
             "UNIOHOS_RECOVERY=23",
             mod_env,
             NULL

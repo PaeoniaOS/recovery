@@ -39,6 +39,8 @@ typedef enum {
     FB_EXIT_REBOOT_BOOTLOADER = 4
 } rec_fb_exit_mode_t;
 
+typedef int (*rec_fb_battery_refresh_cb_t)(int *out_valid, int *out_pct, void *user_ctx);
+
 typedef struct {
     char dev_by_name_dir[256];
     char mapper_dir[256];
@@ -54,15 +56,19 @@ typedef struct {
     size_t pending_dl_expect;
 
     int has_lp_meta;
+    int lp_state_uncertain;    /* 1 after unconfirmed super rollback: blocks all write ops until resync */
     uint32_t lp_slot_idx;
     rec_lp_metadata_t lp_meta;
+    const rec_lp_io_ops_t *lp_io_ops;
     rec_dm_map_hook_t dm_test_hook;
     rec_dm_teardown_hook_t dm_teardown_hook;
     void *dm_test_ctx;
     uint32_t super_dm_teardowns;
 
     int battery_valid;
-    int battery_pct;           /* < 15% blocks flash & logical partition CRUD */
+    int battery_pct;           /* < 15% or unknown (!battery_valid) blocks flash & logical partition CRUD */
+    rec_fb_battery_refresh_cb_t battery_refresh_cb;
+    void *battery_refresh_ctx;
 
     /* Multi-packet INFO output buffer for `getvar:all` */
     uint32_t info_count;

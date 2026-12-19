@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0
- * rec_i18n.c - Refined Concise Bilingual Dictionary for UniOHOS Recovery.
+ * rec_i18n.c - Refined Concise Bilingual Dictionary for PaeoniaOS Recovery.
  * Zero U+00B7 middle dots, zero verbose parenthetical clutter.
  */
 #include "rec_i18n.h"
@@ -13,7 +13,7 @@ typedef struct {
 } rec_i18n_pair_t;
 
 static const rec_i18n_pair_t kDict[REC_STR_COUNT] = {
-    [REC_STR_BRAND_TITLE]            = { "UniOHOS 系统恢复", "UniOHOS Recovery" },
+    [REC_STR_BRAND_TITLE]            = { "PaeoniaOS 系统恢复", "PaeoniaOS Recovery" },
     [REC_STR_SLOT_120HZ_FMT]         = { "槽位 %s", "Slot %s" },
     [REC_STR_USB_READY]              = { "USB 就绪", "USB Ready" },
     [REC_STR_USB_PIN_LOCKED]         = { "密码保护", "PIN Guard" },
@@ -438,7 +438,24 @@ static const rec_i18n_pair_t kDict[REC_STR_COUNT] = {
     [REC_STR_FAULT_DATA_OK]               = { "已只读采集", "Read-only collected" },
     [REC_STR_FAULT_DATA_PARTIAL]          = { "部分加密或受限，已跳过", "Partially locked, skipped" },
     [REC_STR_FAULT_DATA_LOCKED]           = { "未挂载或已加密，已安全跳过", "Unmounted or locked, skipped" },
-    [REC_STR_FAULT_MIRROR_NONE]           = { "未同步 (可通过电脑端拉取)", "Not copied (pull via PC)" }
+    [REC_STR_FAULT_MIRROR_NONE]           = { "未同步 (可通过电脑端拉取)", "Not copied (pull via PC)" },
+
+    /* Safe Backup, Restore, Telemetry & Slot Guard Messages */
+    [REC_STR_STG_BK_EXISTS]               = { "备份目录已存在，已拒绝覆盖复用", "Backup directory already exists; refusing overwrite" },
+    [REC_STR_STG_BK_NOT_MOUNTED]          = { "目标存储未真实挂载或不可写，禁止备份到内存盘", "Target storage is not mounted read-write; refusing tmpfs backup" },
+    [REC_STR_STG_BK_MISSING_PART_FMT]     = { "缺少或无法读取所选分区：%s", "Selected partition missing or unreadable: %s" },
+    [REC_STR_STG_BK_COMMIT_FAIL]          = { "备份持久化校验或原子提交失败", "Backup persistence verification or commit failed" },
+    [REC_STR_STG_RS_SELF_CONFLICT]        = { "备份源位于目标 Data 分区上，禁止原地自毁还原", "Backup source resides on target userdata; self-overwrite blocked" },
+    [REC_STR_STG_RS_TARGET_BUSY_FMT]      = { "目标分区未卸载或无法独占访问：%s", "Target partition busy or not exclusively available: %s" },
+    [REC_STR_STG_RS_CAP_TOO_SMALL_FMT]    = { "目标分区容量不足：%s", "Target partition capacity too small: %s" },
+    [REC_STR_STG_RS_PARTIAL_FMT]          = { "还原未完全成功 (成功 %u，失败 %u，未执行 %u)", "Restore incomplete (ok %u, failed %u, skipped %u)" },
+    [REC_STR_MSG_RESTORE_SELF_BLOCKED]    = { "内部备份不可原地还原 Data，请先复制至 USB OTG 后还原", "Internal backup cannot restore userdata in-place; copy to USB OTG first" },
+    [REC_STR_MSG_POWER_UNKNOWN_BLOCK]     = { "电量遥测未知，已暂停写盘操作，请连接充电器后重试", "Battery telemetry unknown; write paused, connect charger and retry" },
+    [REC_STR_MSG_POWER_LOW_BLOCK_FMT]     = { "电量低于 %d%% (%d%%)，已暂停写盘操作，请充电后重试", "Battery below %d%% (%d%%); write paused, charge and retry" },
+    [REC_STR_MSG_SLOT_UNKNOWN_BLOCK]      = { "启动槽位未知或冲突，已停止自动选槽与写盘操作", "Active slot unknown or conflicting; auto slot selection and writes blocked" },
+    [REC_STR_MSG_WIPE_BCB_CLEAR_FAIL]     = { "擦除已完成，但清除启动标志校验失败，已停留恢复模式防循环擦除", "Wipe finished, but clearing BCB failed verification; staying in Recovery" },
+    [REC_STR_MSG_SUPER_REMAP_FAIL]        = { "动态分区写入后重建映射失败，请检查 super 状态后重试", "Failed to remap logical partitions after super restore" },
+    [REC_STR_MSG_REBOOT_MISC_FAIL]        = { "清除或写入启动控制块失败，已中止重启并停留在恢复模式", "Failed clearing or writing misc BCB/DJBC; reboot aborted" }
 };
 
 void rec_i18n_set_active_lang(rec_lang_t lang) {

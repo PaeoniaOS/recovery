@@ -1,7 +1,9 @@
 /* SPDX-License-Identifier: Apache-2.0
- * rec_sdf_icons.c - `16x` (4x4 Subpixel) Analytical SDF Vector Renderer.
+ * rec_sdf_icons.c - `16x` (4x4 Subpixel) Analytical SDF Vector Renderer
+ * for PaeoniaOS Recovery (reusing the official 3-channel peony SDF).
  */
 #include "rec_sdf_icons.h"
+#include "rec_intro_anim.h"
 
 #include <math.h>
 #include <stdlib.h>
@@ -112,25 +114,83 @@ static uint32_t pm_to_argb8888(pm_rgba_t c) {
     return (ua << 24) | (ur << 16) | (ug << 8) | ub;
 }
 
-/* Official UniOHOS Logo (`viewBox 0 0 1024 1024`):
- *   - Upper ring: `circle(cx=512, cy=442, r=192, stroke-width=72)`
- *   - Lower cradle arc: `arc(cx=512, cy=442, r=316, 36 deg..144 deg, sw=72, round cap, #0A59F7)` */
-static pm_rgba_t sample_official_uniohos_logo(float sx, float sy,
-                                              float box_x, float box_y, float box_sz,
-                                              uint32_t ring_rgb24, pm_rgba_t base) {
-    float scale = 1024.0f / box_sz;
-    float vx = (sx - box_x) * scale;
-    float vy = (sy - box_y) * scale;
+/* Cached read-only handle to the shared 3-channel PaeoniaOS peony SDF */
+typedef struct {
+    const uint8_t *planes;
+    int w;
+    int h;
+    float spread;
+    float x0;
+    float y0;
+    float x1;
+    float y1;
+} peony_sdf_ref_t;
 
-    float d_ring_px = sd_ring(vx, vy, 512.0f, 442.0f, 192.0f, 36.0f) / scale;
-    float d_arc_px  = sd_arc_round(vx, vy, 512.0f, 442.0f, 316.0f,
-                                   (float)(0.5 * M_PI), (float)(0.3 * M_PI), 36.0f) / scale;
+static inline float sample_peony_ch(const uint8_t *plane, int w, int h, float fx, float fy) {
+    if (fx < 0.0f) fx = 0.0f;
+    else if (fx > (float)(w - 1)) fx = (float)(w - 1);
+    if (fy < 0.0f) fy = 0.0f;
+    else if (fy > (float)(h - 1)) fy = (float)(h - 1);
+    int ix0 = (int)fx;
+    int iy0 = (int)fy;
+    int ix1 = (ix0 + 1 < w) ? (ix0 + 1) : ix0;
+    int iy1 = (iy0 + 1 < h) ? (iy0 + 1) : iy0;
+    float wx = fx - (float)ix0;
+    float wy = fy - (float)iy0;
+    const uint8_t *r0 = plane + iy0 * w;
+    const uint8_t *r1 = plane + iy1 * w;
+    float top = (float)r0[ix0] + ((float)r0[ix1] - (float)r0[ix0]) * wx;
+    float bot = (float)r1[ix0] + ((float)r1[ix1] - (float)r1[ix0]) * wx;
+    return (top + (bot - top) * wy) * (1.0f / 255.0f);
+}
 
-    if (d_ring_px <= 0.0f) {
-        base = pm_over(base, pm_from_hex(ring_rgb24, 1.0f));
+/* Official PaeoniaOS 3-channel flat peony SDF (draw order: Red -> Pink -> Green):
+ *   Ch0 Crimson #D62846 (5 main petals)
+ *   Ch1 Blush   #F38FA3 (inner petal accent)
+ *   Ch2 Jade    #23644C (leaf) */
+static pm_rgba_t sample_official_peony_logo(const peony_sdf_ref_t *sdf,
+                                            float sx, float sy,
+                                            float box_cx, float box_cy, float box_sz,
+                                            pm_rgba_t base) {
+    if (!sdf || !sdf->planes || sdf->w <= 0 || sdf->h <= 0 || box_sz <= 0.0f) return base;
+    float rig_w = sdf->x1 - sdf->x0;
+    float rig_h = sdf->y1 - sdf->y0;
+    if (rig_w <= 0.0f || rig_h <= 0.0f) return base;
+    float rig_max = rig_w > rig_h ? rig_w : rig_h;
+    float px_per_rig = box_sz / rig_max;
+    float rig_cx = 0.5f * (sdf->x0 + sdf->x1);
+    float rig_cy = 0.5f * (sdf->y0 + sdf->y1);
+
+    float rx = rig_cx + (sx - box_cx) / px_per_rig;
+    float ry = rig_cy + (sy - box_cy) / px_per_rig;
+    float tx = (rx - sdf->x0) * ((float)sdf->w / rig_w) - 0.5f;
+    float ty = (ry - sdf->y0) * ((float)sdf->h / rig_h) - 0.5f;
+    if (tx < -0.5f || tx > (float)sdf->w - 0.5f ||
+        ty < -0.5f || ty > (float)sdf->h - 0.5f) {
+        return base;
     }
-    if (d_arc_px <= 0.0f) {
-        base = pm_over(base, pm_from_hex(0x0A59F7U, 1.0f));
+
+    size_t ch_sz = (size_t)sdf->w * (size_t)sdf->h;
+    const uint8_t *p_red   = sdf->planes;
+    const uint8_t *p_pink  = sdf->planes + ch_sz;
+    const uint8_t *p_green = sdf->planes + 2U * ch_sz;
+    const float sd_scale = 2.0f * sdf->spread * px_per_rig;
+    const float inv_aa = 1.0f / 0.85f;
+
+    float er = sample_peony_ch(p_red, sdf->w, sdf->h, tx, ty);
+    float sdr = (0.5f - er) * sd_scale;
+    if (sdr < 0.7f) {
+        base = pm_over(base, pm_from_hex(0xD62846U, clampf01(0.5f - sdr * inv_aa)));
+    }
+    float ep = sample_peony_ch(p_pink, sdf->w, sdf->h, tx, ty);
+    float sdp = (0.5f - ep) * sd_scale;
+    if (sdp < 0.7f) {
+        base = pm_over(base, pm_from_hex(0xF38FA3U, clampf01(0.5f - sdp * inv_aa)));
+    }
+    float eg = sample_peony_ch(p_green, sdf->w, sdf->h, tx, ty);
+    float sdg = (0.5f - eg) * sd_scale;
+    if (sdg < 0.7f) {
+        base = pm_over(base, pm_from_hex(0x23644CU, clampf01(0.5f - sdg * inv_aa)));
     }
     return base;
 }
@@ -144,7 +204,8 @@ static float sd_folder_glyph(float lx, float ly) {
 }
 
 static pm_rgba_t eval_subpixel(rec_icon_id_t id, float x, float y,
-                               int w, int h, int dark, int batt_pct) {
+                               int w, int h, int dark, int batt_pct,
+                               const peony_sdf_ref_t *peony_sdf) {
     pm_rgba_t col = pm_zero();
 
     if (id == REC_ICON_BRAND_HALO) {
@@ -153,20 +214,17 @@ static pm_rgba_t eval_subpixel(rec_icon_id_t id, float x, float y,
         if (dist < 107.0f) {
             float t = clampf01(1.0f - (dist / 107.0f));
             float glow_a = (t * t) * (t * t) * (dark ? 0.24f : 0.14f);
-            col = pm_over(col, pm_from_hex(0x0A59F7U, glow_a));
+            col = pm_over(col, pm_from_hex(0xD62846U, glow_a));
         }
         float d_disc = dist - 88.0f;
         if (d_disc <= 0.0f) {
-            uint32_t disc_bg = dark ? 0x151922U : 0xFFFFFFU;
+            uint32_t disc_bg = dark ? 0x171316U : 0xFFFFFFU;
             col = pm_over(col, pm_from_hex(disc_bg, 1.0f));
             if (d_disc >= -1.4f) {
-                uint32_t rim_hex = dark ? 0xFFFFFFU : 0x0A59F7U;
-                float rim_a = dark ? 0.11f : 0.12f;
-                col = pm_over(col, pm_from_hex(rim_hex, rim_a));
+                col = pm_over(col, pm_from_hex(0xD62846U, dark ? 0.24f : 0.14f));
             }
         }
-        uint32_t ring_col = dark ? 0xFFFFFFU : 0x182431U;
-        col = sample_official_uniohos_logo(x, y, 36.0f, 36.0f, 144.0f, ring_col, col);
+        col = sample_official_peony_logo(peony_sdf, x, y, 108.0f, 108.0f, 128.0f, col);
         return col;
     }
 
@@ -174,27 +232,27 @@ static pm_rgba_t eval_subpixel(rec_icon_id_t id, float x, float y,
         float cx = 84.0f, cy = 84.0f;
         float d_disc = sd_circle(x, y, cx, cy, 74.0f);
         if (d_disc <= 0.0f) {
-            uint32_t disc_bg = dark ? 0x182030U : 0xFFFFFFU;
-            col = pm_over(col, pm_from_hex(disc_bg, dark ? 0.85f : 0.94f));
+            uint32_t disc_bg = dark ? 0x171316U : 0xFFFFFFU;
+            col = pm_over(col, pm_from_hex(disc_bg, dark ? 0.88f : 0.94f));
             if (d_disc >= -1.5f) {
-                col = pm_over(col, pm_from_hex(dark ? 0xFFFFFFU : 0x0A59F7U, 0.14f));
+                col = pm_over(col, pm_from_hex(0xD62846U, dark ? 0.26f : 0.16f));
             }
         }
-        uint32_t ring_col = dark ? 0xFFFFFFU : 0x182431U;
-        col = sample_official_uniohos_logo(x, y, 24.0f, 24.0f, 120.0f, ring_col, col);
+        col = sample_official_peony_logo(peony_sdf, x, y, 84.0f, 84.0f, 104.0f, col);
         return col;
     }
 
     if (id == REC_ICON_PULSE_FB) {
-        /* 168x168 glowing Fastbootd center emblem */
+        /* 168x168 glowing Fastbootd crimson center emblem */
         float cx = 84.0f, cy = 84.0f;
         float dist = sqrtf((x - cx) * (x - cx) + (y - cy) * (y - cy));
+        uint32_t fb_hex = dark ? 0xD62846U : 0xC82140U;
         if (dist < 82.0f) {
             float t = clampf01(1.0f - (dist / 82.0f));
-            col = pm_over(col, pm_from_hex(0x0A59F7U, (t * t) * (dark ? 0.34f : 0.20f)));
+            col = pm_over(col, pm_from_hex(fb_hex, (t * t) * (dark ? 0.34f : 0.20f)));
         }
         if (dist <= 58.0f) {
-            col = pm_over(col, pm_from_hex(0x0A59F7U, 1.0f));
+            col = pm_over(col, pm_from_hex(fb_hex, 1.0f));
         }
         float lx = x / 1.68f;
         float ly = y / 1.68f;
@@ -217,59 +275,59 @@ static pm_rgba_t eval_subpixel(rec_icon_id_t id, float x, float y,
         float lx = x / s;
         float ly = y / s;
 
-        uint32_t bg_hex = 0x0A59F7U;
+        uint32_t bg_hex = 0xD62846U;
         float bg_opa = 0.15f;
-        uint32_t fg_hex = 0x0A59F7U;
+        uint32_t fg_hex = 0xD62846U;
 
         switch (id) {
             case REC_ICON_TILE_REBOOT:
                 bg_hex = 0xFFFFFFU; bg_opa = 0.20f; fg_hex = 0xFFFFFFU;
                 break;
             case REC_ICON_TILE_UPDATE:
-                bg_hex = dark ? 0x3B82F6U : 0x0A59F7U;
+                bg_hex = dark ? 0xF38FA3U : 0xD62846U;
                 bg_opa = dark ? 0.19f : 0.12f;
-                fg_hex = dark ? 0x5498FFU : 0x0A59F7U;
+                fg_hex = dark ? 0xF38FA3U : 0xD62846U;
                 break;
             case REC_ICON_TILE_BKFLASH:
-                bg_hex = 0x6366F1U;
+                bg_hex = dark ? 0xC084FCU : 0x7E3AF2U;
                 bg_opa = dark ? 0.20f : 0.12f;
-                fg_hex = dark ? 0x818CF8U : 0x4F46E5U;
+                fg_hex = dark ? 0xC084FCU : 0x7E3AF2U;
                 break;
             case REC_ICON_TILE_WIPE:
-                bg_hex = 0xE84026U;
+                bg_hex = dark ? 0xFF7849U : 0xDC4C1EU;
                 bg_opa = dark ? 0.19f : 0.11f;
-                fg_hex = dark ? 0xFF6B57U : 0xE84026U;
+                fg_hex = dark ? 0xFF7849U : 0xDC4C1EU;
                 break;
             case REC_ICON_ROW_MOUNT:
-                bg_hex = 0x00A870U;
+                bg_hex = dark ? 0x34B388U : 0x23644CU;
                 bg_opa = dark ? 0.19f : 0.12f;
-                fg_hex = dark ? 0x34D399U : 0x00A870U;
+                fg_hex = dark ? 0x34B388U : 0x23644CU;
                 break;
             case REC_ICON_ROW_FILEMGR:
-                bg_hex = 0xF59E0BU;
+                bg_hex = dark ? 0xF5B041U : 0xC97B10U;
                 bg_opa = dark ? 0.20f : 0.13f;
-                fg_hex = dark ? 0xFBBF24U : 0xD97706U;
+                fg_hex = dark ? 0xF5B041U : 0xC97B10U;
                 break;
             case REC_ICON_ROW_TERMINAL:
-                bg_hex = 0x8B5CF6U;
+                bg_hex = dark ? 0xB088F9U : 0x6D4AFFU;
                 bg_opa = dark ? 0.20f : 0.12f;
-                fg_hex = dark ? 0xA78BFAU : 0x7C3AEDU;
+                fg_hex = dark ? 0xB088F9U : 0x6D4AFFU;
                 break;
             case REC_ICON_ROW_WIFI:
-                bg_hex = 0x0A59F7U;
-                bg_opa = dark ? 0.22f : 0.12f;
-                fg_hex = dark ? 0x60A5FAU : 0x0A59F7U;
+                bg_hex = dark ? 0xF47292U : 0xC82140U;
+                bg_opa = dark ? 0.20f : 0.12f;
+                fg_hex = dark ? 0xF47292U : 0xC82140U;
                 break;
             case REC_ICON_ROW_ADVANCED:
-                bg_hex = 0x0EA5E9U;
+                bg_hex = dark ? 0x45C4B0U : 0x1B7F79U;
                 bg_opa = dark ? 0.19f : 0.12f;
-                fg_hex = dark ? 0x38BDF8U : 0x0284C7U;
+                fg_hex = dark ? 0x45C4B0U : 0x1B7F79U;
                 break;
             case REC_ICON_ROW_SETTINGS:
             default:
-                bg_hex = 0x64748BU;
-                bg_opa = dark ? 0.22f : 0.12f;
-                fg_hex = dark ? 0xCBD5E1U : 0x475569U;
+                bg_hex = dark ? 0xCFC6CAU : 0x5C5358U;
+                bg_opa = dark ? 0.20f : 0.12f;
+                fg_hex = dark ? 0xCFC6CAU : 0x5C5358U;
                 break;
         }
 
@@ -378,7 +436,7 @@ static pm_rgba_t eval_subpixel(rec_icon_id_t id, float x, float y,
                                      22.0f + 12.8f * ca, 22.0f + 12.8f * sa,
                                      22.0f + 17.2f * ca, 22.0f + 17.2f * sa, 1.9f));
         }
-        if (d <= 0.0f) col = pm_from_hex(0xFBBF24U, 1.0f);
+        if (d <= 0.0f) col = pm_from_hex(0xF5B041U, 1.0f);
         return col;
     }
 
@@ -386,13 +444,13 @@ static pm_rgba_t eval_subpixel(rec_icon_id_t id, float x, float y,
         float outer = sd_circle(x, y, 22.5f, 22.0f, 13.5f);
         float cut   = sd_circle(x, y, 28.5f, 17.0f, 11.8f);
         if (maxf_s(outer, -cut) <= 0.0f) {
-            col = pm_from_hex(0x182431U, 1.0f);
+            col = pm_from_hex(0x1F171AU, 1.0f);
         }
         return col;
     }
 
     if (id == REC_ICON_LANG) {
-        uint32_t fg = dark ? 0xE2E8F0U : 0x182431U;
+        uint32_t fg = dark ? 0xF2ECF0U : 0x1F171AU;
         float d = sd_ring(x, y, 18.0f, 18.0f, 12.5f, 1.4f);
         d = minf_s(d, sd_segment(x, y, 6.0f, 18.0f, 30.0f, 18.0f, 1.3f));
         float ex = (x - 18.0f) * 1.95f;
@@ -404,7 +462,7 @@ static pm_rgba_t eval_subpixel(rec_icon_id_t id, float x, float y,
     }
 
     if (id == REC_ICON_BATTERY) {
-        uint32_t frame_col = dark ? 0xCBD5E1U : 0x334155U;
+        uint32_t frame_col = dark ? 0xCFC6CAU : 0x5C5358U;
         float outline = fabsf(sd_round_box(x, y, 23.0f, 14.0f, 20.0f, 10.5f, 5.0f)) - 1.3f;
         float nub = sd_round_box(x, y, 46.8f, 14.0f, 2.0f, 4.8f, 1.5f);
         if (minf_s(outline, nub) <= 0.0f) {
@@ -416,14 +474,14 @@ static pm_rgba_t eval_subpixel(rec_icon_id_t id, float x, float y,
         if (fw < 4.0f) fw = 4.0f;
         float fill = sd_round_box(x, y, 7.5f + fw * 0.5f, 14.0f, fw * 0.5f, 6.2f, 2.8f);
         if (fill <= 0.0f) {
-            uint32_t fcol = (pct <= 20) ? 0xEF4444U : (dark ? 0x34D399U : 0x00A870U);
+            uint32_t fcol = (pct <= 20) ? 0xFF6A3DU : (dark ? 0x34B388U : 0x23644CU);
             col = pm_over(col, pm_from_hex(fcol, 1.0f));
         }
         return col;
     }
 
     if (id == REC_ICON_CHEVRON_R) {
-        uint32_t fg = dark ? 0x64748BU : 0x94A3B8U;
+        uint32_t fg = dark ? 0x82757CU : 0x9E9198U;
         float d1 = sd_segment(x, y, 14.0f, 9.5f, 23.0f, 18.0f, 2.0f);
         float d2 = sd_segment(x, y, 23.0f, 18.0f, 14.0f, 26.5f, 2.0f);
         if (minf_s(d1, d2) <= 0.0f) col = pm_from_hex(fg, 1.0f);
@@ -442,7 +500,7 @@ static pm_rgba_t eval_subpixel(rec_icon_id_t id, float x, float y,
     }
 
     if (id == REC_ICON_FASTBOOT) {
-        uint32_t fg = dark ? 0x4C8DFFU : 0x0A59F7U;
+        uint32_t fg = dark ? 0xD62846U : 0xC82140U;
         float d = sd_segment(x, y, 25.0f, 7.0f, 13.0f, 23.5f, 2.3f);
         d = minf_s(d, sd_segment(x, y, 13.0f, 23.5f, 23.5f, 23.5f, 2.3f));
         d = minf_s(d, sd_segment(x, y, 23.5f, 23.5f, 19.0f, 37.0f, 2.3f));
@@ -453,7 +511,7 @@ static pm_rgba_t eval_subpixel(rec_icon_id_t id, float x, float y,
     }
 
     if (id == REC_ICON_POWER) {
-        uint32_t fg = dark ? 0xFF6B57U : 0xE84026U;
+        uint32_t fg = dark ? 0xFF7849U : 0xDC4C1EU;
         float arc  = sd_arc_round(x, y, 22.0f, 23.5f, 12.5f,
                                   (float)(0.5 * M_PI), (float)(0.74 * M_PI), 2.3f);
         float stem = sd_segment(x, y, 22.0f, 7.5f, 22.0f, 21.5f, 2.4f);
@@ -462,10 +520,10 @@ static pm_rgba_t eval_subpixel(rec_icon_id_t id, float x, float y,
     }
 
     if (id == REC_ICON_CHECK) {
-        /* 44x44 Blue Circle + White Checkmark for Radio Modals */
+        /* 44x44 Crimson Circle + White Checkmark for Radio Modals */
         float c = sd_circle(x, y, 22.0f, 22.0f, 19.0f);
         if (c <= 0.0f) {
-            col = pm_over(col, pm_from_hex(0x0A59F7U, 1.0f));
+            col = pm_over(col, pm_from_hex(0xD62846U, 1.0f));
         }
         float ck1 = sd_segment(x, y, 13.5f, 22.5f, 19.5f, 28.5f, 2.5f);
         float ck2 = sd_segment(x, y, 19.5f, 28.5f, 31.0f, 16.0f, 2.5f);
@@ -478,7 +536,7 @@ static pm_rgba_t eval_subpixel(rec_icon_id_t id, float x, float y,
     if (id == REC_ICON_FOLDER_SM) {
         /* 48x48 Folder icon for File Manager directory rows */
         float s = 48.0f / 100.0f;
-        uint32_t fg = dark ? 0xFBBF24U : 0xD97706U;
+        uint32_t fg = dark ? 0xF5B041U : 0xC97B10U;
         if (sd_folder_glyph(x / s, y / s) <= 0.0f) {
             col = pm_from_hex(fg, 1.0f);
         }
@@ -489,7 +547,7 @@ static pm_rgba_t eval_subpixel(rec_icon_id_t id, float x, float y,
         /* 48x48 Package / Image document icon for File Manager file rows */
         float s = 48.0f / 100.0f;
         float lx = x / s, ly = y / s;
-        uint32_t fg = dark ? 0x60A5FAU : 0x0A59F7U;
+        uint32_t fg = dark ? 0xF38FA3U : 0xD62846U;
         float doc = fabsf(sd_round_box(lx, ly, 50.0f, 50.0f, 20.0f, 24.0f, 7.0f)) - 3.4f;
         float l1  = sd_segment(lx, ly, 39.0f, 44.0f, 61.0f, 44.0f, 3.0f);
         float l2  = sd_segment(lx, ly, 39.0f, 56.0f, 55.0f, 56.0f, 3.0f);
@@ -501,7 +559,7 @@ static pm_rgba_t eval_subpixel(rec_icon_id_t id, float x, float y,
 
     if (id == REC_ICON_NAV_BACK) {
         /* 56x56 Crisp minimalist rounded left chevron for bottom navigation bar */
-        uint32_t fg = dark ? 0xE5EAF3U : 0x1A1D24U;
+        uint32_t fg = dark ? 0xF2ECF0U : 0x1F171AU;
         float a1 = sd_segment(x, y, 35.0f, 12.0f, 19.0f, 28.0f, 3.1f);
         float a2 = sd_segment(x, y, 19.0f, 28.0f, 35.0f, 44.0f, 3.1f);
         if (minf_s(a1, a2) <= 0.0f) {
@@ -512,7 +570,7 @@ static pm_rgba_t eval_subpixel(rec_icon_id_t id, float x, float y,
 
     if (id == REC_ICON_NAV_HOME) {
         /* 56x56 Crisp minimalist circular ring Home icon for bottom navigation bar */
-        uint32_t fg = dark ? 0xE5EAF3U : 0x1A1D24U;
+        uint32_t fg = dark ? 0xF2ECF0U : 0x1F171AU;
         float ring = fabsf(sd_circle(x, y, 28.0f, 28.0f, 16.0f)) - 3.1f;
         if (ring <= 0.0f) {
             col = pm_from_hex(fg, 1.0f);
@@ -569,6 +627,14 @@ static int render_single_icon_16x(rec_icon_atlas_t *atlas, rec_icon_id_t id,
         if (!atlas->pixels[id]) return -1;
     }
 
+    peony_sdf_ref_t peony_sdf;
+    memset(&peony_sdf, 0, sizeof(peony_sdf));
+    if (id == REC_ICON_BRAND_HALO || id == REC_ICON_BRAND_LOCK) {
+        peony_sdf.planes = rec_intro_get_icon_sdf_planes(
+            &peony_sdf.w, &peony_sdf.h, &peony_sdf.spread,
+            &peony_sdf.x0, &peony_sdf.y0, &peony_sdf.x1, &peony_sdf.y1);
+    }
+
     uint32_t *dst = atlas->pixels[id];
     for (int py = 0; py < h; ++py) {
         for (int px = 0; px < w; ++px) {
@@ -577,7 +643,7 @@ static int render_single_icon_16x(rec_icon_atlas_t *atlas, rec_icon_id_t id,
                 float fy = (float)py + ((float)sy + 0.5f) * 0.25f;
                 for (int sx = 0; sx < 4; ++sx) {
                     float fx = (float)px + ((float)sx + 0.5f) * 0.25f;
-                    pm_rgba_t s = eval_subpixel(id, fx, fy, w, h, dark, batt_pct);
+                    pm_rgba_t s = eval_subpixel(id, fx, fy, w, h, dark, batt_pct, &peony_sdf);
                     acc.r += s.r;
                     acc.g += s.g;
                     acc.b += s.b;

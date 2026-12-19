@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0
  * test_charger_mode.c - Comprehensive 3-Mode Host & Red-Team Unit Tests
- * for UniOHOS Recovery `--mode=charger` OLED Off-Mode Charger Core (`10B.6`).
+ * for PaeoniaOS Recovery `--mode=charger` OLED Off-Mode Charger Core (`10B.6`).
  *
  * Covers:
  *   1. `--mode=charger`, `--mode charger`, explicit non-charger CLI override,
@@ -403,7 +403,8 @@ static void test_telemetry_sanitization(void) {
     t.temp_valid = 1;
     t.batt_temp_deci_c = 520;
     rec_charger_sanitize_telemetry(&t);
-    CHECK(t.capacity_pct == 0 && t.capacity_valid == 1, "extreme capacity -5 clamped to 0");
+    CHECK(t.capacity_valid == 0 && t.capacity_pct == 0,
+          "P1-08: out-of-range raw capacity -5 invalidated (capacity_valid=0)");
     CHECK(t.power_mw == 0, "negative power_mw clamped to 0");
     CHECK(t.temp_valid == 1 && t.temp_abnormal == 1, "52.0C flagged temp_abnormal");
 
@@ -417,10 +418,28 @@ static void test_telemetry_sanitization(void) {
     t.temp_valid = 1;
     t.batt_temp_deci_c = 9999;
     rec_charger_sanitize_telemetry(&t);
-    CHECK(t.capacity_pct == 100 && t.is_full == 1 && t.speed == REC_CHG_SPEED_FULL,
-          "extreme capacity 105 clamped to 100 and marked FULL");
+    CHECK(t.capacity_valid == 0 && t.capacity_pct == 0 &&
+          t.is_full == 0 && t.speed != REC_CHG_SPEED_FULL,
+          "P1-08: out-of-range raw capacity 105 invalidated and NOT marked FULL");
     CHECK(t.power_mw == 240000, "absurd power_mw clamped to 240W");
-    CHECK(t.temp_valid == 0 && t.temp_abnormal == 0, "out-of-range temp 999.9C invalidated safely");
+    CHECK(t.temp_valid == 0 && t.batt_temp_deci_c == 0 && t.temp_abnormal == 0,
+          "P1-08: out-of-range temp 999.9C invalidated safely");
+
+    /* Strict [-200..800] deci-C physical bounds */
+    memset(&t, 0, sizeof(t));
+    t.online_valid = 1; t.usb_online = 1; t.temp_valid = 1; t.batt_temp_deci_c = 801;
+    rec_charger_sanitize_telemetry(&t);
+    CHECK(t.temp_valid == 0 && t.batt_temp_deci_c == 0, "P1-08: 80.1C (>800 deci-C) invalidated");
+
+    memset(&t, 0, sizeof(t));
+    t.online_valid = 1; t.usb_online = 1; t.temp_valid = 1; t.batt_temp_deci_c = -201;
+    rec_charger_sanitize_telemetry(&t);
+    CHECK(t.temp_valid == 0 && t.batt_temp_deci_c == 0, "P1-08: -20.1C (<-200 deci-C) invalidated");
+
+    memset(&t, 0, sizeof(t));
+    t.online_valid = 1; t.usb_online = 1; t.temp_valid = 1; t.batt_temp_deci_c = 800;
+    rec_charger_sanitize_telemetry(&t);
+    CHECK(t.temp_valid == 1 && t.temp_abnormal == 1, "P1-08: +80.0C boundary valid and flagged abnormal");
 
     /* Unplugged telemetry MUST clear power_valid/power_mw so discharging draw is not shown as charging wattage */
     memset(&t, 0, sizeof(t));
@@ -503,8 +522,10 @@ static void test_oled_renderer_and_burnin_shift(void) {
           rec_charger_has_all_glyphs("Hold Power 3s to Boot") == 1 &&
           rec_charger_has_all_glyphs("温度异常") == 1 &&
           rec_charger_has_all_glyphs("Temp Alert") == 1 &&
+          rec_charger_has_all_glyphs("开机异常") == 1 &&
+          rec_charger_has_all_glyphs("Boot Blocked") == 1 &&
           rec_charger_has_all_glyphs("88.5W   32.4\xC2\xB0""C") == 1,
-          "100% glyph coverage for hints, thermal alerts, and telemetry readouts");
+          "100% glyph coverage for hints, thermal alerts, boot-block alerts, and telemetry readouts");
 
     /* 2. Full 1440x3200 OLED render validation: pure black > 90% + burn-in shift + extremes */
     const uint32_t W = 1440U, H = 3200U;
@@ -558,35 +579,31 @@ static void test_oled_renderer_and_burnin_shift(void) {
               s_en.black_ratio_permille > 900U && s_en.lit_pixels > 10000ULL,
               "1440x3200 EN + hold bar + temp alert keeps pure-black ratio > 90%");
 
-        /* Extreme -5 / 105 / missing sysfs rendering parity */
-        rec_charger_fsm_t f_neg, f_zero, f_over, f_full, f_miss;
+        /* Out-of-range -5 / 105 invalidate capacity_valid -> render --% identically to unknown capacity */
+        rec_charger_fsm_t f_neg, f_unk, f_over, f_miss;
         rec_charger_fsm_init(&f_neg, NULL, 0ULL);
-        rec_charger_fsm_init(&f_zero, NULL, 0ULL);
+        rec_charger_fsm_init(&f_unk, NULL, 0ULL);
         rec_charger_fsm_init(&f_over, NULL, 0ULL);
-        rec_charger_fsm_init(&f_full, NULL, 0ULL);
         rec_charger_fsm_init(&f_miss, NULL, 0ULL);
 
         rec_charger_telemetry_t tn = tel; tn.capacity_pct = -5;
-        rec_charger_telemetry_t tz = tel; tz.capacity_pct = 0;
+        rec_charger_telemetry_t tu = tel; tu.capacity_valid = 0; tu.capacity_pct = 0;
         rec_charger_telemetry_t to = tel; to.capacity_pct = 105;
-        rec_charger_telemetry_t tf = tel; tf.capacity_pct = 100;
         rec_charger_telemetry_t tm; memset(&tm, 0, sizeof(tm));
 
         (void)rec_charger_fsm_update_telemetry(&f_neg, &tn, 0ULL);
-        (void)rec_charger_fsm_update_telemetry(&f_zero, &tz, 0ULL);
+        (void)rec_charger_fsm_update_telemetry(&f_unk, &tu, 0ULL);
         (void)rec_charger_fsm_update_telemetry(&f_over, &to, 0ULL);
-        (void)rec_charger_fsm_update_telemetry(&f_full, &tf, 0ULL);
         (void)rec_charger_fsm_update_telemetry(&f_miss, &tm, 0ULL);
 
-        rec_charger_render_stats_t sn, sz, so, sf, sm;
+        rec_charger_render_stats_t sn, su, so, sm;
         CHECK(rec_charger_render_frame(fb, 360U, 800U, &f_neg, REC_LANG_ZH, 0ULL, &sn) == 0 &&
-              rec_charger_render_frame(fb, 360U, 800U, &f_zero, REC_LANG_ZH, 0ULL, &sz) == 0 &&
-              sn.frame_crc32 == sz.frame_crc32 && sn.black_ratio_permille > 900U,
-              "extreme capacity -5 renders byte-identically to 0%");
+              rec_charger_render_frame(fb, 360U, 800U, &f_unk, REC_LANG_ZH, 0ULL, &su) == 0 &&
+              sn.frame_crc32 == su.frame_crc32 && sn.black_ratio_permille > 900U,
+              "P1-08: out-of-range capacity -5 renders --% identically to invalid capacity");
         CHECK(rec_charger_render_frame(fb, 360U, 800U, &f_over, REC_LANG_ZH, 0ULL, &so) == 0 &&
-              rec_charger_render_frame(fb, 360U, 800U, &f_full, REC_LANG_ZH, 0ULL, &sf) == 0 &&
-              so.frame_crc32 == sf.frame_crc32 && so.black_ratio_permille > 900U,
-              "extreme capacity 105 renders byte-identically to 100%");
+              so.frame_crc32 == su.frame_crc32 && so.black_ratio_permille > 900U,
+              "P1-08: out-of-range capacity 105 renders --% identically to invalid capacity");
         CHECK(rec_charger_render_frame(fb, 360U, 800U, &f_miss, REC_LANG_EN, 0ULL, &sm) == 0 &&
               sm.black_ratio_permille > 900U && sm.lit_pixels > 500ULL,
               "missing sysfs renders safe --% OLED fallback (>90% pure black)");
@@ -636,8 +653,173 @@ static void test_oled_renderer_and_burnin_shift(void) {
     }
 }
 
+static void test_p1_08_boot_safety_priority(void) {
+    rec_charger_config_t cfg;
+    rec_charger_config_default(&cfg);
+
+    rec_charger_telemetry_t safe_tel;
+    memset(&safe_tel, 0, sizeof(safe_tel));
+    safe_tel.online_valid = 1;
+    safe_tel.charger_online = 1;
+    safe_tel.usb_online = 1;
+    safe_tel.capacity_valid = 1;
+    safe_tel.capacity_pct = 12;
+    safe_tel.power_valid = 1;
+    safe_tel.power_mw = 18000;
+    safe_tel.temp_valid = 1;
+    safe_tel.batt_temp_deci_c = 310;
+
+    /* 1. No telemetry -> blocks long-press >= 3s boot */
+    rec_charger_fsm_t fsm;
+    rec_charger_fsm_init(&fsm, &cfg, 1000ULL);
+    (void)rec_charger_fsm_on_key(&fsm, REC_CHG_KEY_POWER, 1, 1000ULL);
+    (void)rec_charger_fsm_tick(&fsm, 4500ULL);
+    CHECK(fsm.pending_action == REC_CHG_ACT_NONE &&
+          rec_charger_fsm_boot_block_reason(&fsm) == REC_CHG_BOOT_BLOCK_NO_TELEMETRY &&
+          fsm.last_boot_block_reason == REC_CHG_BOOT_BLOCK_NO_TELEMETRY,
+          "P1-08: blocks >=3s long-press boot when telemetry is missing");
+
+    /* 2. Low battery (<5%) -> blocks long-press boot, whereas 5% passes */
+    rec_charger_fsm_init(&fsm, &cfg, 1000ULL);
+    rec_charger_telemetry_t low_tel = safe_tel;
+    low_tel.capacity_pct = 4;
+    (void)rec_charger_fsm_update_telemetry(&fsm, &low_tel, 1000ULL);
+    (void)rec_charger_fsm_on_key(&fsm, REC_CHG_KEY_POWER, 1, 2000ULL);
+    (void)rec_charger_fsm_tick(&fsm, 5500ULL);
+    CHECK(fsm.pending_action == REC_CHG_ACT_NONE &&
+          rec_charger_fsm_boot_block_reason(&fsm) == REC_CHG_BOOT_BLOCK_LOW_BATTERY,
+          "P1-08: blocks >=3s long-press boot at 4% low battery");
+    low_tel.capacity_pct = REC_CHG_MIN_BOOT_CAPACITY_PCT;
+    (void)rec_charger_fsm_update_telemetry(&fsm, &low_tel, 6000ULL);
+    CHECK(rec_charger_fsm_can_boot(&fsm) == 1,
+          "P1-08: allows boot once battery reaches 5% threshold with safe temp & power");
+
+    /* 3. Overheat (>=48.0C), freezing (<=0.0C), and invalid/out-of-range temp (999.9C) block boot */
+    rec_charger_fsm_init(&fsm, &cfg, 1000ULL);
+    rec_charger_telemetry_t hot_tel = safe_tel;
+    hot_tel.batt_temp_deci_c = 495;
+    (void)rec_charger_fsm_update_telemetry(&fsm, &hot_tel, 1000ULL);
+    (void)rec_charger_fsm_on_key(&fsm, REC_CHG_KEY_POWER, 1, 2000ULL);
+    (void)rec_charger_fsm_tick(&fsm, 5500ULL);
+    CHECK(fsm.pending_action == REC_CHG_ACT_NONE &&
+          rec_charger_fsm_boot_block_reason(&fsm) == REC_CHG_BOOT_BLOCK_TEMP_ABNORMAL,
+          "P1-08: blocks >=3s long-press boot on overheat (49.5C)");
+
+    rec_charger_telemetry_t cold_tel = safe_tel;
+    cold_tel.batt_temp_deci_c = -10;
+    (void)rec_charger_fsm_update_telemetry(&fsm, &cold_tel, 6000ULL);
+    (void)rec_charger_fsm_tick(&fsm, 9500ULL);
+    CHECK(fsm.pending_action == REC_CHG_ACT_NONE &&
+          rec_charger_fsm_boot_block_reason(&fsm) == REC_CHG_BOOT_BLOCK_TEMP_ABNORMAL,
+          "P1-08: blocks >=3s long-press boot on freezing (-1.0C)");
+
+    rec_charger_telemetry_t bad_t = safe_tel;
+    bad_t.batt_temp_deci_c = 9999;
+    (void)rec_charger_fsm_update_telemetry(&fsm, &bad_t, 10000ULL);
+    (void)rec_charger_fsm_tick(&fsm, 13500ULL);
+    CHECK(fsm.pending_action == REC_CHG_ACT_NONE &&
+          rec_charger_fsm_boot_block_reason(&fsm) == REC_CHG_BOOT_BLOCK_TEMP_UNKNOWN,
+          "P1-08: blocks >=3s long-press boot when temp sensor is invalid (999.9C)");
+
+    rec_charger_telemetry_t bad_cap = safe_tel;
+    bad_cap.capacity_pct = 105;
+    (void)rec_charger_fsm_update_telemetry(&fsm, &bad_cap, 14000ULL);
+    (void)rec_charger_fsm_tick(&fsm, 17500ULL);
+    CHECK(fsm.pending_action == REC_CHG_ACT_NONE &&
+          fsm.tel.capacity_valid == 0 &&
+          rec_charger_fsm_boot_block_reason(&fsm) == REC_CHG_BOOT_BLOCK_LOW_BATTERY,
+          "P1-08: blocks >=3s long-press boot when raw capacity=105 is out of range");
+
+    /* MISC_CLEAR_FAIL remains sticky across telemetry polls and clears on next Power key press */
+    rec_charger_fsm_init(&fsm, &cfg, 1000ULL);
+    (void)rec_charger_fsm_update_telemetry(&fsm, &safe_tel, 1000ULL);
+    fsm.last_boot_block_reason = REC_CHG_BOOT_BLOCK_MISC_CLEAR_FAIL;
+    (void)rec_charger_fsm_update_telemetry(&fsm, &safe_tel, 1500ULL);
+    CHECK(fsm.last_boot_block_reason == REC_CHG_BOOT_BLOCK_MISC_CLEAR_FAIL,
+          "P1-06: MISC_CLEAR_FAIL banner stays visible across subsequent telemetry updates");
+    (void)rec_charger_fsm_on_key(&fsm, REC_CHG_KEY_POWER, 1, 2000ULL);
+    CHECK(fsm.last_boot_block_reason == REC_CHG_BOOT_BLOCK_NONE,
+          "P1-06: MISC_CLEAR_FAIL banner clears on next Power key press");
+
+    /* 4. Unplugging during Power hold: unplug debounce MUST override long-press boot -> POWER_OFF! */
+    rec_charger_fsm_init(&fsm, &cfg, 1000ULL);
+    (void)rec_charger_fsm_update_telemetry(&fsm, &safe_tel, 1000ULL);
+    (void)rec_charger_fsm_on_key(&fsm, REC_CHG_KEY_POWER, 1, 2000ULL);
+    rec_charger_telemetry_t off_tel = safe_tel;
+    off_tel.charger_online = 0;
+    off_tel.usb_online = 0;
+    off_tel.power_mw = 0;
+    (void)rec_charger_fsm_update_telemetry(&fsm, &off_tel, 2500ULL);
+    /* At t=5100ms Power has been held 3100ms >= 3000ms, while unplug is at 2600ms < 3000ms:
+     * MUST NOT reboot! */
+    (void)rec_charger_fsm_tick(&fsm, 5100ULL);
+    CHECK(fsm.pending_action == REC_CHG_ACT_NONE &&
+          rec_charger_fsm_boot_block_reason(&fsm) == REC_CHG_BOOT_BLOCK_UNPLUGGED,
+          "P1-08: unplug debounce blocks >=3s long-press reboot while Power is held");
+    /* At t=5500ms unplug hits 3000ms while Power is STILL held: MUST trigger POWER_OFF! */
+    uint32_t ev = rec_charger_fsm_tick(&fsm, 5500ULL);
+    CHECK((ev & REC_CHG_EV_ACTION_TRIGGERED) != 0U &&
+          fsm.pending_action == REC_CHG_ACT_POWER_OFF,
+          "P1-08: unplug debounce completes POWER_OFF even while Power key remains held");
+
+    /* 5. All boot-block warning status strings have 100% pure-C glyph coverage and zero U+00B7 */
+    rec_chg_boot_block_reason_t reasons[] = {
+        REC_CHG_BOOT_BLOCK_NO_TELEMETRY,
+        REC_CHG_BOOT_BLOCK_UNPLUGGED,
+        REC_CHG_BOOT_BLOCK_LOW_BATTERY,
+        REC_CHG_BOOT_BLOCK_TEMP_ABNORMAL,
+        REC_CHG_BOOT_BLOCK_TEMP_UNKNOWN,
+        REC_CHG_BOOT_BLOCK_MISC_CLEAR_FAIL
+    };
+    int glyphs_ok = 1;
+    for (size_t ri = 0U; ri < sizeof(reasons) / sizeof(reasons[0]); ++ri) {
+        fsm.pending_action = REC_CHG_ACT_NONE;
+        fsm.last_boot_block_reason = reasons[ri];
+        for (int l = 0; l < 2; ++l) {
+            const char *txt = rec_charger_status_text(l == 0 ? REC_LANG_ZH : REC_LANG_EN, &fsm);
+            if (!txt || !txt[0] || strstr(txt, "\xC2\xB7") != NULL ||
+                !rec_charger_has_all_glyphs(txt)) {
+                glyphs_ok = 0;
+            }
+        }
+    }
+    CHECK(glyphs_ok == 1, "P1-08: 100% glyph coverage and zero U+00B7 on all boot-block warning labels");
+
+    /* PaeoniaOS charger palette regression: jade normal ring, crimson reboot ring, zero #D62846 */
+    uint32_t *cfb = (uint32_t *)calloc(360U * 800U, sizeof(uint32_t));
+    CHECK(cfb != NULL, "allocate charger palette test framebuffer");
+    if (cfb) {
+        rec_charger_fsm_t cf;
+        rec_charger_fsm_init(&cf, NULL, 0ULL);
+        rec_charger_telemetry_t ct;
+        memset(&ct, 0, sizeof(ct));
+        ct.online_valid = 1; ct.charger_online = 1; ct.usb_online = 1;
+        ct.capacity_valid = 1; ct.capacity_pct = 75;
+        ct.speed = REC_CHG_SPEED_NORMAL;
+        (void)rec_charger_fsm_update_telemetry(&cf, &ct, 0ULL);
+        (void)rec_charger_render_frame(cfb, 360U, 800U, &cf, REC_LANG_ZH, 0ULL, NULL);
+        uint32_t jade_px = 0U, blue_px = 0U;
+        for (size_t i = 0U; i < 360U * 800U; ++i) {
+            int r = (int)((cfb[i] >> 16) & 0xFFU), g = (int)((cfb[i] >> 8) & 0xFFU), b = (int)(cfb[i] & 0xFFU);
+            if (g > 110 && g > r + 25 && b < 170) jade_px++;
+            if (abs(r - 0x0A) <= 10 && abs(g - 0x59) <= 12 && abs(b - 0xF7) <= 12) blue_px++;
+        }
+        cf.pending_action = REC_CHG_ACT_REBOOT_SYSTEM;
+        (void)rec_charger_render_frame(cfb, 360U, 800U, &cf, REC_LANG_EN, 0ULL, NULL);
+        uint32_t crimson_px = 0U, rb_blue_px = 0U;
+        for (size_t i = 0U; i < 360U * 800U; ++i) {
+            int r = (int)((cfb[i] >> 16) & 0xFFU), g = (int)((cfb[i] >> 8) & 0xFFU), b = (int)(cfb[i] & 0xFFU);
+            if (r > 180 && r > g + 60 && r > b + 60) crimson_px++;
+            if (abs(r - 0x0A) <= 10 && abs(g - 0x59) <= 12 && abs(b - 0xF7) <= 12) rb_blue_px++;
+        }
+        CHECK(jade_px > 500U && crimson_px > 500U && blue_px == 0U && rb_blue_px == 0U,
+              "charger OLED uses PaeoniaOS jade/crimson rings with zero #D62846 legacy blue");
+        free(cfb);
+    }
+}
+
 int main(void) {
-    printf("=== UniOHOS Recovery `--mode=charger` Standalone Core Test Suite ===\n");
+    printf("=== PaeoniaOS Recovery `--mode=charger` Standalone Core Test Suite ===\n");
     fflush(stdout);
 
     int fd_before = count_open_fds();
@@ -656,6 +838,7 @@ int main(void) {
     test_fsm_screen_power_and_unplug();
     test_telemetry_sanitization();
     test_oled_renderer_and_burnin_shift();
+    test_p1_08_boot_safety_priority();
 
     (void)rmdir(td);
 

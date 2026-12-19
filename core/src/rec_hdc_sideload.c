@@ -177,7 +177,7 @@ int rec_hdc_sideload_feed_packet(rec_hdc_sideload_t *sl,
 
     /* 1. Host Handshake (`CNXN` or native `OHOS` banner) */
     if (hdr->command == HDC_WIRE_CMD_CNXN || hdr->command == HDC_WIRE_CMD_OHOS) {
-        static const char kHdcBanner[] = "sideload::ohos=7.0;hdcd=uniohos;features=sideload,update,file\0";
+        static const char kHdcBanner[] = "sideload::ohos=7.0;hdcd=paeoniaos;features=sideload,update,file\0";
         sl->state = REC_HDC_CONNECTED;
         rec_hdc_sideload_append_log(sl, "[HDC] Host connected (OpenHarmony HDC Sideload handshake OK)");
         return send_hdc_pkt(sl, hdr->command, HDC_PROTO_VERSION,

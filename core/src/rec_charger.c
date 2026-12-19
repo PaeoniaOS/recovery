@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0
  * rec_charger.c - Chipset-Agnostic OLED-Safe Off-Mode Charger State Machine
- * and Pure-C Analytical SDF + Geometric Stroke Renderer for UniOHOS Recovery.
+ * and Pure-C Analytical SDF + Geometric Stroke Renderer for PaeoniaOS Recovery.
  *
  * Pure C11, zero LVGL / font-file / silicon-header dependencies, TSan race-free.
  */
@@ -214,8 +214,10 @@ void rec_charger_sanitize_telemetry(rec_charger_telemetry_t *tel) {
     }
 
     if (tel->capacity_valid) {
-        if (tel->capacity_pct < 0) tel->capacity_pct = 0;
-        if (tel->capacity_pct > 100) tel->capacity_pct = 100;
+        if (tel->capacity_pct < 0 || tel->capacity_pct > 100) {
+            tel->capacity_valid = 0;
+            tel->capacity_pct = 0;
+        }
     } else {
         tel->capacity_pct = 0;
     }
@@ -232,7 +234,8 @@ void rec_charger_sanitize_telemetry(rec_charger_telemetry_t *tel) {
     }
 
     if (tel->temp_valid) {
-        if (tel->batt_temp_deci_c < -400 || tel->batt_temp_deci_c > 1000) {
+        if (tel->batt_temp_deci_c < REC_CHG_VALID_TEMP_MIN_DECI_C ||
+            tel->batt_temp_deci_c > REC_CHG_VALID_TEMP_MAX_DECI_C) {
             tel->temp_valid = 0;
             tel->batt_temp_deci_c = 0;
             tel->temp_abnormal = 0;
@@ -297,6 +300,29 @@ static uint64_t elapsed_u64(uint64_t now_ms, uint64_t start_ms) {
     return (now_ms >= start_ms) ? (now_ms - start_ms) : 0ULL;
 }
 
+rec_chg_boot_block_reason_t rec_charger_fsm_boot_block_reason(const rec_charger_fsm_t *fsm) {
+    if (!fsm || !fsm->has_telemetry) {
+        return REC_CHG_BOOT_BLOCK_NO_TELEMETRY;
+    }
+    if (fsm->unplug_debouncing || !fsm->tel.online_valid || !fsm->tel.charger_online) {
+        return REC_CHG_BOOT_BLOCK_UNPLUGGED;
+    }
+    if (!fsm->tel.temp_valid) {
+        return REC_CHG_BOOT_BLOCK_TEMP_UNKNOWN;
+    }
+    if (fsm->tel.temp_abnormal) {
+        return REC_CHG_BOOT_BLOCK_TEMP_ABNORMAL;
+    }
+    if (!fsm->tel.capacity_valid || fsm->tel.capacity_pct < REC_CHG_MIN_BOOT_CAPACITY_PCT) {
+        return REC_CHG_BOOT_BLOCK_LOW_BATTERY;
+    }
+    return REC_CHG_BOOT_BLOCK_NONE;
+}
+
+int rec_charger_fsm_can_boot(const rec_charger_fsm_t *fsm) {
+    return (rec_charger_fsm_boot_block_reason(fsm) == REC_CHG_BOOT_BLOCK_NONE) ? 1 : 0;
+}
+
 uint32_t rec_charger_fsm_update_telemetry(rec_charger_fsm_t *fsm,
                                           const rec_charger_telemetry_t *raw_tel,
                                           uint64_t now_ms) {
@@ -338,8 +364,8 @@ uint32_t rec_charger_fsm_update_telemetry(rec_charger_fsm_t *fsm,
             if (!fsm->unplug_debouncing) {
                 fsm->unplug_debouncing = 1;
                 fsm->unplug_start_ms = now_ms;
-            } else if (!fsm->power_key_down &&
-                       elapsed_u64(now_ms, fsm->unplug_start_ms) >= (uint64_t)fsm->cfg.unplug_poweroff_ms) {
+            } else if (elapsed_u64(now_ms, fsm->unplug_start_ms) >= (uint64_t)fsm->cfg.unplug_poweroff_ms) {
+                /* Safety first: unplug power-off takes precedence even if Power is held */
                 fsm->pending_action = REC_CHG_ACT_POWER_OFF;
                 ev |= REC_CHG_EV_ACTION_TRIGGERED;
                 if (fsm->screen_state == REC_CHG_SCR_AWAKE) {
@@ -355,6 +381,15 @@ uint32_t rec_charger_fsm_update_telemetry(rec_charger_fsm_t *fsm,
         /* Missing sysfs: never falsely trigger unplug shutdown */
         fsm->unplug_debouncing = 0;
         fsm->unplug_start_ms = 0ULL;
+    }
+
+    if (fsm->last_boot_block_reason != REC_CHG_BOOT_BLOCK_NONE &&
+        fsm->last_boot_block_reason != REC_CHG_BOOT_BLOCK_MISC_CLEAR_FAIL &&
+        rec_charger_fsm_can_boot(fsm)) {
+        fsm->last_boot_block_reason = REC_CHG_BOOT_BLOCK_NONE;
+        if (fsm->screen_state == REC_CHG_SCR_AWAKE) {
+            ev |= REC_CHG_EV_REDRAW_NEEDED;
+        }
     }
 
     return ev;
@@ -390,6 +425,10 @@ uint32_t rec_charger_fsm_on_key(rec_charger_fsm_t *fsm,
         fsm->power_key_down = 1;
         fsm->power_down_ms = now_ms;
         fsm->power_started_awake = (fsm->screen_state == REC_CHG_SCR_AWAKE) ? 1 : 0;
+        if (fsm->last_boot_block_reason == REC_CHG_BOOT_BLOCK_MISC_CLEAR_FAIL) {
+            fsm->last_boot_block_reason = REC_CHG_BOOT_BLOCK_NONE;
+            ev |= REC_CHG_EV_REDRAW_NEEDED;
+        }
 
         if (fsm->screen_state == REC_CHG_SCR_BLANKED) {
             fsm->screen_state = REC_CHG_SCR_AWAKE;
@@ -410,8 +449,16 @@ uint32_t rec_charger_fsm_on_key(rec_charger_fsm_t *fsm,
     fsm->power_started_awake = 0;
 
     if (held_ms >= (uint64_t)fsm->cfg.power_long_reboot_ms) {
-        fsm->pending_action = REC_CHG_ACT_REBOOT_SYSTEM;
-        ev |= REC_CHG_EV_ACTION_TRIGGERED | REC_CHG_EV_REDRAW_NEEDED;
+        rec_chg_boot_block_reason_t blk = rec_charger_fsm_boot_block_reason(fsm);
+        if (blk == REC_CHG_BOOT_BLOCK_NONE) {
+            fsm->last_boot_block_reason = REC_CHG_BOOT_BLOCK_NONE;
+            fsm->pending_action = REC_CHG_ACT_REBOOT_SYSTEM;
+            ev |= REC_CHG_EV_ACTION_TRIGGERED | REC_CHG_EV_REDRAW_NEEDED;
+        } else {
+            fsm->last_boot_block_reason = blk;
+            fsm->screen_awake_since_ms = now_ms;
+            ev |= REC_CHG_EV_REDRAW_NEEDED;
+        }
         return ev;
     }
 
@@ -446,22 +493,9 @@ uint32_t rec_charger_fsm_tick(rec_charger_fsm_t *fsm, uint64_t now_ms) {
 
     uint32_t ev = REC_CHG_EV_NONE;
 
-    /* 1. Highest priority: long-press Power >= 3s triggers immediate OS reboot */
-    if (fsm->power_key_down) {
-        uint64_t held_ms = elapsed_u64(now_ms, fsm->power_down_ms);
-        if (held_ms >= (uint64_t)fsm->cfg.power_long_reboot_ms) {
-            fsm->pending_action = REC_CHG_ACT_REBOOT_SYSTEM;
-            ev |= REC_CHG_EV_ACTION_TRIGGERED | REC_CHG_EV_REDRAW_NEEDED;
-            return ev;
-        }
-        /* Keep hold progress bar smoothly updated once past short-press debounce */
-        if (fsm->screen_state == REC_CHG_SCR_AWAKE && held_ms >= chg_hold_bar_show_ms(fsm)) {
-            ev |= REC_CHG_EV_REDRAW_NEEDED;
-        }
-    }
-
-    /* 2. Continuous unplug debounce >= 3s triggers safe power-off (unless user is holding Power to boot) */
-    if (!fsm->power_key_down && fsm->unplug_debouncing &&
+    /* 1. Safety first: continuous unplug debounce >= 3s triggers safe power-off
+     *    even if the user is holding Power (never force-boot while unplugged/debouncing). */
+    if (fsm->unplug_debouncing &&
         fsm->tel.online_valid && !fsm->tel.charger_online) {
         if (elapsed_u64(now_ms, fsm->unplug_start_ms) >= (uint64_t)fsm->cfg.unplug_poweroff_ms) {
             fsm->pending_action = REC_CHG_ACT_POWER_OFF;
@@ -470,6 +504,31 @@ uint32_t rec_charger_fsm_tick(rec_charger_fsm_t *fsm, uint64_t now_ms) {
                 ev |= REC_CHG_EV_REDRAW_NEEDED;
             }
             return ev;
+        }
+    }
+
+    /* 2. Long-press Power >= 3s triggers OS reboot ONLY when power/capacity/temp are verified safe */
+    if (fsm->power_key_down) {
+        uint64_t held_ms = elapsed_u64(now_ms, fsm->power_down_ms);
+        rec_chg_boot_block_reason_t blk = rec_charger_fsm_boot_block_reason(fsm);
+        if (held_ms >= (uint64_t)fsm->cfg.power_long_reboot_ms) {
+            if (blk == REC_CHG_BOOT_BLOCK_NONE) {
+                fsm->last_boot_block_reason = REC_CHG_BOOT_BLOCK_NONE;
+                fsm->pending_action = REC_CHG_ACT_REBOOT_SYSTEM;
+                ev |= REC_CHG_EV_ACTION_TRIGGERED | REC_CHG_EV_REDRAW_NEEDED;
+                return ev;
+            }
+            if (fsm->last_boot_block_reason != blk) {
+                fsm->last_boot_block_reason = blk;
+                ev |= REC_CHG_EV_REDRAW_NEEDED;
+            }
+            fsm->screen_awake_since_ms = now_ms;
+        } else if (fsm->screen_state == REC_CHG_SCR_AWAKE &&
+                   held_ms >= chg_hold_bar_show_ms(fsm)) {
+            if (blk != REC_CHG_BOOT_BLOCK_NONE && fsm->last_boot_block_reason != blk) {
+                fsm->last_boot_block_reason = blk;
+            }
+            ev |= REC_CHG_EV_REDRAW_NEEDED;
         }
     }
 
@@ -502,10 +561,16 @@ static uint32_t current_sysfs_poll_interval_ms(const rec_charger_fsm_t *fsm) {
 int rec_charger_fsm_should_poll_sysfs(const rec_charger_fsm_t *fsm, uint64_t now_ms) {
     if (!fsm) return 0;
     if (!fsm->has_telemetry) return 1;
-    /* Before committing unplug power-off at deadline, ALWAYS force a live sysfs confirmation
-     * so a cable reconnected after scheduler jitter cannot trigger a stale-telemetry shutdown! */
-    if (fsm->unplug_debouncing && !fsm->power_key_down &&
+    /* Before committing unplug power-off or long-press boot at deadline, ALWAYS force a live
+     * sysfs confirmation so stale telemetry cannot cause an unsafe shutdown or boot! */
+    if (fsm->unplug_debouncing &&
         elapsed_u64(now_ms, fsm->unplug_start_ms) >= (uint64_t)fsm->cfg.unplug_poweroff_ms &&
+        now_ms > fsm->last_sysfs_poll_ms) {
+        return 1;
+    }
+    if (fsm->power_key_down &&
+        fsm->last_boot_block_reason == REC_CHG_BOOT_BLOCK_NONE &&
+        elapsed_u64(now_ms, fsm->power_down_ms) >= (uint64_t)fsm->cfg.power_long_reboot_ms &&
         now_ms > fsm->last_sysfs_poll_ms) {
         return 1;
     }
@@ -535,14 +600,18 @@ uint32_t rec_charger_fsm_next_wait_ms(const rec_charger_fsm_t *fsm, uint64_t now
 
     if (fsm->power_key_down) {
         uint64_t held = elapsed_u64(now_ms, fsm->power_down_ms);
-        uint32_t rem = (held >= (uint64_t)fsm->cfg.power_long_reboot_ms)
-                           ? 0U
-                           : (uint32_t)((uint64_t)fsm->cfg.power_long_reboot_ms - held);
-        uint32_t cap = rem < 100U ? rem : 100U;
-        if (cap < best) best = cap;
+        if (held < (uint64_t)fsm->cfg.power_long_reboot_ms) {
+            uint32_t rem = (uint32_t)((uint64_t)fsm->cfg.power_long_reboot_ms - held);
+            uint32_t cap = rem < 100U ? rem : 100U;
+            if (cap < best) best = cap;
+        } else if (rec_charger_fsm_boot_block_reason(fsm) == REC_CHG_BOOT_BLOCK_NONE) {
+            best = 0U;
+        } else if (best > 200U) {
+            best = 200U;
+        }
     }
 
-    if (fsm->unplug_debouncing && !fsm->power_key_down) {
+    if (fsm->unplug_debouncing) {
         uint64_t off_ms = elapsed_u64(now_ms, fsm->unplug_start_ms);
         uint32_t rem = (off_ms >= (uint64_t)fsm->cfg.unplug_poweroff_ms)
                            ? 0U
@@ -750,7 +819,7 @@ static void draw_sdf_ring_progress(uint32_t *fb, uint32_t w, uint32_t h,
             if (d_ring < 1.2f) {
                 float trk_cov = chg_clamp01(0.5f - d_ring);
                 if (trk_cov > 0.002f) {
-                    blend_pixel_xrgb(fb, w, h, x, y, 0x1A202AU, trk_cov);
+                    blend_pixel_xrgb(fb, w, h, x, y, 0x261E22U, trk_cov);
                 }
             }
 
@@ -885,11 +954,11 @@ static void draw_status_icon(uint32_t *fb, uint32_t w, uint32_t h,
         /* Secondary twin micro-bolt shimmer on right for Super Fast Charging */
         float ox = sz * 0.30f;
         draw_sdf_capsule(fb, w, h, cx + ox + sz * 0.04f, cy - sz * 0.22f,
-                         cx + ox - sz * 0.11f, cy + sz * 0.01f, sw * 0.65f, 0x00E5FFU, 0.90f);
+                         cx + ox - sz * 0.11f, cy + sz * 0.01f, sw * 0.65f, 0x45C4B0U, 0.90f);
         draw_sdf_capsule(fb, w, h, cx + ox - sz * 0.11f, cy + sz * 0.01f,
-                         cx + ox + sz * 0.09f, cy + sz * 0.01f, sw * 0.65f, 0x00E5FFU, 0.90f);
+                         cx + ox + sz * 0.09f, cy + sz * 0.01f, sw * 0.65f, 0x45C4B0U, 0.90f);
         draw_sdf_capsule(fb, w, h, cx + ox + sz * 0.09f, cy + sz * 0.01f,
-                         cx + ox - sz * 0.05f, cy + sz * 0.24f, sw * 0.65f, 0x00E5FFU, 0.90f);
+                         cx + ox - sz * 0.05f, cy + sz * 0.24f, sw * 0.65f, 0x45C4B0U, 0.90f);
     }
 }
 
@@ -1163,7 +1232,11 @@ static void draw_hold_progress_bar(uint32_t *fb, uint32_t w, uint32_t h,
             float d = chg_sd_round_box(px, py, cx, cy, hx, hy, r);
             float cov = chg_clamp01(0.5f - d);
             if (cov > 0.002f) {
-                uint32_t col = (px <= fill_x) ? 0x0A59F7U : 0x1F2733U;
+                uint32_t col = 0x261E22U;
+                if (px <= fill_x) {
+                    float t = chg_clamp01((px - (cx - hx)) / (bar_w > 1.0f ? bar_w : 1.0f));
+                    col = lerp_rgb24(0xD62846U, 0xF38FA3U, t);
+                }
                 blend_pixel_xrgb(fb, w, h, x, y, col, cov);
             }
         }
@@ -1197,30 +1270,30 @@ int rec_charger_render_frame(uint32_t *fb_xrgb,
     float cx = (float)fb_w * 0.5f + (float)shift_dx;
     float cy = (float)fb_h * 0.42f + (float)shift_dy;
 
-    /* Choose OLED-safe HarmonyOS accent palette */
-    uint32_t col_start = 0x24C868U;
-    uint32_t col_end   = 0x30D158U;
+    /* Choose OLED-safe PaeoniaOS botanical/jade accent palette */
+    uint32_t col_start = 0x23644CU;
+    uint32_t col_end   = 0x34B388U;
     if (fsm->pending_action == REC_CHG_ACT_REBOOT_SYSTEM) {
-        col_start = 0x0A59F7U;
-        col_end   = 0x388BFFU;
+        col_start = 0xD62846U;
+        col_end   = 0xF38FA3U;
     } else if (tel.online_valid && !tel.charger_online) {
-        col_start = 0x5C6470U;
-        col_end   = 0x7A8494U;
+        col_start = 0x5E5258U;
+        col_end   = 0x82757CU;
     } else if (tel.capacity_valid && tel.capacity_pct <= 15) {
-        col_start = 0xFF5A36U;
-        col_end   = 0xFF9F0AU;
+        col_start = 0xFF7849U;
+        col_end   = 0xFFA63BU;
     } else if (tel.speed == REC_CHG_SPEED_SUPER_FAST) {
-        col_start = 0x00D084U;
-        col_end   = 0x00E5FFU;
+        col_start = 0x23644CU;
+        col_end   = 0x45C4B0U;
     } else if (tel.speed == REC_CHG_SPEED_WIRELESS) {
-        col_start = 0x00C7BEU;
-        col_end   = 0x32ADE6U;
+        col_start = 0x28B87EU;
+        col_end   = 0x45C4B0U;
     } else if (tel.speed == REC_CHG_SPEED_FULL) {
-        col_start = 0x28CD41U;
-        col_end   = 0x34C759U;
+        col_start = 0x28B87EU;
+        col_end   = 0x45D49BU;
     }
 
-    /* 1. Centered HarmonyOS circular progress ring */
+    /* 1. Centered PaeoniaOS circular progress ring */
     float ring_r = 232.0f * s;
     float ring_hw = 12.0f * s;
     if (ring_hw < 2.0f) ring_hw = 2.0f;
@@ -1243,12 +1316,12 @@ int rec_charger_render_frame(uint32_t *fb_xrgb,
         snprintf(pct_buf, sizeof(pct_buf), "--%%");
     }
     draw_stroke_text_centered(fb_xrgb, fb_w, fb_h, pct_buf,
-                              cx, cy + 28.0f * s, 108.0f * s, 0.055f, 0xF4F7FAU, 1.0f);
+                              cx, cy + 28.0f * s, 108.0f * s, 0.055f, 0xFBF8F9U, 1.0f);
 
     /* 4. Primary bilingual charging status below ring */
     const char *status_str = rec_charger_status_text(lang, fsm);
     draw_stroke_text_centered(fb_xrgb, fb_w, fb_h, status_str,
-                              cx, cy + 324.0f * s, 50.0f * s, 0.052f, 0xE6ECF5U, 0.96f);
+                              cx, cy + 324.0f * s, 50.0f * s, 0.052f, 0xEDE6EAU, 0.96f);
 
     /* 5. Secondary telemetry readout (wattage + battery temperature, zero U+00B7) */
     char tel_buf[64] = {0};
@@ -1269,18 +1342,30 @@ int rec_charger_render_frame(uint32_t *fb_xrgb,
                  t_abs / 10, t_abs % 10);
     }
     if (tel_buf[0]) {
-        uint32_t tel_col = tel.temp_abnormal ? 0xFF9F0AU : 0x9AA5B4U;
+        uint32_t tel_col = tel.temp_abnormal ? 0xFFA63BU : 0xA89CA1U;
         draw_stroke_text_centered(fb_xrgb, fb_w, fb_h, tel_buf,
                                   cx, cy + 402.0f * s, 38.0f * s, 0.052f, tel_col, 0.92f);
     }
     if (tel.temp_abnormal) {
         const char *warn_str = (lang == REC_LANG_EN) ? "Temp Alert" : "温度异常";
         draw_stroke_text_centered(fb_xrgb, fb_w, fb_h, warn_str,
-                                  cx, cy + 462.0f * s, 36.0f * s, 0.052f, 0xFF5A36U, 0.95f);
+                                  cx, cy + 462.0f * s, 36.0f * s, 0.052f, 0xFF7849U, 0.95f);
+    } else if (fsm->last_boot_block_reason != REC_CHG_BOOT_BLOCK_NONE) {
+        const char *warn_str = (lang == REC_LANG_EN) ? "Power Alert" : "电源异常";
+        if (fsm->last_boot_block_reason == REC_CHG_BOOT_BLOCK_UNPLUGGED) {
+            warn_str = (lang == REC_LANG_EN) ? "Charger Disconnected" : "充电器已断开";
+        } else if (fsm->last_boot_block_reason == REC_CHG_BOOT_BLOCK_LOW_BATTERY) {
+            warn_str = (lang == REC_LANG_EN) ? "Low Battery" : "正在充电";
+        } else if (fsm->last_boot_block_reason == REC_CHG_BOOT_BLOCK_MISC_CLEAR_FAIL) {
+            warn_str = (lang == REC_LANG_EN) ? "Boot Blocked" : "开机异常";
+        }
+        draw_stroke_text_centered(fb_xrgb, fb_w, fb_h, warn_str,
+                                  cx, cy + 462.0f * s, 36.0f * s, 0.052f, 0xFF7849U, 0.95f);
     }
 
-    /* 6. Visual hold-to-boot bar only once Power hold exceeds short-press threshold */
-    if (fsm->power_key_down && fsm->cfg.power_long_reboot_ms > 0U) {
+    /* 6. Visual hold-to-boot bar only when safe to boot and hold exceeds short-press threshold */
+    if (fsm->power_key_down && fsm->cfg.power_long_reboot_ms > 0U &&
+        rec_charger_fsm_can_boot(fsm)) {
         uint64_t held_ms = elapsed_u64(now_ms, fsm->power_down_ms);
         if (held_ms >= chg_hold_bar_show_ms(fsm)) {
             float frac = (float)held_ms / (float)fsm->cfg.power_long_reboot_ms;
@@ -1293,7 +1378,7 @@ int rec_charger_render_frame(uint32_t *fb_xrgb,
     const char *hint_str = (lang == REC_LANG_EN) ? "Hold Power 3s to Boot" : "长按电源键开机";
     draw_stroke_text_centered(fb_xrgb, fb_w, fb_h, hint_str,
                               cx, (float)fb_h * 0.86f + (float)shift_dy * 0.5f,
-                              34.0f * s, 0.050f, 0x6E7886U, 0.85f);
+                              34.0f * s, 0.050f, 0x90848AU, 0.88f);
 
     if (out_stats) {
         uint64_t black = 0ULL;

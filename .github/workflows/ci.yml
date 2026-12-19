@@ -1,4 +1,4 @@
-name: UniOHOS Recovery Hygiene & Sanitizer Gate
+name: PaeoniaOS Recovery Hygiene & Sanitizer Gate
 
 on:
   push:
@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   hygiene:
-    uses: UniOHOS/.github/.github/workflows/reusable-hygiene-gate.yml@main
+    uses: PaeoniaOS/.github/.github/workflows/reusable-hygiene-gate.yml@main
 
   verify:
     runs-on: ubuntu-24.04

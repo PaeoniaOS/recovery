@@ -13,6 +13,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <sys/types.h>
 
 #define LP_SECTOR_BYTES             512ULL
 #define LP_PARTITION_RESERVED_BYTES 4096U
@@ -155,10 +156,54 @@ int rec_lp_check_super_any_slot_overlap(const char *super_path,
 int rec_lp_init_empty_super_file(const char *super_path, uint64_t total_bytes,
                                  uint32_t metadata_max_size, uint32_t slot_count);
 
+/* Optional low-level I/O ops for deterministic write/fsync/readback/rollback testing */
+typedef enum {
+    REC_LP_IO_STAGE_PRECHECK         = 0,
+    REC_LP_IO_STAGE_REPAIR_BACKUP    = 1,
+    REC_LP_IO_STAGE_COMMIT_PRIMARY   = 2,
+    REC_LP_IO_STAGE_VERIFY_PRIMARY   = 3,
+    REC_LP_IO_STAGE_COMMIT_BACKUP    = 4,
+    REC_LP_IO_STAGE_VERIFY_BACKUP    = 5,
+    REC_LP_IO_STAGE_ROLLBACK_PRIMARY = 6,
+    REC_LP_IO_STAGE_ROLLBACK_BACKUP  = 7
+} rec_lp_io_stage_t;
+
+typedef struct {
+    int (*pread_fn)(int fd, uint8_t *buf, size_t len, off_t off, void *ctx);
+    int (*pwrite_fn)(int fd, const uint8_t *buf, size_t len, off_t off, void *ctx);
+    int (*fsync_fn)(int fd, void *ctx);
+    void (*stage_fn)(rec_lp_io_stage_t stage, off_t region_off, void *ctx);
+    void *ctx;
+} rec_lp_io_ops_t;
+
+#define REC_LP_WRITE_ERR_UNCERTAIN_PRI   (-7)
+#define REC_LP_WRITE_ERR_UNCERTAIN_BAK   (-8)
+#define REC_LP_WRITE_ERR_UNCERTAIN_CLOSE (-9)
+
+static inline int rec_lp_write_rc_is_uncertain(int rc) {
+    return (rc == REC_LP_WRITE_ERR_UNCERTAIN_PRI ||
+            rc == REC_LP_WRITE_ERR_UNCERTAIN_BAK ||
+            rc == REC_LP_WRITE_ERR_UNCERTAIN_CLOSE) ? 1 : 0;
+}
+
+/* Optional device-mapper control ops for deterministic teardown/status fault injection */
+typedef struct {
+    int (*open_ctrl_fn)(const char *dm_ctrl_path, int flags, void *ctx);
+    int (*list_fn)(int dm_fd, char names_out[][40], uint32_t max_names, void *ctx);
+    int (*remove_fn)(int dm_fd, const char *part_name, void *ctx);
+    int (*status_fn)(int dm_fd, const char *part_name, void *ctx);
+    int (*close_fn)(int dm_fd, void *ctx);
+    void *ctx;
+} rec_lp_dm_ops_t;
+
 /* Serialize and write `meta` into primary & backup copies of `slot_idx` in `super_path` */
 int rec_lp_write_super_slot(const char *super_path, uint32_t slot_idx,
                             const rec_lp_metadata_t *meta,
                             char *err_buf, size_t err_cap);
+int rec_lp_write_super_slot_with_ops(const char *super_path, uint32_t slot_idx,
+                                     const rec_lp_metadata_t *meta,
+                                     const rec_lp_io_ops_t *io_ops,
+                                     char *err_buf, size_t err_cap);
 
 /* Validate metadata bounds, metadata-slot protection, zero extent overlap, and group caps */
 int rec_lp_validate_metadata(const rec_lp_metadata_t *meta,
@@ -196,12 +241,21 @@ int rec_lp_sync_dm_linear(const rec_lp_metadata_t *meta,
                           void *user_ctx,
                           uint32_t *out_mapped_count);
 
-/* Bounds-checked, metadata-slot-protected multi-extent write into `super_fd` (LINEAR only). */
+/* Bounds-checked, metadata-slot-protected multi-extent write & read into `super_fd` (LINEAR only). */
 int rec_lp_pwrite_extents(int super_fd, const rec_lp_metadata_t *meta,
                           const rec_lp_partition_t *pt,
                           uint64_t loff, const uint8_t *buf, size_t len);
+int rec_lp_pread_extents(int super_fd, const rec_lp_metadata_t *meta,
+                         const rec_lp_partition_t *pt,
+                         uint64_t loff, uint8_t *buf, size_t len);
 
 /* Remove a single safe logical dm-linear device (`DM_DEV_REMOVE`) and unlink its mapper symlink. */
+int rec_lp_remove_dm_device_with_ops(const char *part_name,
+                                     const char *dm_ctrl_path,
+                                     const char *mapper_dir,
+                                     rec_dm_teardown_hook_t test_hook,
+                                     void *user_ctx,
+                                     const rec_lp_dm_ops_t *dm_ops);
 int rec_lp_remove_dm_device(const char *part_name,
                             const char *dm_ctrl_path,
                             const char *mapper_dir,
@@ -209,7 +263,16 @@ int rec_lp_remove_dm_device(const char *part_name,
                             void *user_ctx);
 
 /* Tear down active safe logical dm-linear devices (`*_a` & `*_b`) and unlink mapper_dir symlinks
- * before flashing or overwriting physical `super` block device. */
+ * before flashing or overwriting physical `super` block device.
+ * Fails closed (<0) if dm control cannot be opened, kernel device listing fails, any
+ * DM_DEV_REMOVE returns a real error (non-ENOENT/ENXIO), or kernel mapping still exists. */
+int rec_lp_teardown_dm_devices_with_ops(const rec_lp_metadata_t *meta,
+                                        const char *dm_ctrl_path,
+                                        const char *mapper_dir,
+                                        rec_dm_teardown_hook_t test_hook,
+                                        void *user_ctx,
+                                        const rec_lp_dm_ops_t *dm_ops,
+                                        uint32_t *out_removed_count);
 int rec_lp_teardown_dm_devices(const rec_lp_metadata_t *meta,
                                const char *dm_ctrl_path,
                                const char *mapper_dir,

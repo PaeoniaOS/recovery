@@ -386,6 +386,138 @@ static int parse_geometry_from_fd(int fd, uint32_t *out_max_sz,
     return 0;
 }
 
+static int parse_slot_from_buf(const uint8_t *mbuf, uint32_t max_sz, uint32_t slot_cnt,
+                               uint32_t blk_sz, rec_lp_metadata_t *out_meta,
+                               char *err_buf, size_t err_cap) {
+    if (!mbuf || !out_meta) {
+        lp_err(err_buf, err_cap, "invalid slot buffer arguments");
+        return -4;
+    }
+    if (rd32(mbuf + 0) != LP_METADATA_HEADER_MAGIC) {
+        lp_err(err_buf, err_cap, "invalid LpMetadataHeader magic or checksum");
+        return -6;
+    }
+    uint16_t maj = rd16(mbuf + 4);
+    uint32_t hs = rd32(mbuf + 8);
+    uint32_t ts = rd32(mbuf + 44);
+    if (maj != 10U || hs < 128U || hs > 4096U || hs > max_sz || ts > max_sz - hs) {
+        lp_err(err_buf, err_cap, "invalid LpMetadataHeader magic or checksum");
+        return -6;
+    }
+    uint8_t tsha[32];
+    rec_sha256_oneshot(mbuf + hs, ts, tsha);
+    if (!verify_zeroed_sha256(mbuf, hs, 12U) || !rec_ct_memeq(tsha, mbuf + 48U, 32U)) {
+        lp_err(err_buf, err_cap, "invalid LpMetadataHeader magic or checksum");
+        return -6;
+    }
+
+    uint32_t p_off = rd32(mbuf + 80),  p_num = rd32(mbuf + 84),  p_es = rd32(mbuf + 88);
+    uint32_t e_off = rd32(mbuf + 92),  e_num = rd32(mbuf + 96),  e_es = rd32(mbuf + 100);
+    uint32_t g_off = rd32(mbuf + 104), g_num = rd32(mbuf + 108), g_es = rd32(mbuf + 112);
+    uint32_t b_off = rd32(mbuf + 116), b_num = rd32(mbuf + 120), b_es = rd32(mbuf + 124);
+
+    if ((p_num > 0 && p_es < 52U) || (e_num > 0 && e_es < 24U) ||
+        g_num < 1U || g_es < 48U || b_num < 1U || b_es < 64U ||
+        (uint64_t)p_off + (uint64_t)p_num * p_es > ts ||
+        (uint64_t)e_off + (uint64_t)e_num * e_es > ts ||
+        (uint64_t)g_off + (uint64_t)g_num * g_es > ts ||
+        (uint64_t)b_off + (uint64_t)b_num * b_es > ts) {
+        lp_err(err_buf, err_cap, "LpMetadata table descriptor bounds invalid");
+        return -7;
+    }
+    if (p_num > REC_LP_MAX_PARTITIONS || e_num > REC_LP_MAX_EXTENTS ||
+        g_num > REC_LP_MAX_GROUPS) {
+        lp_err(err_buf, err_cap, "verified LpMetadata slot exceeds static table capacity");
+        return -10;
+    }
+
+    memset(out_meta, 0, sizeof(*out_meta));
+    const uint8_t *tbl = mbuf + hs;
+    out_meta->metadata_max_size = max_sz;
+    out_meta->metadata_slot_count = slot_cnt;
+    out_meta->logical_block_size = blk_sz ? blk_sz : 4096U;
+    out_meta->major_version = maj;
+    out_meta->minor_version = rd16(mbuf + 6);
+    out_meta->header_size = hs;
+    if (hs > 128U) {
+        size_t xlen = (hs - 128U <= sizeof(out_meta->header_extra))
+                          ? (size_t)(hs - 128U)
+                          : sizeof(out_meta->header_extra);
+        memcpy(out_meta->header_extra, mbuf + 128U, xlen);
+    }
+
+    const uint8_t *bd = tbl + b_off;
+    out_meta->first_logical_sector = rd64(bd + 0);
+    out_meta->alignment = rd32(bd + 8);
+    out_meta->alignment_offset = rd32(bd + 12);
+    out_meta->super_total_bytes = rd64(bd + 16);
+    memcpy(out_meta->super_part_name, bd + 24, 36U);
+    out_meta->super_part_name[36] = '\0';
+    out_meta->super_flags = rd32(bd + 60);
+
+    out_meta->num_extents = e_num;
+    for (uint32_t i = 0; i < e_num; ++i) {
+        const uint8_t *ep = tbl + e_off + (size_t)i * e_es;
+        out_meta->extents[i].num_sectors = rd64(ep + 0);
+        out_meta->extents[i].target_type = rd32(ep + 8);
+        out_meta->extents[i].target_data = rd64(ep + 12);
+        out_meta->extents[i].target_source = rd32(ep + 20);
+    }
+
+    out_meta->num_groups = g_num;
+    for (uint32_t i = 0; i < g_num; ++i) {
+        const uint8_t *gp = tbl + g_off + (size_t)i * g_es;
+        memcpy(out_meta->groups[i].name, gp + 0, 36U);
+        out_meta->groups[i].name[36] = '\0';
+        out_meta->groups[i].flags = rd32(gp + 36);
+        out_meta->groups[i].maximum_size = rd64(gp + 40);
+    }
+
+    out_meta->num_partitions = p_num;
+    for (uint32_t i = 0; i < p_num; ++i) {
+        const uint8_t *pp = tbl + p_off + (size_t)i * p_es;
+        rec_lp_partition_t *dst = &out_meta->partitions[i];
+        memcpy(dst->name, pp + 0, 36U);
+        dst->name[36] = '\0';
+        dst->attributes = rd32(pp + 36);
+        dst->first_extent_index = rd32(pp + 40);
+        dst->num_extents = rd32(pp + 44);
+        dst->group_index = rd32(pp + 48);
+
+        if (dst->first_extent_index > e_num ||
+            dst->num_extents > e_num - dst->first_extent_index) {
+            lp_err(err_buf, err_cap, "partition extent range out of bounds");
+            return -8;
+        }
+        if (dst->group_index >= g_num) {
+            lp_err(err_buf, err_cap, "partition group_index out of bounds");
+            return -8;
+        }
+        uint64_t pbytes = 0;
+        for (uint32_t k = 0; k < dst->num_extents; ++k) {
+            const rec_lp_extent_t *ex = &out_meta->extents[dst->first_extent_index + k];
+            if (ex->num_sectors > UINT64_MAX / LP_SECTOR_BYTES) {
+                lp_err(err_buf, err_cap, "partition extent size overflow");
+                return -8;
+            }
+            uint64_t eb = ex->num_sectors * LP_SECTOR_BYTES;
+            if (pbytes > UINT64_MAX - eb) {
+                lp_err(err_buf, err_cap, "partition total_bytes overflow");
+                return -8;
+            }
+            pbytes += eb;
+        }
+        dst->total_bytes = pbytes;
+    }
+
+    if (rec_lp_validate_metadata(out_meta, err_buf, err_cap) != 0) {
+        return -9;
+    }
+
+    lp_err(err_buf, err_cap, "");
+    return 0;
+}
+
 static int parse_slot_from_fd(int fd, uint32_t max_sz, uint32_t slot_cnt,
                               uint32_t blk_sz, uint32_t slot_idx,
                               uint8_t *mbuf, rec_lp_metadata_t *out_meta,
@@ -403,139 +535,17 @@ static int parse_slot_from_fd(int fd, uint32_t max_sz, uint32_t slot_cnt,
                      2 * (off_t)LP_METADATA_GEOMETRY_SIZE +
                      (off_t)max_sz * (off_t)(slot_idx + (backup ? slot_cnt : 0U));
         if (pread_full(fd, mbuf, max_sz, moff) != 0) continue;
-        if (rd32(mbuf + 0) != LP_METADATA_HEADER_MAGIC) continue;
-        uint16_t maj = rd16(mbuf + 4);
-        uint32_t hs = rd32(mbuf + 8);
-        uint32_t ts = rd32(mbuf + 44);
-        if (maj != 10U || hs < 128U || hs > 4096U || hs > max_sz || ts > max_sz - hs) {
-            continue;
+        char perr[128] = "";
+        int prc = parse_slot_from_buf(mbuf, max_sz, slot_cnt, blk_sz, out_meta,
+                                      perr, sizeof(perr));
+        if (prc == 0) {
+            lp_err(err_buf, err_cap, "");
+            return 0;
         }
-        uint8_t tsha[32];
-        rec_sha256_oneshot(mbuf + hs, ts, tsha);
-        if (!verify_zeroed_sha256(mbuf, hs, 12U) || !rec_ct_memeq(tsha, mbuf + 48U, 32U)) {
-            continue;
+        if (prc != -6) {
+            last_rc = prc;
+            snprintf(last_err, sizeof(last_err), "%s", perr);
         }
-
-        uint32_t p_off = rd32(mbuf + 80),  p_num = rd32(mbuf + 84),  p_es = rd32(mbuf + 88);
-        uint32_t e_off = rd32(mbuf + 92),  e_num = rd32(mbuf + 96),  e_es = rd32(mbuf + 100);
-        uint32_t g_off = rd32(mbuf + 104), g_num = rd32(mbuf + 108), g_es = rd32(mbuf + 112);
-        uint32_t b_off = rd32(mbuf + 116), b_num = rd32(mbuf + 120), b_es = rd32(mbuf + 124);
-
-        if ((p_num > 0 && p_es < 52U) || (e_num > 0 && e_es < 24U) ||
-            g_num < 1U || g_es < 48U || b_num < 1U || b_es < 64U ||
-            (uint64_t)p_off + (uint64_t)p_num * p_es > ts ||
-            (uint64_t)e_off + (uint64_t)e_num * e_es > ts ||
-            (uint64_t)g_off + (uint64_t)g_num * g_es > ts ||
-            (uint64_t)b_off + (uint64_t)b_num * b_es > ts) {
-            last_rc = -7;
-            snprintf(last_err, sizeof(last_err), "LpMetadata table descriptor bounds invalid");
-            continue;
-        }
-        if (p_num > REC_LP_MAX_PARTITIONS || e_num > REC_LP_MAX_EXTENTS ||
-            g_num > REC_LP_MAX_GROUPS) {
-            last_rc = -10;
-            snprintf(last_err, sizeof(last_err),
-                     "verified LpMetadata slot exceeds static table capacity");
-            continue;
-        }
-
-        memset(out_meta, 0, sizeof(*out_meta));
-        const uint8_t *tbl = mbuf + hs;
-        out_meta->metadata_max_size = max_sz;
-        out_meta->metadata_slot_count = slot_cnt;
-        out_meta->logical_block_size = blk_sz ? blk_sz : 4096U;
-        out_meta->major_version = maj;
-        out_meta->minor_version = rd16(mbuf + 6);
-        out_meta->header_size = hs;
-        if (hs > 128U) {
-            size_t xlen = (hs - 128U <= sizeof(out_meta->header_extra))
-                              ? (size_t)(hs - 128U)
-                              : sizeof(out_meta->header_extra);
-            memcpy(out_meta->header_extra, mbuf + 128U, xlen);
-        }
-
-        const uint8_t *bd = tbl + b_off;
-        out_meta->first_logical_sector = rd64(bd + 0);
-        out_meta->alignment = rd32(bd + 8);
-        out_meta->alignment_offset = rd32(bd + 12);
-        out_meta->super_total_bytes = rd64(bd + 16);
-        memcpy(out_meta->super_part_name, bd + 24, 36U);
-        out_meta->super_part_name[36] = '\0';
-        out_meta->super_flags = rd32(bd + 60);
-
-        out_meta->num_extents = e_num;
-        for (uint32_t i = 0; i < e_num; ++i) {
-            const uint8_t *ep = tbl + e_off + (size_t)i * e_es;
-            out_meta->extents[i].num_sectors = rd64(ep + 0);
-            out_meta->extents[i].target_type = rd32(ep + 8);
-            out_meta->extents[i].target_data = rd64(ep + 12);
-            out_meta->extents[i].target_source = rd32(ep + 20);
-        }
-
-        out_meta->num_groups = g_num;
-        for (uint32_t i = 0; i < g_num; ++i) {
-            const uint8_t *gp = tbl + g_off + (size_t)i * g_es;
-            memcpy(out_meta->groups[i].name, gp + 0, 36U);
-            out_meta->groups[i].name[36] = '\0';
-            out_meta->groups[i].flags = rd32(gp + 36);
-            out_meta->groups[i].maximum_size = rd64(gp + 40);
-        }
-
-        out_meta->num_partitions = p_num;
-        int part_bad = 0;
-        for (uint32_t i = 0; i < p_num; ++i) {
-            const uint8_t *pp = tbl + p_off + (size_t)i * p_es;
-            rec_lp_partition_t *dst = &out_meta->partitions[i];
-            memcpy(dst->name, pp + 0, 36U);
-            dst->name[36] = '\0';
-            dst->attributes = rd32(pp + 36);
-            dst->first_extent_index = rd32(pp + 40);
-            dst->num_extents = rd32(pp + 44);
-            dst->group_index = rd32(pp + 48);
-
-            if (dst->first_extent_index > e_num ||
-                dst->num_extents > e_num - dst->first_extent_index) {
-                last_rc = -8;
-                snprintf(last_err, sizeof(last_err), "partition extent range out of bounds");
-                part_bad = 1;
-                break;
-            }
-            if (dst->group_index >= g_num) {
-                last_rc = -8;
-                snprintf(last_err, sizeof(last_err), "partition group_index out of bounds");
-                part_bad = 1;
-                break;
-            }
-            uint64_t pbytes = 0;
-            for (uint32_t k = 0; k < dst->num_extents; ++k) {
-                const rec_lp_extent_t *ex = &out_meta->extents[dst->first_extent_index + k];
-                if (ex->num_sectors > UINT64_MAX / LP_SECTOR_BYTES) {
-                    last_rc = -8;
-                    snprintf(last_err, sizeof(last_err), "partition extent size overflow");
-                    part_bad = 1;
-                    break;
-                }
-                uint64_t eb = ex->num_sectors * LP_SECTOR_BYTES;
-                if (pbytes > UINT64_MAX - eb) {
-                    last_rc = -8;
-                    snprintf(last_err, sizeof(last_err), "partition total_bytes overflow");
-                    part_bad = 1;
-                    break;
-                }
-                pbytes += eb;
-            }
-            if (part_bad) break;
-            dst->total_bytes = pbytes;
-        }
-        if (part_bad) continue;
-
-        if (rec_lp_validate_metadata(out_meta, last_err, sizeof(last_err)) != 0) {
-            last_rc = -9;
-            continue;
-        }
-
-        lp_err(err_buf, err_cap, "");
-        return 0;
     }
 
     memset(out_meta, 0, sizeof(*out_meta));
@@ -1084,24 +1094,85 @@ int rec_lp_init_empty_super_file(const char *super_path, uint64_t total_bytes,
     return 0;
 }
 
-static void restore_region_best_effort(int fd, const uint8_t *orig, size_t len, off_t off) {
-    if (!orig || len == 0U) return;
-    if (pwrite_full(fd, orig, len, off) == 0) return;
-    /* If a full write failed (e.g. RLIMIT_FSIZE / EIO partway through), restore writable prefix
-     * in 512-byte sector granularity so any partially overwritten blocks revert cleanly. */
-    size_t pos = 0U;
-    while (pos < len) {
-        size_t step = (len - pos < LP_SECTOR_BYTES) ? (len - pos) : (size_t)LP_SECTOR_BYTES;
-        ssize_t w = pwrite(fd, orig + pos, step, off + (off_t)pos);
-        if (w < 0 && errno == EINTR) continue;
-        if (w <= 0) break;
-        pos += (size_t)w;
-    }
+static int lp_io_pread(int fd, uint8_t *buf, size_t len, off_t off,
+                       const rec_lp_io_ops_t *ops) {
+    if (ops && ops->pread_fn) return ops->pread_fn(fd, buf, len, off, ops->ctx);
+    return pread_full(fd, buf, len, off);
 }
 
-int rec_lp_write_super_slot(const char *super_path, uint32_t slot_idx,
-                            const rec_lp_metadata_t *meta,
-                            char *err_buf, size_t err_cap) {
+static int lp_io_pwrite(int fd, const uint8_t *buf, size_t len, off_t off,
+                        const rec_lp_io_ops_t *ops) {
+    if (ops && ops->pwrite_fn) return ops->pwrite_fn(fd, buf, len, off, ops->ctx);
+    return pwrite_full(fd, buf, len, off);
+}
+
+static int lp_io_fsync(int fd, const rec_lp_io_ops_t *ops) {
+    if (ops && ops->fsync_fn) return ops->fsync_fn(fd, ops->ctx);
+    return fsync(fd);
+}
+
+static void lp_io_stage(const rec_lp_io_ops_t *ops, rec_lp_io_stage_t stage, off_t region_off) {
+    if (ops && ops->stage_fn) ops->stage_fn(stage, region_off, ops->ctx);
+}
+
+static int lp_is_all_zero_buf(const uint8_t *buf, size_t len) {
+    uint8_t acc = 0U;
+    for (size_t i = 0U; i < len; ++i) acc |= buf[i];
+    return acc == 0U;
+}
+
+static int lp_is_raw_slot_valid(const uint8_t *buf, uint32_t max_sz,
+                                uint32_t slot_cnt, uint32_t blk_sz) {
+    rec_lp_metadata_t *tmp = (rec_lp_metadata_t *)malloc(sizeof(*tmp));
+    if (!tmp) return 0;
+    char dummy[64];
+    int ok = (parse_slot_from_buf(buf, max_sz, slot_cnt, blk_sz, tmp,
+                                  dummy, sizeof(dummy)) == 0) ? 1 : 0;
+    free(tmp);
+    return ok;
+}
+
+static int write_sync_verify_region(int fd, const uint8_t *data, size_t len, off_t off,
+                                    uint8_t *verify_buf, const rec_lp_io_ops_t *ops,
+                                    rec_lp_io_stage_t commit_stage,
+                                    rec_lp_io_stage_t verify_stage) {
+    if (!data || !verify_buf || len == 0U) return -1;
+    lp_io_stage(ops, commit_stage, off);
+    if (lp_io_pwrite(fd, data, len, off, ops) != 0) return -2;
+    if (lp_io_fsync(fd, ops) != 0) return -3;
+    lp_io_stage(ops, verify_stage, off);
+    if (lp_io_pread(fd, verify_buf, len, off, ops) != 0) return -4;
+    if (memcmp(verify_buf, data, len) != 0) return -5;
+    return 0;
+}
+
+static int restore_region_verified(int fd, const uint8_t *orig, size_t len, off_t off,
+                                   uint8_t *verify_buf, const rec_lp_io_ops_t *ops,
+                                   rec_lp_io_stage_t rb_stage) {
+    if (!orig || !verify_buf || len == 0U) return -1;
+    lp_io_stage(ops, rb_stage, off);
+    if (lp_io_pwrite(fd, orig, len, off, ops) != 0) {
+        /* If a full write failed (e.g. RLIMIT_FSIZE / EIO partway through), restore writable prefix
+         * in 512-byte sector granularity so any partially overwritten blocks revert cleanly. */
+        size_t pos = 0U;
+        while (pos < len) {
+            size_t step = (len - pos < LP_SECTOR_BYTES) ? (len - pos) : (size_t)LP_SECTOR_BYTES;
+            if (lp_io_pwrite(fd, orig + pos, step, off + (off_t)pos, ops) != 0) {
+                break;
+            }
+            pos += step;
+        }
+    }
+    if (lp_io_fsync(fd, ops) != 0) return -2;
+    if (lp_io_pread(fd, verify_buf, len, off, ops) != 0) return -3;
+    if (memcmp(verify_buf, orig, len) != 0) return -4;
+    return 0;
+}
+
+int rec_lp_write_super_slot_with_ops(const char *super_path, uint32_t slot_idx,
+                                     const rec_lp_metadata_t *meta,
+                                     const rec_lp_io_ops_t *io_ops,
+                                     char *err_buf, size_t err_cap) {
     if (!super_path || !meta || slot_idx >= meta->metadata_slot_count) {
         lp_err(err_buf, err_cap, "invalid super write arguments or slot_idx");
         return -1;
@@ -1110,61 +1181,177 @@ int rec_lp_write_super_slot(const char *super_path, uint32_t slot_idx,
         return -3;
     }
 
-    uint8_t *mbuf = (uint8_t *)malloc(meta->metadata_max_size);
-    if (!mbuf) return -2;
+    const uint32_t max_sz = meta->metadata_max_size;
+    uint8_t *mbuf = (uint8_t *)malloc(max_sz);
+    uint8_t *old_pri = (uint8_t *)malloc(max_sz);
+    uint8_t *old_bak = (uint8_t *)malloc(max_sz);
+    uint8_t *vbuf = (uint8_t *)malloc(max_sz);
+    if (!mbuf || !old_pri || !old_bak || !vbuf) {
+        free(vbuf); free(old_bak); free(old_pri); free(mbuf);
+        lp_err(err_buf, err_cap, "out of memory preparing super slot write");
+        return -2;
+    }
 
-    if (serialize_slot_metadata(meta, mbuf, meta->metadata_max_size) == 0) {
-        free(mbuf);
+    if (serialize_slot_metadata(meta, mbuf, max_sz) == 0) {
+        free(vbuf); free(old_bak); free(old_pri); free(mbuf);
         lp_err(err_buf, err_cap, "serialized metadata exceeds metadata_max_size");
         return -3;
     }
 
     int fd = open(super_path, O_RDWR | O_CLOEXEC);
     if (fd < 0) {
-        free(mbuf);
+        free(vbuf); free(old_bak); free(old_pri); free(mbuf);
         lp_err(err_buf, err_cap, "cannot open super for slot metadata write");
         return -4;
     }
 
     off_t pri_off = (off_t)LP_PARTITION_RESERVED_BYTES +
                     2 * (off_t)LP_METADATA_GEOMETRY_SIZE +
-                    (off_t)meta->metadata_max_size * (off_t)slot_idx;
+                    (off_t)max_sz * (off_t)slot_idx;
     off_t bak_off = (off_t)LP_PARTITION_RESERVED_BYTES +
                     2 * (off_t)LP_METADATA_GEOMETRY_SIZE +
-                    (off_t)meta->metadata_max_size *
-                        (off_t)(slot_idx + meta->metadata_slot_count);
-
-    uint8_t *old_pri = (uint8_t *)malloc(meta->metadata_max_size);
-    uint8_t *old_bak = (uint8_t *)malloc(meta->metadata_max_size);
-    int have_old_pri = (old_pri != NULL &&
-                        pread_full(fd, old_pri, meta->metadata_max_size, pri_off) == 0);
-    int have_old_bak = (old_bak != NULL &&
-                        pread_full(fd, old_bak, meta->metadata_max_size, bak_off) == 0);
+                    (off_t)max_sz * (off_t)(slot_idx + meta->metadata_slot_count);
 
     int rc = 0;
-    if (pwrite_full(fd, mbuf, meta->metadata_max_size, pri_off) != 0 || fsync(fd) != 0) {
-        rc = -5;
-        if (have_old_pri) {
-            restore_region_best_effort(fd, old_pri, meta->metadata_max_size, pri_off);
-            (void)fsync(fd);
-        }
-    } else if (pwrite_full(fd, mbuf, meta->metadata_max_size, bak_off) != 0 || fsync(fd) != 0) {
-        rc = -6;
-        if (have_old_bak) {
-            restore_region_best_effort(fd, old_bak, meta->metadata_max_size, bak_off);
-        }
-        if (have_old_pri) {
-            restore_region_best_effort(fd, old_pri, meta->metadata_max_size, pri_off);
-        }
-        (void)fsync(fd);
+    lp_io_stage(io_ops, REC_LP_IO_STAGE_PRECHECK, pri_off);
+    if (lp_io_pread(fd, old_pri, max_sz, pri_off, io_ops) != 0) {
+        lp_err(err_buf, err_cap, "cannot read existing primary super metadata before write");
+        rc = -4;
+        goto out;
+    }
+    lp_io_stage(io_ops, REC_LP_IO_STAGE_PRECHECK, bak_off);
+    if (lp_io_pread(fd, old_bak, max_sz, bak_off, io_ops) != 0) {
+        lp_err(err_buf, err_cap, "cannot read existing backup super metadata before write");
+        rc = -4;
+        goto out;
     }
 
-    close(fd);
+    int pri_valid = lp_is_raw_slot_valid(old_pri, max_sz, meta->metadata_slot_count,
+                                         meta->logical_block_size);
+    int bak_valid = lp_is_raw_slot_valid(old_bak, max_sz, meta->metadata_slot_count,
+                                         meta->logical_block_size);
+    int pri_zero  = lp_is_all_zero_buf(old_pri, max_sz);
+    int bak_zero  = lp_is_all_zero_buf(old_bak, max_sz);
+
+    if (!pri_valid && !bak_valid) {
+        if (pri_zero && bak_zero) {
+            /* Fresh uninitialized super slot: establish verified backup copy first, then primary. */
+            if (write_sync_verify_region(fd, mbuf, max_sz, bak_off, vbuf, io_ops,
+                                         REC_LP_IO_STAGE_COMMIT_BACKUP,
+                                         REC_LP_IO_STAGE_VERIFY_BACKUP) != 0) {
+                int rb_bak = restore_region_verified(fd, old_bak, max_sz, bak_off, vbuf, io_ops,
+                                                     REC_LP_IO_STAGE_ROLLBACK_BACKUP);
+                if (rb_bak == 0) {
+                    lp_err(err_buf, err_cap, "failed initializing backup super metadata slot (rollback verified)");
+                    rc = -5;
+                } else {
+                    lp_err(err_buf, err_cap, "failed initializing backup super metadata slot (state uncertain; rollback unconfirmed)");
+                    rc = REC_LP_WRITE_ERR_UNCERTAIN_PRI;
+                }
+                goto out;
+            }
+            if (write_sync_verify_region(fd, mbuf, max_sz, pri_off, vbuf, io_ops,
+                                         REC_LP_IO_STAGE_COMMIT_PRIMARY,
+                                         REC_LP_IO_STAGE_VERIFY_PRIMARY) != 0) {
+                int rb_pri = restore_region_verified(fd, old_pri, max_sz, pri_off, vbuf, io_ops,
+                                                     REC_LP_IO_STAGE_ROLLBACK_PRIMARY);
+                int rb_bak = restore_region_verified(fd, old_bak, max_sz, bak_off, vbuf, io_ops,
+                                                     REC_LP_IO_STAGE_ROLLBACK_BACKUP);
+                if (rb_pri == 0 && rb_bak == 0) {
+                    lp_err(err_buf, err_cap, "failed initializing primary super metadata slot (rollback verified)");
+                    rc = -6;
+                } else {
+                    lp_err(err_buf, err_cap, "failed initializing primary super metadata slot (state uncertain; rollback unconfirmed)");
+                    rc = REC_LP_WRITE_ERR_UNCERTAIN_BAK;
+                }
+                goto out;
+            }
+            lp_err(err_buf, err_cap, "");
+            rc = 0;
+            goto out;
+        }
+        lp_err(err_buf, err_cap,
+               "super metadata primary and backup copies both invalid; refusing overwrite without verified backup");
+        rc = -4;
+        goto out;
+    }
+
+    /* Guarantee at least one verified backup copy exists on disk BEFORE modifying primary */
+    if (!bak_valid && pri_valid) {
+        if (write_sync_verify_region(fd, old_pri, max_sz, bak_off, vbuf, io_ops,
+                                     REC_LP_IO_STAGE_REPAIR_BACKUP,
+                                     REC_LP_IO_STAGE_VERIFY_BACKUP) != 0) {
+            int rb_bak = restore_region_verified(fd, old_bak, max_sz, bak_off, vbuf, io_ops,
+                                                 REC_LP_IO_STAGE_ROLLBACK_BACKUP);
+            if (rb_bak == 0) {
+                lp_err(err_buf, err_cap,
+                       "failed establishing verified backup metadata copy before primary write (primary untouched)");
+                rc = -5;
+            } else {
+                lp_err(err_buf, err_cap,
+                       "failed establishing verified backup metadata copy (backup state uncertain; primary untouched)");
+                rc = REC_LP_WRITE_ERR_UNCERTAIN_PRI;
+            }
+            goto out;
+        }
+        memcpy(old_bak, old_pri, max_sz);
+    }
+
+    /* Phase 1: Write primary, fsync, and readback-verify byte-for-byte */
+    if (write_sync_verify_region(fd, mbuf, max_sz, pri_off, vbuf, io_ops,
+                                 REC_LP_IO_STAGE_COMMIT_PRIMARY,
+                                 REC_LP_IO_STAGE_VERIFY_PRIMARY) != 0) {
+        int rb_pri = restore_region_verified(fd, old_pri, max_sz, pri_off, vbuf, io_ops,
+                                             REC_LP_IO_STAGE_ROLLBACK_PRIMARY);
+        if (rb_pri == 0) {
+            lp_err(err_buf, err_cap, "failed writing primary super metadata slot (rollback verified)");
+            rc = -5;
+        } else {
+            lp_err(err_buf, err_cap,
+                   "failed writing primary super metadata slot (state uncertain; rollback unconfirmed)");
+            rc = REC_LP_WRITE_ERR_UNCERTAIN_PRI;
+        }
+        goto out;
+    }
+
+    /* Phase 2: Write backup, fsync, and readback-verify byte-for-byte */
+    if (write_sync_verify_region(fd, mbuf, max_sz, bak_off, vbuf, io_ops,
+                                 REC_LP_IO_STAGE_COMMIT_BACKUP,
+                                 REC_LP_IO_STAGE_VERIFY_BACKUP) != 0) {
+        int rb_bak = restore_region_verified(fd, old_bak, max_sz, bak_off, vbuf, io_ops,
+                                             REC_LP_IO_STAGE_ROLLBACK_BACKUP);
+        int rb_pri = restore_region_verified(fd, old_pri, max_sz, pri_off, vbuf, io_ops,
+                                             REC_LP_IO_STAGE_ROLLBACK_PRIMARY);
+        if (rb_bak == 0 && rb_pri == 0) {
+            lp_err(err_buf, err_cap, "failed writing backup super metadata slot (rollback verified)");
+            rc = -6;
+        } else {
+            lp_err(err_buf, err_cap,
+                   "failed writing backup super metadata slot (state uncertain; rollback unconfirmed)");
+            rc = REC_LP_WRITE_ERR_UNCERTAIN_BAK;
+        }
+        goto out;
+    }
+
+    lp_err(err_buf, err_cap, "");
+    rc = 0;
+
+out:
+    if (close(fd) != 0 && rc == 0) {
+        lp_err(err_buf, err_cap, "close failed after super metadata write (state uncertain)");
+        rc = REC_LP_WRITE_ERR_UNCERTAIN_CLOSE;
+    }
+    free(vbuf);
     free(old_bak);
     free(old_pri);
     free(mbuf);
-    if (rc != 0) lp_err(err_buf, err_cap, "failed writing super metadata slot (rolled back)");
     return rc;
+}
+
+int rec_lp_write_super_slot(const char *super_path, uint32_t slot_idx,
+                            const rec_lp_metadata_t *meta,
+                            char *err_buf, size_t err_cap) {
+    return rec_lp_write_super_slot_with_ops(super_path, slot_idx, meta, NULL, err_buf, err_cap);
 }
 
 int rec_lp_find_partition(const rec_lp_metadata_t *meta, const char *part_name) {
@@ -1655,6 +1842,315 @@ int rec_lp_delete_partition(rec_lp_metadata_t *meta, const char *part_name,
     return 0;
 }
 
+static int allocate_growth_preserving_ex(const rec_lp_metadata_t *meta,
+                                         uint32_t pidx,
+                                         uint64_t delta_sectors,
+                                         const rec_lp_metadata_t *peer_metas,
+                                         uint32_t peer_count,
+                                         uint64_t *out_tail_extend_sectors,
+                                         rec_lp_extent_t out_append_exts[REC_LP_MAX_EXTENTS],
+                                         uint32_t *out_append_count,
+                                         char *err_buf, size_t err_cap) {
+    if (out_tail_extend_sectors) *out_tail_extend_sectors = 0ULL;
+    if (out_append_count) *out_append_count = 0U;
+    if (!meta || pidx >= meta->num_partitions || delta_sectors == 0ULL ||
+        !out_tail_extend_sectors || !out_append_exts || !out_append_count ||
+        peer_count > REC_LP_MAX_SLOTS || (peer_count > 0U && !peer_metas)) {
+        lp_err(err_buf, err_cap, "invalid in-place growth arguments");
+        return -6;
+    }
+
+    const uint64_t align_sec = lp_align_sectors(meta);
+    uint64_t total_sec = lp_align_down_u64(meta->super_total_bytes / LP_SECTOR_BYTES, align_sec);
+    uint64_t meta_end_sec = lp_raw_meta_end_sector(meta);
+    uint64_t floor_sec = (meta->first_logical_sector > meta_end_sec)
+                             ? meta->first_logical_sector
+                             : meta_end_sec;
+    floor_sec = lp_align_up_u64(floor_sec, align_sec);
+    if (floor_sec < 64ULL) floor_sec = lp_align_up_u64(64ULL, align_sec);
+    if (floor_sec == UINT64_MAX || floor_sec >= total_sec || delta_sectors > total_sec - floor_sec) {
+        lp_err(err_buf, err_cap, "cannot grow partition in-place: insufficient free space");
+        return -3;
+    }
+
+    size_t occ_cap = (size_t)meta->num_extents;
+    for (uint32_t pi = 0U; pi < peer_count; ++pi) {
+        const rec_lp_metadata_t *pm = &peer_metas[pi];
+        if (pm->num_partitions == 0U && pm->num_extents == 0U) continue;
+        if (pm->num_partitions > REC_LP_MAX_PARTITIONS ||
+            pm->num_extents > REC_LP_MAX_EXTENTS ||
+            occ_cap > SIZE_MAX - (size_t)pm->num_extents) {
+            lp_err(err_buf, err_cap, "peer metadata table counts out of bounds");
+            return -6;
+        }
+        occ_cap += (size_t)pm->num_extents;
+    }
+
+    lp_interval_t *occ = NULL;
+    lp_interval_t *gaps = NULL;
+    uint32_t *order = NULL;
+    int rc = 0;
+
+    if (occ_cap > 0U) {
+        occ = (lp_interval_t *)malloc(occ_cap * sizeof(lp_interval_t));
+        if (!occ) {
+            lp_err(err_buf, err_cap, "out of memory building occupied extent table");
+            return -6;
+        }
+    }
+
+    /* Collect ALL current-slot extents INCLUDING pidx's own existing extents! */
+    uint8_t cur_ext_owner[REC_LP_MAX_EXTENTS];
+    memset(cur_ext_owner, 0, sizeof(cur_ext_owner));
+    uint32_t occ_cnt = 0U;
+    for (uint32_t p = 0U; p < meta->num_partitions; ++p) {
+        const rec_lp_partition_t *pt = &meta->partitions[p];
+        if (pt->first_extent_index > meta->num_extents ||
+            pt->num_extents > meta->num_extents - pt->first_extent_index) {
+            lp_err(err_buf, err_cap, "corrupt extent index in metadata");
+            rc = -6;
+            goto cleanup;
+        }
+        for (uint32_t k = 0U; k < pt->num_extents; ++k) {
+            uint32_t eidx = pt->first_extent_index + k;
+            if (cur_ext_owner[eidx]) {
+                lp_err(err_buf, err_cap, "corrupt shared extent index in metadata");
+                rc = -6;
+                goto cleanup;
+            }
+            cur_ext_owner[eidx] = 1U;
+            const rec_lp_extent_t *ex = &meta->extents[eidx];
+            if (ex->num_sectors == 0ULL || ex->target_type != LP_TARGET_TYPE_LINEAR) continue;
+            if (ex->target_data > UINT64_MAX - ex->num_sectors) {
+                lp_err(err_buf, err_cap, "existing extent sector overflow");
+                rc = -6;
+                goto cleanup;
+            }
+            uint64_t es = ex->target_data;
+            uint64_t ee = es + ex->num_sectors;
+            if (ee <= floor_sec || es >= total_sec) continue;
+            occ[occ_cnt].start = es;
+            occ[occ_cnt].end = ee;
+            occ_cnt++;
+        }
+    }
+
+    sort_intervals_asc(occ, occ_cnt);
+    for (uint32_t i = 1U; i < occ_cnt; ++i) {
+        if (occ[i].start < occ[i - 1U].end) {
+            lp_err(err_buf, err_cap, "existing super extents overlap");
+            rc = -6;
+            goto cleanup;
+        }
+    }
+
+    /* Merge all peer-slot occupied extents (rejecting intra-peer shared extent aliasing) */
+    for (uint32_t pi = 0U; pi < peer_count; ++pi) {
+        const rec_lp_metadata_t *pm = &peer_metas[pi];
+        if (pm->num_partitions == 0U && pm->num_extents == 0U) continue;
+        uint8_t peer_ext_owner[REC_LP_MAX_EXTENTS];
+        memset(peer_ext_owner, 0, sizeof(peer_ext_owner));
+        for (uint32_t p = 0U; p < pm->num_partitions; ++p) {
+            const rec_lp_partition_t *pt = &pm->partitions[p];
+            if (pt->num_extents == 0U) continue;
+            if (pt->first_extent_index > pm->num_extents ||
+                pt->num_extents > pm->num_extents - pt->first_extent_index) {
+                lp_err(err_buf, err_cap, "corrupt extent index in peer metadata");
+                rc = -6;
+                goto cleanup;
+            }
+            for (uint32_t k = 0U; k < pt->num_extents; ++k) {
+                uint32_t peidx = pt->first_extent_index + k;
+                if (peer_ext_owner[peidx]) {
+                    lp_err(err_buf, err_cap, "corrupt shared extent index in peer metadata");
+                    rc = -6;
+                    goto cleanup;
+                }
+                peer_ext_owner[peidx] = 1U;
+                const rec_lp_extent_t *ex = &pm->extents[peidx];
+                if (ex->num_sectors == 0ULL || ex->target_type != LP_TARGET_TYPE_LINEAR) continue;
+                if (ex->target_data > UINT64_MAX - ex->num_sectors) {
+                    lp_err(err_buf, err_cap, "peer extent 64-bit sector overflow");
+                    rc = -6;
+                    goto cleanup;
+                }
+                uint64_t es = ex->target_data;
+                uint64_t ee = es + ex->num_sectors;
+                if (ee <= floor_sec || es >= total_sec) continue;
+                if (es < floor_sec) es = floor_sec;
+                if (ee > total_sec) ee = total_sec;
+                if ((size_t)occ_cnt >= occ_cap) {
+                    lp_err(err_buf, err_cap, "corrupt duplicate/overflowing peer extents");
+                    rc = -6;
+                    goto cleanup;
+                }
+                occ[occ_cnt].start = es;
+                occ[occ_cnt].end = ee;
+                occ_cnt++;
+            }
+        }
+    }
+
+    sort_intervals_asc(occ, occ_cnt);
+    uint32_t merged_cnt = 0U;
+    for (uint32_t i = 0U; i < occ_cnt; ++i) {
+        if (merged_cnt == 0U || occ[i].start > occ[merged_cnt - 1U].end) {
+            occ[merged_cnt++] = occ[i];
+        } else if (occ[i].end > occ[merged_cnt - 1U].end) {
+            occ[merged_cnt - 1U].end = occ[i].end;
+        }
+    }
+
+    gaps = (lp_interval_t *)malloc(((size_t)merged_cnt + 2U) * sizeof(lp_interval_t));
+    if (!gaps) {
+        lp_err(err_buf, err_cap, "out of memory building free gap list");
+        rc = -6;
+        goto cleanup;
+    }
+    uint32_t gap_cnt = 0U;
+    uint64_t cursor = floor_sec;
+    uint64_t total_free = 0ULL;
+    for (uint32_t i = 0U; i < merged_cnt; ++i) {
+        uint64_t os = lp_align_down_u64(occ[i].start, align_sec);
+        uint64_t oe = lp_align_up_u64(occ[i].end, align_sec);
+        if (oe > total_sec) oe = total_sec;
+        if (os > cursor) {
+            gaps[gap_cnt].start = cursor;
+            gaps[gap_cnt].end = os;
+            total_free += (os - cursor);
+            gap_cnt++;
+        }
+        if (oe > cursor) cursor = oe;
+    }
+    if (total_sec > cursor) {
+        gaps[gap_cnt].start = cursor;
+        gaps[gap_cnt].end = total_sec;
+        total_free += (total_sec - cursor);
+        gap_cnt++;
+    }
+
+    if (total_free < delta_sectors) {
+        lp_err(err_buf, err_cap,
+               "cannot grow partition in-place without relocating data: insufficient free space");
+        rc = -3;
+        goto cleanup;
+    }
+
+    /* Step 1: If the partition's last extent is linear and directly followed by a free gap,
+     * extend that tail extent contiguously in-place (zero data move, zero extra extent slot). */
+    uint64_t rem = delta_sectors;
+    const rec_lp_partition_t *cur_pt = &meta->partitions[pidx];
+    if (cur_pt->num_extents > 0U) {
+        const rec_lp_extent_t *last_ex =
+            &meta->extents[cur_pt->first_extent_index + cur_pt->num_extents - 1U];
+        if (last_ex->target_type == LP_TARGET_TYPE_LINEAR && last_ex->target_source == 0U &&
+            last_ex->target_data <= UINT64_MAX - last_ex->num_sectors) {
+            uint64_t tail_end = last_ex->target_data + last_ex->num_sectors;
+            for (uint32_t g = 0U; g < gap_cnt; ++g) {
+                if (gaps[g].start == tail_end && gaps[g].end > gaps[g].start) {
+                    uint64_t glen = gaps[g].end - gaps[g].start;
+                    uint64_t take = (glen < rem) ? glen : rem;
+                    *out_tail_extend_sectors = take;
+                    gaps[g].start += take;
+                    rem -= take;
+                    if (gaps[g].start == gaps[g].end) {
+                        for (uint32_t k = g + 1U; k < gap_cnt; ++k) gaps[k - 1U] = gaps[k];
+                        gap_cnt--;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    if (rem == 0ULL) {
+        rc = 0;
+        goto cleanup;
+    }
+
+    /* Step 2: Allocate remaining growth strictly as appended extents AFTER existing extents */
+    uint32_t avail_new = REC_LP_MAX_EXTENTS - meta->num_extents;
+    if (avail_new == 0U) {
+        lp_err(err_buf, err_cap,
+               "cannot grow partition in-place without relocating data: extent table full");
+        rc = -4;
+        goto cleanup;
+    }
+
+    /* Prefer a single appended extent when one remaining free gap can hold `rem` */
+    for (uint32_t g = 0U; g < gap_cnt; ++g) {
+        uint64_t glen = gaps[g].end - gaps[g].start;
+        if (glen >= rem) {
+            out_append_exts[0].num_sectors = rem;
+            out_append_exts[0].target_type = LP_TARGET_TYPE_LINEAR;
+            out_append_exts[0].target_data = gaps[g].start;
+            out_append_exts[0].target_source = 0U;
+            *out_append_count = 1U;
+            rc = 0;
+            goto cleanup;
+        }
+    }
+
+    /* Otherwise pick largest remaining gaps first (tie-break lowest LBA) to minimize extent count */
+    order = (uint32_t *)malloc((size_t)gap_cnt * sizeof(uint32_t));
+    if (!order) {
+        lp_err(err_buf, err_cap, "out of memory sorting free gaps");
+        rc = -6;
+        goto cleanup;
+    }
+    for (uint32_t g = 0U; g < gap_cnt; ++g) order[g] = g;
+    for (uint32_t i = 1U; i < gap_cnt; ++i) {
+        uint32_t key = order[i];
+        uint64_t klen = gaps[key].end - gaps[key].start;
+        uint32_t j = i;
+        while (j > 0U) {
+            uint32_t prev = order[j - 1U];
+            uint64_t plen = gaps[prev].end - gaps[prev].start;
+            if (plen > klen || (plen == klen && gaps[prev].start <= gaps[key].start)) break;
+            order[j] = prev;
+            j--;
+        }
+        order[j] = key;
+    }
+
+    uint32_t chosen = 0U;
+    for (uint32_t i = 0U; i < gap_cnt && rem > 0ULL; ++i) {
+        if (chosen >= avail_new) {
+            lp_err(err_buf, err_cap,
+                   "cannot grow partition in-place without relocating data: extent table full");
+            rc = -4;
+            goto cleanup;
+        }
+        const lp_interval_t *gp = &gaps[order[i]];
+        uint64_t glen = gp->end - gp->start;
+        if (glen == 0ULL) continue;
+        uint64_t take = (glen < rem) ? glen : rem;
+        out_append_exts[chosen].num_sectors = take;
+        out_append_exts[chosen].target_type = LP_TARGET_TYPE_LINEAR;
+        out_append_exts[chosen].target_data = gp->start;
+        out_append_exts[chosen].target_source = 0U;
+        chosen++;
+        rem -= take;
+    }
+    if (rem != 0ULL) {
+        lp_err(err_buf, err_cap,
+               "cannot grow partition in-place without relocating data: insufficient free space");
+        rc = -3;
+        goto cleanup;
+    }
+
+    /* Sort ONLY the newly appended tail extents; NEVER reorder existing prefix extents! */
+    sort_extents_by_lba_asc(out_append_exts, chosen);
+    *out_append_count = chosen;
+    rc = 0;
+
+cleanup:
+    free(order);
+    free(gaps);
+    free(occ);
+    return rc;
+}
+
 int rec_lp_resize_partition_ex(rec_lp_metadata_t *meta, const char *part_name,
                                uint64_t new_size_bytes,
                                const rec_lp_metadata_t *peer_metas,
@@ -1689,6 +2185,30 @@ int rec_lp_resize_partition_ex(rec_lp_metadata_t *meta, const char *part_name,
     }
     uint64_t need_sec = aligned_bytes / LP_SECTOR_BYTES;
 
+    const rec_lp_partition_t *orig_pt = &meta->partitions[idx];
+    uint64_t old_sec = 0ULL;
+    for (uint32_t k = 0U; k < orig_pt->num_extents; ++k) {
+        uint64_t ns = meta->extents[orig_pt->first_extent_index + k].num_sectors;
+        if (old_sec > UINT64_MAX - ns) {
+            lp_err(err_buf, err_cap, "existing partition sector count overflow");
+            return -6;
+        }
+        old_sec += ns;
+    }
+
+    /* Case 1: Same aligned size -> strict no-op (preserve exact extents & physical map) */
+    if (need_sec == old_sec) {
+        if (peer_count > 0U && need_sec > 0ULL) {
+            int ov_rc = lp_check_cross_slot_overlap(meta, part_name, peer_metas, peer_count,
+                                                    NULL, NULL, err_buf, err_cap);
+            if (ov_rc != 0) {
+                return (ov_rc < 0) ? -6 : -7;
+            }
+        }
+        lp_err(err_buf, err_cap, "");
+        return 0;
+    }
+
     rec_lp_metadata_t *staged = (rec_lp_metadata_t *)malloc(sizeof(*staged));
     if (!staged) {
         lp_err(err_buf, err_cap, "out of memory staging lp metadata");
@@ -1697,34 +2217,146 @@ int rec_lp_resize_partition_ex(rec_lp_metadata_t *meta, const char *part_name,
     *staged = *meta;
 
     if (need_sec == 0ULL) {
+        /* Case 2: Shrink to 0 bytes */
         remove_partition_extents(staged, (uint32_t)idx);
         if (staged->minor_version >= 1U) {
             staged->partitions[idx].attributes |= LP_ATTR_UPDATED;
+        }
+    } else if (need_sec < old_sec) {
+        /* Case 3: Shrink in-place -- preserve exact prefix extents and trim only tail */
+        rec_lp_partition_t *pt = &staged->partitions[idx];
+        uint32_t first = pt->first_extent_index;
+        uint32_t old_cnt = pt->num_extents;
+        uint64_t acc_sec = 0ULL;
+        uint32_t kept_cnt = 0U;
+        for (uint32_t k = 0U; k < old_cnt; ++k) {
+            rec_lp_extent_t *ex = &staged->extents[first + k];
+            if (acc_sec >= need_sec) break;
+            uint64_t rem = need_sec - acc_sec;
+            if (ex->num_sectors > rem) {
+                ex->num_sectors = rem;
+                acc_sec += rem;
+                kept_cnt++;
+                break;
+            }
+            acc_sec += ex->num_sectors;
+            kept_cnt++;
+        }
+        if (acc_sec != need_sec || kept_cnt == 0U) {
+            free(staged);
+            lp_err(err_buf, err_cap, "shrink extent truncation consistency error");
+            return -6;
+        }
+        uint32_t drop = old_cnt - kept_cnt;
+        if (drop > 0U) {
+            uint32_t tail = staged->num_extents - (first + old_cnt);
+            if (tail > 0U) {
+                memmove(&staged->extents[first + kept_cnt],
+                        &staged->extents[first + old_cnt],
+                        (size_t)tail * sizeof(rec_lp_extent_t));
+            }
+            staged->num_extents -= drop;
+            for (uint32_t i = 0U; i < staged->num_partitions; ++i) {
+                if ((int)i == idx) continue;
+                if (staged->partitions[i].num_extents == 0U) {
+                    staged->partitions[i].first_extent_index = 0U;
+                } else if (staged->partitions[i].first_extent_index > first) {
+                    staged->partitions[i].first_extent_index -= drop;
+                }
+            }
+        }
+        pt->num_extents = kept_cnt;
+        pt->total_bytes = need_sec * LP_SECTOR_BYTES;
+        if (staged->minor_version >= 1U) {
+            pt->attributes |= LP_ATTR_UPDATED;
         }
     } else {
+        /* Case 4: Grow in-place -- strictly preserve ALL old extents order & physical LBAs */
+        uint64_t delta_sec = need_sec - old_sec;
         uint32_t old_cnt = staged->partitions[idx].num_extents;
-        uint32_t avail_ext = REC_LP_MAX_EXTENTS - (staged->num_extents - old_cnt);
-        rec_lp_extent_t new_exts[REC_LP_MAX_EXTENTS];
-        uint32_t num_ext = 0U;
-        int arc = allocate_extents_for_size_ex(staged, need_sec, idx, avail_ext,
-                                               peer_metas, peer_count,
-                                               new_exts, &num_ext, err_buf, err_cap);
-        if (arc != 0) {
-            free(staged);
-            if (arc == -4) return -4;
-            if (arc == -6) return -6;
-            return -3;
-        }
-        remove_partition_extents(staged, (uint32_t)idx);
-        uint32_t first_ext = staged->num_extents;
-        memcpy(&staged->extents[first_ext], new_exts, (size_t)num_ext * sizeof(rec_lp_extent_t));
-        staged->num_extents += num_ext;
+        uint32_t old_first = staged->partitions[idx].first_extent_index;
 
-        staged->partitions[idx].first_extent_index = first_ext;
-        staged->partitions[idx].num_extents = num_ext;
-        staged->partitions[idx].total_bytes = need_sec * LP_SECTOR_BYTES;
-        if (staged->minor_version >= 1U) {
-            staged->partitions[idx].attributes |= LP_ATTR_UPDATED;
+        if (old_cnt == 0U) {
+            rec_lp_extent_t new_exts[REC_LP_MAX_EXTENTS];
+            uint32_t num_ext = 0U;
+            uint32_t avail_ext = REC_LP_MAX_EXTENTS - staged->num_extents;
+            int arc = allocate_extents_for_size_ex(staged, delta_sec, -1, avail_ext,
+                                                   peer_metas, peer_count,
+                                                   new_exts, &num_ext, err_buf, err_cap);
+            if (arc != 0) {
+                free(staged);
+                if (arc == -4) return -4;
+                if (arc == -6) return -6;
+                return -3;
+            }
+            uint32_t first_ext = staged->num_extents;
+            memcpy(&staged->extents[first_ext], new_exts, (size_t)num_ext * sizeof(rec_lp_extent_t));
+            staged->num_extents += num_ext;
+            staged->partitions[idx].first_extent_index = first_ext;
+            staged->partitions[idx].num_extents = num_ext;
+            staged->partitions[idx].total_bytes = need_sec * LP_SECTOR_BYTES;
+            if (staged->minor_version >= 1U) {
+                staged->partitions[idx].attributes |= LP_ATTR_UPDATED;
+            }
+        } else {
+            uint64_t tail_ext_sec = 0ULL;
+            rec_lp_extent_t append_exts[REC_LP_MAX_EXTENTS];
+            uint32_t append_cnt = 0U;
+            int grc = allocate_growth_preserving_ex(staged, (uint32_t)idx, delta_sec,
+                                                    peer_metas, peer_count,
+                                                    &tail_ext_sec, append_exts, &append_cnt,
+                                                    err_buf, err_cap);
+            if (grc != 0) {
+                free(staged);
+                return grc;
+            }
+
+            if (append_cnt == 0U) {
+                /* Contiguous tail extension in-place! */
+                staged->extents[old_first + old_cnt - 1U].num_sectors += tail_ext_sec;
+                staged->partitions[idx].total_bytes = need_sec * LP_SECTOR_BYTES;
+            } else {
+                rec_lp_extent_t combined[REC_LP_MAX_EXTENTS];
+                if (old_cnt > REC_LP_MAX_EXTENTS - append_cnt) {
+                    free(staged);
+                    lp_err(err_buf, err_cap,
+                           "cannot grow partition in-place without relocating data: extent table full");
+                    return -4;
+                }
+                memcpy(combined, &staged->extents[old_first],
+                       (size_t)old_cnt * sizeof(rec_lp_extent_t));
+                if (tail_ext_sec > 0ULL) {
+                    combined[old_cnt - 1U].num_sectors += tail_ext_sec;
+                }
+                memcpy(combined + old_cnt, append_exts,
+                       (size_t)append_cnt * sizeof(rec_lp_extent_t));
+                uint32_t new_cnt = old_cnt + append_cnt;
+
+                remove_partition_extents(staged, (uint32_t)idx);
+                uint32_t first_ext = staged->num_extents;
+                memcpy(&staged->extents[first_ext], combined,
+                       (size_t)new_cnt * sizeof(rec_lp_extent_t));
+                staged->num_extents += new_cnt;
+                staged->partitions[idx].first_extent_index = first_ext;
+                staged->partitions[idx].num_extents = new_cnt;
+                staged->partitions[idx].total_bytes = need_sec * LP_SECTOR_BYTES;
+            }
+            if (staged->minor_version >= 1U) {
+                staged->partitions[idx].attributes |= LP_ATTR_UPDATED;
+            }
+        }
+    }
+
+    /* Ensure updated metadata fits within metadata_max_size before committing */
+    {
+        uint32_t hs = lp_effective_header_size(staged);
+        uint32_t ts = staged->num_partitions * 52U + staged->num_extents * 24U +
+                      staged->num_groups * 48U + 64U;
+        if ((size_t)hs + (size_t)ts > (size_t)staged->metadata_max_size) {
+            free(staged);
+            lp_err(err_buf, err_cap,
+                   "cannot grow partition in-place: serialized metadata exceeds metadata_max_size");
+            return -4;
         }
     }
 
@@ -1732,11 +2364,13 @@ int rec_lp_resize_partition_ex(rec_lp_metadata_t *meta, const char *part_name,
         free(staged);
         return -6;
     }
-    if (peer_count > 0U && need_sec > 0ULL &&
-        lp_check_cross_slot_overlap(staged, part_name, peer_metas, peer_count,
-                                    NULL, NULL, err_buf, err_cap) != 0) {
-        free(staged);
-        return -7;
+    if (peer_count > 0U && need_sec > 0ULL) {
+        int ov_rc = lp_check_cross_slot_overlap(staged, part_name, peer_metas, peer_count,
+                                                NULL, NULL, err_buf, err_cap);
+        if (ov_rc != 0) {
+            free(staged);
+            return (ov_rc < 0) ? -6 : -7;
+        }
     }
 
     *meta = *staged;
@@ -1809,6 +2443,65 @@ int rec_lp_pwrite_extents(int super_fd, const rec_lp_metadata_t *meta,
     return (sent == len) ? 0 : -1;
 }
 
+int rec_lp_pread_extents(int super_fd, const rec_lp_metadata_t *meta,
+                         const rec_lp_partition_t *pt,
+                         uint64_t loff, uint8_t *buf, size_t len) {
+    if (super_fd < 0 || !meta || !pt || (!buf && len > 0U)) return -1;
+    if (len == 0U) return 0;
+    if (meta->num_extents > REC_LP_MAX_EXTENTS ||
+        meta->metadata_max_size < 128U || meta->metadata_max_size > 1048576U ||
+        meta->metadata_slot_count < 1U || meta->metadata_slot_count > REC_LP_MAX_SLOTS ||
+        pt->first_extent_index > meta->num_extents ||
+        pt->num_extents > meta->num_extents - pt->first_extent_index) {
+        return -1;
+    }
+    if (loff > pt->total_bytes || (uint64_t)len > pt->total_bytes - loff) return -1;
+
+    uint64_t total_sec = meta->super_total_bytes / LP_SECTOR_BYTES;
+    uint64_t meta_end_sec = lp_raw_meta_end_sector(meta);
+    uint64_t min_sec = (meta->first_logical_sector > meta_end_sec)
+                           ? meta->first_logical_sector
+                           : meta_end_sec;
+
+    uint64_t cur_off = loff;
+    size_t got = 0U;
+    uint64_t ext_lstart = 0ULL;
+    for (uint32_t k = 0U; k < pt->num_extents && got < len; ++k) {
+        const rec_lp_extent_t *ex = &meta->extents[pt->first_extent_index + k];
+        if (ex->num_sectors > UINT64_MAX / LP_SECTOR_BYTES) return -1;
+        uint64_t ext_len = ex->num_sectors * LP_SECTOR_BYTES;
+        if (ext_lstart > UINT64_MAX - ext_len) return -1;
+        uint64_t ext_lend = ext_lstart + ext_len;
+        if (cur_off >= ext_lstart && cur_off < ext_lend) {
+            uint64_t avail = ext_lend - cur_off;
+            size_t rem = len - got;
+            size_t take = ((uint64_t)rem < avail) ? rem : (size_t)avail;
+            if (ex->target_type != LP_TARGET_TYPE_LINEAR || ex->target_source != 0U) {
+                return -1;
+            }
+            if (ex->target_data < min_sec || ex->num_sectors > total_sec ||
+                ex->target_data > total_sec - ex->num_sectors ||
+                ex->target_data > (uint64_t)INT64_MAX / LP_SECTOR_BYTES) {
+                return -1;
+            }
+            uint64_t base_b = ex->target_data * LP_SECTOR_BYTES;
+            uint64_t rel_b = cur_off - ext_lstart;
+            if (rel_b > (uint64_t)INT64_MAX - base_b ||
+                (uint64_t)take > (uint64_t)INT64_MAX - (base_b + rel_b)) {
+                return -1;
+            }
+            uint64_t phys_off = base_b + rel_b;
+            if (pread_full(super_fd, buf + got, take, (off_t)phys_off) != 0) {
+                return -1;
+            }
+            cur_off += (uint64_t)take;
+            got += take;
+        }
+        ext_lstart = ext_lend;
+    }
+    return (got == len) ? 0 : -1;
+}
+
 static void dm_init_hdr(struct dm_ioctl *d, size_t buf_sz, const char *name) {
     memset(d, 0, buf_sz);
     d->version[0] = 4;
@@ -1836,7 +2529,8 @@ int rec_lp_sync_dm_linear(const rec_lp_metadata_t *meta,
     int dm_fd = -1;
     struct stat super_st;
     memset(&super_st, 0, sizeof(super_st));
-    if (!test_hook && dm_ctrl_path && dm_ctrl_path[0]) {
+    if (!test_hook) {
+        if (!dm_ctrl_path || !dm_ctrl_path[0]) return -2;
         dm_fd = open(dm_ctrl_path, O_RDWR | O_CLOEXEC);
         if (dm_fd < 0) return -2;
         if (stat(super_block_path, &super_st) != 0) {
@@ -1848,7 +2542,12 @@ int rec_lp_sync_dm_linear(const rec_lp_metadata_t *meta,
     /* 64 KiB accommodates all REC_LP_MAX_EXTENTS (256) targets even with 96-byte path args */
     const size_t io_buf_sz = 65536U;
     uint32_t mapped = 0U;
+    int had_error = 0;
     uint8_t *io_buf = dm_fd >= 0 ? (uint8_t *)malloc(io_buf_sz) : NULL;
+    if (dm_fd >= 0 && !io_buf) {
+        close(dm_fd);
+        return -4;
+    }
 
     for (uint32_t i = 0; i < meta->num_partitions && i < REC_LP_MAX_PARTITIONS; ++i) {
         const rec_lp_partition_t *pt = &meta->partitions[i];
@@ -1856,20 +2555,37 @@ int rec_lp_sync_dm_linear(const rec_lp_metadata_t *meta,
         if (!is_safe_lp_name(pt->name)) continue;
         if (pt->num_extents == 0U || pt->total_bytes == 0ULL) {
             /* Tear down any stale mapping left before a resize-to-0 so freed sectors cannot be overwritten */
+            int stale_rm_ok = 1;
             if (dm_fd >= 0 && io_buf) {
                 struct dm_ioctl *dr = (struct dm_ioctl *)io_buf;
                 dm_init_hdr(dr, io_buf_sz, pt->name);
-                (void)ioctl(dm_fd, DM_DEV_REMOVE, dr);
+                if (ioctl(dm_fd, DM_DEV_REMOVE, dr) != 0) {
+                    if (errno != ENOENT && errno != ENXIO) {
+                        stale_rm_ok = 0;
+                        had_error = 1;
+                    }
+                }
+#ifdef DM_DEFERRED_REMOVE
+                else if ((dr->flags & DM_DEFERRED_REMOVE) != 0U) {
+                    stale_rm_ok = 0;
+                    had_error = 1;
+                }
+#endif
             }
-            char stale_link[384];
-            if (snprintf(stale_link, sizeof(stale_link), "%s/%s", mapper_dir, pt->name) < (int)sizeof(stale_link)) {
-                (void)unlink(stale_link);
+            if (stale_rm_ok) {
+                char stale_link[384];
+                if (snprintf(stale_link, sizeof(stale_link), "%s/%s", mapper_dir, pt->name) < (int)sizeof(stale_link)) {
+                    if (unlink(stale_link) != 0 && errno != ENOENT) {
+                        had_error = 1;
+                    }
+                }
             }
             continue;
         }
         if (meta->num_extents > REC_LP_MAX_EXTENTS ||
             pt->first_extent_index > meta->num_extents ||
             pt->num_extents > meta->num_extents - pt->first_extent_index) {
+            had_error = 1;
             continue;
         }
 
@@ -1880,19 +2596,30 @@ int rec_lp_sync_dm_linear(const rec_lp_metadata_t *meta,
                               : 0ULL;
             if (test_hook(pt->name, sb, pt->total_bytes, user_ctx) == 0) {
                 mapped++;
+            } else {
+                had_error = 1;
             }
             continue;
         }
 
-        if (dm_fd < 0 || !io_buf) continue;
+        if (dm_fd < 0 || !io_buf) {
+            had_error = 1;
+            continue;
+        }
 
         struct dm_ioctl *d = (struct dm_ioctl *)io_buf;
         /* Remove stale same-name mapping if present before recreating */
         dm_init_hdr(d, io_buf_sz, pt->name);
-        (void)ioctl(dm_fd, DM_DEV_REMOVE, d);
+        if (ioctl(dm_fd, DM_DEV_REMOVE, d) != 0 && errno != ENOENT && errno != ENXIO) {
+            had_error = 1;
+            continue;
+        }
 
         dm_init_hdr(d, io_buf_sz, pt->name);
-        if (ioctl(dm_fd, DM_DEV_CREATE, d) != 0) continue;
+        if (ioctl(dm_fd, DM_DEV_CREATE, d) != 0) {
+            had_error = 1;
+            continue;
+        }
         dev_t dm_dev = (dev_t)d->dev;
         unsigned int dm_minor = minor(dm_dev);
 
@@ -1953,6 +2680,7 @@ int rec_lp_sync_dm_linear(const rec_lp_metadata_t *meta,
         if (!ok || active_targets == 0U || ioctl(dm_fd, DM_TABLE_LOAD, d) != 0) {
             dm_init_hdr(d, io_buf_sz, pt->name);
             (void)ioctl(dm_fd, DM_DEV_REMOVE, d);
+            had_error = 1;
             continue;
         }
 
@@ -1960,6 +2688,7 @@ int rec_lp_sync_dm_linear(const rec_lp_metadata_t *meta,
         if (ioctl(dm_fd, DM_DEV_SUSPEND, d) != 0) {
             dm_init_hdr(d, io_buf_sz, pt->name);
             (void)ioctl(dm_fd, DM_DEV_REMOVE, d);
+            had_error = 1;
             continue;
         }
 
@@ -1967,18 +2696,172 @@ int rec_lp_sync_dm_linear(const rec_lp_metadata_t *meta,
         snprintf(blk_node, sizeof(blk_node), "%s/block/dm-%u",
                  (dev_dir && dev_dir[0]) ? dev_dir : "/dev", dm_minor);
         (void)unlink(blk_node);
-        (void)mknod(blk_node, S_IFBLK | 0600, dm_dev);
+        if (mknod(blk_node, S_IFBLK | 0600, dm_dev) != 0 && errno != EEXIST) {
+            dm_init_hdr(d, io_buf_sz, pt->name);
+            (void)ioctl(dm_fd, DM_DEV_REMOVE, d);
+            had_error = 1;
+            continue;
+        }
 
         snprintf(map_link, sizeof(map_link), "%s/%s", mapper_dir, pt->name);
         (void)unlink(map_link);
         if (symlink(blk_node, map_link) == 0) {
             mapped++;
+        } else {
+            dm_init_hdr(d, io_buf_sz, pt->name);
+            (void)ioctl(dm_fd, DM_DEV_REMOVE, d);
+            had_error = 1;
         }
     }
 
     free(io_buf);
     if (dm_fd >= 0) close(dm_fd);
     if (out_mapped_count) *out_mapped_count = mapped;
+    return had_error ? -5 : 0;
+}
+
+static int dm_default_open_ctrl(const char *dm_ctrl_path, int flags, void *ctx) {
+    (void)ctx;
+    if (!dm_ctrl_path || !dm_ctrl_path[0]) {
+        errno = ENOENT;
+        return -1;
+    }
+    return open(dm_ctrl_path, flags);
+}
+
+static int dm_default_close(int dm_fd, void *ctx) {
+    (void)ctx;
+    return (dm_fd >= 0) ? close(dm_fd) : 0;
+}
+
+static int dm_default_list(int dm_fd, char names_out[][40], uint32_t max_names, void *ctx) {
+    (void)ctx;
+    if (dm_fd < 0 || (!names_out && max_names > 0U)) return -1;
+    const size_t buf_sz = 65536U;
+    uint8_t *buf = (uint8_t *)malloc(buf_sz);
+    if (!buf) return -1;
+    struct dm_ioctl *d = (struct dm_ioctl *)buf;
+    dm_init_hdr(d, buf_sz, NULL);
+    if (ioctl(dm_fd, DM_LIST_DEVICES, d) != 0) {
+        free(buf);
+        return -2;
+    }
+    if ((d->flags & DM_BUFFER_FULL_FLAG) != 0U) {
+        free(buf);
+        return -3;
+    }
+    if (d->data_size > buf_sz || d->data_start > d->data_size) {
+        free(buf);
+        return -3;
+    }
+    uint32_t cnt = 0U;
+    size_t off = (size_t)d->data_start;
+    while (off + sizeof(struct dm_name_list) <= (size_t)d->data_size) {
+        const struct dm_name_list *nl = (const struct dm_name_list *)(buf + off);
+        if (nl->dev == 0ULL && nl->name[0] == '\0') break;
+        size_t max_nlen = (size_t)d->data_size - off - offsetof(struct dm_name_list, name);
+        size_t nlen = strnlen(nl->name, max_nlen);
+        if (nlen > 0U && nlen < 40U) {
+            if (cnt >= max_names) {
+                free(buf);
+                return -4;
+            }
+            memcpy(names_out[cnt], nl->name, nlen);
+            names_out[cnt][nlen] = '\0';
+            cnt++;
+        }
+        if (nl->next == 0U) break;
+        if ((size_t)nl->next > (size_t)d->data_size - off) break;
+        off += (size_t)nl->next;
+    }
+    free(buf);
+    return (int)cnt;
+}
+
+/* Returns: 0 = removed from kernel, 1 = already absent (ENOENT/ENXIO), <0 = real error */
+static int dm_default_remove(int dm_fd, const char *part_name, void *ctx) {
+    (void)ctx;
+    if (dm_fd < 0 || !part_name || !part_name[0]) return -1;
+    struct dm_ioctl d;
+    dm_init_hdr(&d, sizeof(d), part_name);
+    if (ioctl(dm_fd, DM_DEV_REMOVE, &d) != 0) {
+        if (errno == ENOENT || errno == ENXIO) {
+            return 1;
+        }
+        return -2;
+    }
+#ifdef DM_DEFERRED_REMOVE
+    if ((d.flags & DM_DEFERRED_REMOVE) != 0U) {
+        errno = EBUSY;
+        return -3;
+    }
+#endif
+    return 0;
+}
+
+/* Returns: 0 = confirmed absent (ENOENT/ENXIO), 1 = mapping still exists in kernel, <0 = error */
+static int dm_default_status(int dm_fd, const char *part_name, void *ctx) {
+    (void)ctx;
+    if (dm_fd < 0 || !part_name || !part_name[0]) return -1;
+    struct dm_ioctl d;
+    dm_init_hdr(&d, sizeof(d), part_name);
+    if (ioctl(dm_fd, DM_DEV_STATUS, &d) == 0) {
+        return 1;
+    }
+    if (errno == ENOENT || errno == ENXIO) {
+        return 0;
+    }
+    return -2;
+}
+
+int rec_lp_remove_dm_device_with_ops(const char *part_name,
+                                     const char *dm_ctrl_path,
+                                     const char *mapper_dir,
+                                     rec_dm_teardown_hook_t test_hook,
+                                     void *user_ctx,
+                                     const rec_lp_dm_ops_t *dm_ops) {
+    if (!part_name || !is_safe_lp_name(part_name)) return -1;
+    if (test_hook) {
+        test_hook(part_name, user_ctx);
+        if (mapper_dir && mapper_dir[0]) {
+            char map_link[512];
+            if (snprintf(map_link, sizeof(map_link), "%s/%s", mapper_dir, part_name) < (int)sizeof(map_link)) {
+                if (unlink(map_link) != 0 && errno != ENOENT) return -7;
+            }
+        }
+        return 0;
+    }
+
+    int (*open_fn)(const char *, int, void *) =
+        (dm_ops && dm_ops->open_ctrl_fn) ? dm_ops->open_ctrl_fn : dm_default_open_ctrl;
+    int (*remove_fn)(int, const char *, void *) =
+        (dm_ops && dm_ops->remove_fn) ? dm_ops->remove_fn : dm_default_remove;
+    int (*status_fn)(int, const char *, void *) =
+        (dm_ops && dm_ops->status_fn) ? dm_ops->status_fn : dm_default_status;
+    int (*close_fn)(int, void *) =
+        (dm_ops && dm_ops->close_fn) ? dm_ops->close_fn : dm_default_close;
+    void *octx = dm_ops ? dm_ops->ctx : NULL;
+
+    int dm_fd = open_fn(dm_ctrl_path, O_RDWR | O_CLOEXEC, octx);
+    if (dm_fd < 0) return -2;
+
+    int rm_rc = remove_fn(dm_fd, part_name, octx);
+    if (rm_rc < 0) {
+        (void)close_fn(dm_fd, octx);
+        return -4;
+    }
+    int st_rc = status_fn(dm_fd, part_name, octx);
+    (void)close_fn(dm_fd, octx);
+    if (st_rc != 0) {
+        return (st_rc > 0) ? -6 : -5;
+    }
+
+    if (mapper_dir && mapper_dir[0]) {
+        char map_link[512];
+        if (snprintf(map_link, sizeof(map_link), "%s/%s", mapper_dir, part_name) < (int)sizeof(map_link)) {
+            if (unlink(map_link) != 0 && errno != ENOENT) return -7;
+        }
+    }
     return 0;
 }
 
@@ -1987,25 +2870,8 @@ int rec_lp_remove_dm_device(const char *part_name,
                             const char *mapper_dir,
                             rec_dm_teardown_hook_t test_hook,
                             void *user_ctx) {
-    if (!part_name || !is_safe_lp_name(part_name)) return -1;
-    if (test_hook) {
-        test_hook(part_name, user_ctx);
-    } else if (dm_ctrl_path && dm_ctrl_path[0]) {
-        int dm_fd = open(dm_ctrl_path, O_RDWR | O_CLOEXEC);
-        if (dm_fd >= 0) {
-            struct dm_ioctl d;
-            dm_init_hdr(&d, sizeof(d), part_name);
-            (void)ioctl(dm_fd, DM_DEV_REMOVE, &d);
-            close(dm_fd);
-        }
-    }
-    if (mapper_dir && mapper_dir[0]) {
-        char map_link[512];
-        if (snprintf(map_link, sizeof(map_link), "%s/%s", mapper_dir, part_name) < (int)sizeof(map_link)) {
-            (void)unlink(map_link);
-        }
-    }
-    return 0;
+    return rec_lp_remove_dm_device_with_ops(part_name, dm_ctrl_path, mapper_dir,
+                                            test_hook, user_ctx, NULL);
 }
 
 static int add_unique_teardown_name(char names[128][40], uint32_t *io_count, const char *cand) {
@@ -2015,18 +2881,19 @@ static int add_unique_teardown_name(char names[128][40], uint32_t *io_count, con
     for (uint32_t i = 0; i < *io_count; ++i) {
         if (strcmp(names[i], cand) == 0) return 0;
     }
-    if (*io_count >= 128U) return 0;
+    if (*io_count >= 128U) return -1;
     snprintf(names[*io_count], 40U, "%s", cand);
     (*io_count)++;
     return 1;
 }
 
-int rec_lp_teardown_dm_devices(const rec_lp_metadata_t *meta,
-                               const char *dm_ctrl_path,
-                               const char *mapper_dir,
-                               rec_dm_teardown_hook_t test_hook,
-                               void *user_ctx,
-                               uint32_t *out_removed_count) {
+int rec_lp_teardown_dm_devices_with_ops(const rec_lp_metadata_t *meta,
+                                        const char *dm_ctrl_path,
+                                        const char *mapper_dir,
+                                        rec_dm_teardown_hook_t test_hook,
+                                        void *user_ctx,
+                                        const rec_lp_dm_ops_t *dm_ops,
+                                        uint32_t *out_removed_count) {
     if (out_removed_count) *out_removed_count = 0U;
     if (!mapper_dir || !mapper_dir[0]) return -1;
 
@@ -2035,10 +2902,11 @@ int rec_lp_teardown_dm_devices(const rec_lp_metadata_t *meta,
     memset(names, 0, sizeof(names));
 
     if (meta) {
-        for (uint32_t i = 0; i < meta->num_partitions; ++i) {
+        for (uint32_t i = 0; i < meta->num_partitions && i < REC_LP_MAX_PARTITIONS; ++i) {
             const rec_lp_partition_t *pt = &meta->partitions[i];
-            if (pt->num_extents == 0U || pt->total_bytes == 0ULL) continue;
-            (void)add_unique_teardown_name(names, &count, pt->name);
+            if (add_unique_teardown_name(names, &count, pt->name) < 0) {
+                return -3;
+            }
         }
     }
 
@@ -2047,41 +2915,100 @@ int rec_lp_teardown_dm_devices(const rec_lp_metadata_t *meta,
         struct dirent *de;
         while ((de = readdir(md)) != NULL) {
             if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
-            (void)add_unique_teardown_name(names, &count, de->d_name);
+            if (add_unique_teardown_name(names, &count, de->d_name) < 0) {
+                closedir(md);
+                return -3;
+            }
         }
         closedir(md);
     }
 
+    int (*open_fn)(const char *, int, void *) =
+        (dm_ops && dm_ops->open_ctrl_fn) ? dm_ops->open_ctrl_fn : dm_default_open_ctrl;
+    int (*list_fn)(int, char (*)[40], uint32_t, void *) =
+        (dm_ops && dm_ops->list_fn) ? dm_ops->list_fn : dm_default_list;
+    int (*remove_fn)(int, const char *, void *) =
+        (dm_ops && dm_ops->remove_fn) ? dm_ops->remove_fn : dm_default_remove;
+    int (*status_fn)(int, const char *, void *) =
+        (dm_ops && dm_ops->status_fn) ? dm_ops->status_fn : dm_default_status;
+    int (*close_fn)(int, void *) =
+        (dm_ops && dm_ops->close_fn) ? dm_ops->close_fn : dm_default_close;
+    void *octx = dm_ops ? dm_ops->ctx : NULL;
+
     int dm_fd = -1;
-    if (!test_hook && dm_ctrl_path && dm_ctrl_path[0]) {
-        dm_fd = open(dm_ctrl_path, O_RDWR | O_CLOEXEC);
+    if (!test_hook) {
+        dm_fd = open_fn(dm_ctrl_path, O_RDWR | O_CLOEXEC, octx);
+        if (dm_fd < 0) {
+            /* Fail closed: never unlink mapper symlinks or report success if dm control is unavailable */
+            return -2;
+        }
+        char knames[128][40];
+        memset(knames, 0, sizeof(knames));
+        int kcnt = list_fn(dm_fd, knames, 128U, octx);
+        if (kcnt < 0) {
+            (void)close_fn(dm_fd, octx);
+            return -3;
+        }
+        for (int k = 0; k < kcnt; ++k) {
+            if (add_unique_teardown_name(names, &count, knames[k]) < 0) {
+                (void)close_fn(dm_fd, octx);
+                return -3;
+            }
+        }
     }
 
     uint32_t removed = 0U;
-    struct dm_ioctl d;
+    int first_err = 0;
     for (uint32_t i = 0; i < count; ++i) {
-        int did_work = 0;
+        int kernel_removed = 0;
         if (test_hook) {
             test_hook(names[i], user_ctx);
-            did_work = 1;
-        }
-        if (dm_fd >= 0) {
-            dm_init_hdr(&d, sizeof(d), names[i]);
-            if (ioctl(dm_fd, DM_DEV_REMOVE, &d) == 0) {
-                did_work = 1;
+            kernel_removed = 1;
+        } else {
+            int rm_rc = remove_fn(dm_fd, names[i], octx);
+            if (rm_rc < 0) {
+                if (first_err == 0) first_err = -4;
+                continue;
+            }
+            if (rm_rc == 0) {
+                kernel_removed = 1;
+            }
+            int st_rc = status_fn(dm_fd, names[i], octx);
+            if (st_rc != 0) {
+                if (first_err == 0) first_err = (st_rc > 0) ? -6 : -5;
+                continue;
             }
         }
+
+        int link_unlinked = 0;
         char map_link[384];
-        snprintf(map_link, sizeof(map_link), "%s/%s", mapper_dir, names[i]);
-        if (unlink(map_link) == 0) {
-            did_work = 1;
+        if (snprintf(map_link, sizeof(map_link), "%s/%s", mapper_dir, names[i]) < (int)sizeof(map_link)) {
+            if (unlink(map_link) == 0) {
+                link_unlinked = 1;
+            } else if (errno != ENOENT) {
+                if (first_err == 0) first_err = -7;
+                continue;
+            }
         }
-        if (did_work) {
+        if (kernel_removed || link_unlinked) {
             removed++;
         }
     }
 
-    if (dm_fd >= 0) close(dm_fd);
+    if (dm_fd >= 0) {
+        (void)close_fn(dm_fd, octx);
+    }
     if (out_removed_count) *out_removed_count = removed;
-    return 0;
+    return first_err;
+}
+
+int rec_lp_teardown_dm_devices(const rec_lp_metadata_t *meta,
+                               const char *dm_ctrl_path,
+                               const char *mapper_dir,
+                               rec_dm_teardown_hook_t test_hook,
+                               void *user_ctx,
+                               uint32_t *out_removed_count) {
+    return rec_lp_teardown_dm_devices_with_ops(meta, dm_ctrl_path, mapper_dir,
+                                               test_hook, user_ctx, NULL,
+                                               out_removed_count);
 }
