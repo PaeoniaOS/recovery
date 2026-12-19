@@ -4,7 +4,7 @@
 
 [![CI](https://github.com/PaeoniaOS/recovery/actions/workflows/ci.yml/badge.svg)](https://github.com/PaeoniaOS/recovery/actions/workflows/ci.yml) [![Latest Release](https://img.shields.io/github/v/release/PaeoniaOS/recovery?include_prereleases&label=Release)](https://github.com/PaeoniaOS/recovery/releases) [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-23644C)](LICENSE) [![Docs Portal](https://img.shields.io/badge/Docs-PaeoniaOS_Portal-D62846)](https://paeoniaos.github.io/docs/tools/recovery)
 
-**Chipset-Agnostic Recovery Environment for OpenHarmony / HarmonyOS Porting**
+**Chipset-Agnostic Graphical Recovery Engine for HarmonyOS & OpenHarmony Porting**
 
 > **Official Documentation**: [Recovery Engine & Boot Control Guide — PaeoniaOS Docs Portal](https://paeoniaos.github.io/docs/tools/recovery)  
 > **Early Development & Compliance**: PaeoniaOS is under active development and interfaces may change. Public repositories contain source code, recipes, and documentation only (no proprietary firmware or prebuilt commercial images); see [`LEGAL.md`](https://github.com/PaeoniaOS/.github/blob/main/LEGAL.md) for full compliance and non-affiliation terms.

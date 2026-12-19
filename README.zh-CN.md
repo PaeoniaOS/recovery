@@ -4,7 +4,7 @@
 
 [![CI 状态](https://github.com/PaeoniaOS/recovery/actions/workflows/ci.yml/badge.svg)](https://github.com/PaeoniaOS/recovery/actions/workflows/ci.yml) [![最新版本](https://img.shields.io/github/v/release/PaeoniaOS/recovery?include_prereleases&label=Release)](https://github.com/PaeoniaOS/recovery/releases) [![开源许可证: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-23644C)](LICENSE) [![官方文档站](https://img.shields.io/badge/Docs-PaeoniaOS_Portal-D62846)](https://paeoniaos.github.io/docs/zh/tools/recovery)
 
-**面向开源鸿蒙与跨硬件移植的芯片无关通用恢复模式核心仓库**
+**面向非原生硬件 HarmonyOS 与 OpenHarmony 移植的芯片无关通用恢复模式核心仓库**
 
 > **官方文档专题**：[Recovery 恢复模式与启动控制文档 — PaeoniaOS 文档站](https://paeoniaos.github.io/docs/zh/tools/recovery)  
 > **开发阶段与合规说明**：PaeoniaOS 处于早期迭代阶段，接口与目录结构仍可能调整。公开仓库仅存放开源代码、构建配方与文档，不托管任何闭源固件或商业预编译镜像；完整合规与非官方关联说明见 [`LEGAL.zh-CN.md`](https://github.com/PaeoniaOS/.github/blob/main/LEGAL.zh-CN.md)。
