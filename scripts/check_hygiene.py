@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Public repository CI hygiene & DCO 1.1 gate for UniOHOS/recovery."""
+"""Public repository CI hygiene & DCO 1.1 gate for PaeoniaOS/recovery."""
 from __future__ import annotations
 
 import os
@@ -27,7 +27,7 @@ ALLOW_GPL_DIRS = ()
 ALLOW_GPL_FILES = ()
 
 RX_HOST_HOME = re.compile(
-    r"(?<![A-Za-z0-9_./-])/home/(?!(?:runner|ubuntu|user|debian|uniohos|builder|dev|yourname)(?![A-Za-z0-9._-])|<)[A-Za-z0-9._-]+"
+    r"(?<![A-Za-z0-9_./-])/home/(?!(?:runner|ubuntu|user|debian|paeonia|paeoniaos|uniohos|builder|dev|yourname)(?![A-Za-z0-9._-])|<)[A-Za-z0-9._-]+"
 )
 RX_MACOS_HOME = re.compile(
     r"(?<![A-Za-z0-9_./-])/Users/(?!(?:runner|user|yourname|currentUser)(?![A-Za-z0-9._-])|<)[A-Za-z0-9._-]+"
@@ -389,7 +389,7 @@ def main() -> int:
         for item in issues[:30]:
             print(f"HYGIENE_FAIL: {item}", file=sys.stderr)
         return 1
-    print(f"HYGIENE_PASS repo=UniOHOS/recovery scanned={len(files)}")
+    print(f"HYGIENE_PASS repo=PaeoniaOS/recovery scanned={len(files)}")
     return 0
 
 

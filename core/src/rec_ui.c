@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0
- * rec_ui.c - UniOHOS Recovery Pixel-Refined LVGL v9.2 + TinyTTF + 16x SDF UI
- * (`1440x3200` @ `120fps` / `640 DPI`, Default OLED `#000000` + Soft Light `#F1F3F5`).
+ * rec_ui.c - PaeoniaOS Recovery Pixel-Refined LVGL v9.2 + TinyTTF + 16x SDF UI
+ * (`1440x3200` @ `120fps` / `640 DPI`, Default OLED `#000000` + Soft Porcelain Light `#F6F3F4`).
  * Zero `U+00B7` middle dots, safe `128px` corner margins (`Y <= 3036, X = 72..1368`).
  */
 #define _GNU_SOURCE
@@ -30,6 +30,7 @@ typedef struct {
     uint32_t accent_soft;
     uint32_t accent_text;
     uint32_t danger;
+    uint32_t danger_btn;
     uint32_t danger_soft;
     uint32_t ok;
     uint32_t ok_soft;
@@ -62,41 +63,65 @@ static uint8_t snap_vib_10pct(int val) {
 static rec_palette_t get_palette(rec_ui_theme_t theme) {
     rec_palette_t p;
     if (theme == REC_THEME_OLED_DARK) {
-        p.bg          = REC_BG_OLED_DARK_RGB24;  /* #000000 True OLED Black */
-        p.sheet_bg    = 0x11141BU;
-        p.card        = 0x161920U;               /* #161920 Deep Slate Card */
-        p.card_inner  = 0x1F2430U;
-        p.card_focus  = 0x1C2840U;
-        p.accent      = 0x0A59F7U;
-        p.accent_grad = 0x2E74FFU;
-        p.accent_soft = 0x152748U;
-        p.accent_text = 0x6CA8FFU;               /* High-contrast light blue on dark (>= 6.5:1) */
-        p.danger      = 0xFF5C4DU;
-        p.danger_soft = 0x35191BU;
-        p.ok          = 0x22C55EU;
-        p.ok_soft     = 0x122D22U;
-        p.text_main   = 0xF8FAFCU;
-        p.text_sub    = 0x8E9BAEU;
-        p.divider     = 0xFFFFFFU;
+        p.bg          = REC_BG_OLED_DARK_RGB24;     /* #000000 True OLED Black */
+        p.sheet_bg    = 0x121012U;                  /* Warm Obsidian Sheet */
+        p.card        = 0x181518U;                  /* Warm Obsidian Card */
+        p.card_inner  = 0x231E22U;
+        p.card_focus  = 0x2D1820U;
+        p.accent      = REC_ACCENT_PAEONIA_CRIMSON; /* #D62846 Peony Crimson */
+        p.accent_grad = REC_ACCENT_PAEONIA_GRAD;    /* #AD1D38 Deep Peony Crimson */
+        p.accent_soft = 0x2E141CU;
+        p.accent_text = 0xF38FA3U;                  /* Official Blush Pink (>= 8.0:1 on card) */
+        p.danger      = 0xFF7849U;                  /* Warning Burnt Orange (6.93:1 on card) */
+        p.danger_btn  = REC_DANGER_PAEONIA_BTN;     /* #B83412 Solid High-Risk Button (5.94:1 w/ #FFF) */
+        p.danger_soft = 0x341A12U;
+        p.ok          = 0x34B388U;                  /* Bright Jade Green */
+        p.ok_soft     = 0x102820U;
+        p.text_main   = 0xFBF8F9U;
+        p.text_sub    = 0xA09499U;
+        p.divider     = 0xFFF4F6U;
     } else {
-        p.bg          = REC_BG_HMOS_LIGHT_RGB24; /* #F1F3F5 Soft Mist */
-        p.sheet_bg    = 0xF5F7FAU;
-        p.card        = 0xFFFFFFU;               /* #FFFFFF Pure White */
-        p.card_inner  = 0xEDF1F5U;
-        p.card_focus  = 0xE8F1FFU;
-        p.accent      = REC_ACCENT_HMOS_BLUE;    /* #0A59F7 */
-        p.accent_grad = REC_ACCENT_GRAD_BLUE;    /* #2E74FF */
-        p.accent_soft = 0xE6F0FFU;
-        p.accent_text = REC_ACCENT_HMOS_BLUE;    /* #0A59F7 on light surface (>= 5.5:1) */
-        p.danger      = REC_DANGER_HMOS_RED;     /* #E84026 */
-        p.danger_soft = 0xFDECE9U;
-        p.ok          = REC_READY_HMOS_GREEN;    /* #00A870 */
-        p.ok_soft     = 0xE4F7F0U;
-        p.text_main   = 0x182431U;
-        p.text_sub    = 0x6B7785U;
-        p.divider     = 0xEBEEF2U;
+        p.bg          = REC_BG_PAEONIA_LIGHT_RGB24; /* #F6F3F4 Soft Porcelain Light */
+        p.sheet_bg    = 0xFAF8F9U;
+        p.card        = 0xFFFFFFU;                  /* #FFFFFF Pure White */
+        p.card_inner  = 0xF0ECEEU;
+        p.card_focus  = 0xFBEBEFU;
+        p.accent      = REC_ACCENT_PAEONIA_CRIMSON; /* #D62846 */
+        p.accent_grad = REC_ACCENT_PAEONIA_GRAD;    /* #AD1D38 Deep Peony Crimson */
+        p.accent_soft = 0xFCECEFU;
+        p.accent_text = 0xB81D3AU;                  /* Deep Peony Crimson (>= 5.8:1 on light) */
+        p.danger      = REC_DANGER_PAEONIA_ORANGE;  /* #B83412 (>= 5.3:1 on all light surfaces) */
+        p.danger_btn  = REC_DANGER_PAEONIA_BTN;     /* #B83412 Solid High-Risk Button (5.94:1 w/ #FFF) */
+        p.danger_soft = 0xFFF0E8U;
+        p.ok          = REC_READY_PAEONIA_JADE;     /* #23644C Official Jade */
+        p.ok_soft     = 0xE6F4EEU;
+        p.text_main   = 0x1F171AU;
+        p.text_sub    = 0x6E6167U;
+        p.divider     = 0xE8E2E5U;
     }
     return p;
+}
+
+void rec_ui_get_palette_tokens(rec_ui_theme_t theme, rec_ui_palette_tokens_t *out) {
+    if (!out) return;
+    rec_palette_t p = get_palette(theme);
+    out->bg          = p.bg;
+    out->sheet_bg    = p.sheet_bg;
+    out->card        = p.card;
+    out->card_inner  = p.card_inner;
+    out->card_focus  = p.card_focus;
+    out->accent      = p.accent;
+    out->accent_grad = p.accent_grad;
+    out->accent_soft = p.accent_soft;
+    out->accent_text = p.accent_text;
+    out->danger      = p.danger;
+    out->danger_btn  = p.danger_btn;
+    out->danger_soft = p.danger_soft;
+    out->ok          = p.ok;
+    out->ok_soft     = p.ok_soft;
+    out->text_main   = p.text_main;
+    out->text_sub    = p.text_sub;
+    out->divider     = p.divider;
 }
 
 uint32_t rec_ui_current_bg_rgb24(const rec_ui_ctx_t *ui) {
@@ -181,7 +206,7 @@ static void style_elevated_card(lv_obj_t *obj, rec_ui_theme_t theme,
     } else {
         lv_obj_set_style_border_width(obj, 0, 0);
         lv_obj_set_style_shadow_width(obj, 42, 0);
-        lv_obj_set_style_shadow_color(obj, lv_color_hex(0x0F172AU), 0);
+        lv_obj_set_style_shadow_color(obj, lv_color_hex(0x1F1016U), 0);
         lv_obj_set_style_shadow_opa(obj, 15, 0);
         lv_obj_set_style_shadow_offset_y(obj, 10, 0);
         lv_obj_set_style_shadow_spread(obj, 0, 0);
@@ -190,7 +215,7 @@ static void style_elevated_card(lv_obj_t *obj, rec_ui_theme_t theme,
 
 static void style_hmos_switch(lv_obj_t *sw, rec_ui_theme_t theme,
                               uint32_t on_hex, int is_on, int is_disabled) {
-    uint32_t off_hex = (theme == REC_THEME_OLED_DARK) ? 0x2C3342U : 0xCBD5E1U;
+    uint32_t off_hex = (theme == REC_THEME_OLED_DARK) ? 0x322B30U : 0xD5CDD1U;
     lv_obj_remove_flag(sw, LV_OBJ_FLAG_CLICKABLE);
     if (is_on) lv_obj_add_state(sw, LV_STATE_CHECKED);
     else       lv_obj_remove_state(sw, LV_STATE_CHECKED);
@@ -213,7 +238,7 @@ static void style_hmos_switch(lv_obj_t *sw, rec_ui_theme_t theme,
     lv_obj_set_style_radius(sw, LV_RADIUS_CIRCLE, LV_PART_KNOB);
     lv_obj_set_style_bg_color(sw, lv_color_hex(0xFFFFFFU), LV_PART_KNOB);
     lv_obj_set_style_bg_opa(sw, LV_OPA_COVER, LV_PART_KNOB);
-    lv_obj_set_style_bg_color(sw, lv_color_hex(0xF8FAFCU), LV_PART_KNOB | LV_STATE_DISABLED);
+    lv_obj_set_style_bg_color(sw, lv_color_hex(0xFBF8F9U), LV_PART_KNOB | LV_STATE_DISABLED);
     lv_obj_set_style_bg_opa(sw, 235, LV_PART_KNOB | LV_STATE_DISABLED);
     lv_obj_set_style_pad_all(sw, -6, LV_PART_KNOB);
 }
@@ -246,7 +271,7 @@ static void sync_arc_360(lv_obj_t *arc, uint32_t pct) {
 static const char *effective_running_slot(const rec_ui_ctx_t *ui) {
     if (ui->telemetry.running_slot[0]) return ui->telemetry.running_slot;
     if (ui->telemetry.active_slot[0]) return ui->telemetry.active_slot;
-    return "B";
+    return "UNKNOWN";
 }
 
 static const char *effective_next_slot(const rec_ui_ctx_t *ui) {
@@ -259,9 +284,9 @@ static void refresh_top_and_home_labels(rec_ui_ctx_t *ui) {
     rec_palette_t p = get_palette(ui->theme);
     const char *run_s = effective_running_slot(ui);
     const char *nxt_s = effective_next_slot(ui);
-    int bpct = ui->telemetry.battery_valid ? ui->telemetry.battery_pct : 86;
+    int bpct_icon = ui->telemetry.battery_valid ? ui->telemetry.battery_pct : 0;
 
-    rec_icons_update_battery(&ui->icons, ui->theme == REC_THEME_OLED_DARK, bpct);
+    rec_icons_update_battery(&ui->icons, ui->theme == REC_THEME_OLED_DARK, bpct_icon);
     if (ui->img_top_batt) {
         const lv_image_dsc_t *bdsc = rec_icons_get(&ui->icons, REC_ICON_BATTERY);
         if (bdsc) lv_image_set_src((lv_obj_t *)ui->img_top_batt, bdsc);
@@ -289,11 +314,26 @@ static void refresh_top_and_home_labels(rec_ui_ctx_t *ui) {
     }
 
     if (ui->lbl_top_metrics) {
-        int temp_c = ui->telemetry.batt_temp_deci_c > 0
-                         ? (ui->telemetry.batt_temp_deci_c / 10)
-                         : (ui->telemetry.soc_temp_deci_c > 0 ? (ui->telemetry.soc_temp_deci_c / 10) : 31);
+        int have_temp = (ui->telemetry.temp_valid != 0) ||
+                        (ui->telemetry.batt_temp_deci_c > 0 || ui->telemetry.soc_temp_deci_c > 0);
+        char t_str[24];
+        char b_str[16];
         char mtxt[64];
-        snprintf(mtxt, sizeof(mtxt), "%d\xC2\xB0" "C  %d%%", temp_c, bpct);
+        if (have_temp) {
+            int raw_deci = ui->telemetry.batt_temp_deci_c;
+            if (raw_deci == 0 && ui->telemetry.soc_temp_deci_c != 0) {
+                raw_deci = ui->telemetry.soc_temp_deci_c;
+            }
+            snprintf(t_str, sizeof(t_str), "%d\xC2\xB0""C", raw_deci / 10);
+        } else {
+            snprintf(t_str, sizeof(t_str), "--\xC2\xB0""C");
+        }
+        if (ui->telemetry.battery_valid) {
+            snprintf(b_str, sizeof(b_str), "%d%%", ui->telemetry.battery_pct);
+        } else {
+            snprintf(b_str, sizeof(b_str), "--%%");
+        }
+        snprintf(mtxt, sizeof(mtxt), "%s  %s", t_str, b_str);
         lv_label_set_text((lv_obj_t *)ui->lbl_top_metrics, mtxt);
     }
 
@@ -329,7 +369,7 @@ static void refresh_home_focus_ring(rec_ui_ctx_t *ui) {
         if (i == 0) {
             lv_obj_set_style_border_width(it, foc ? 4 : 0, 0);
             lv_obj_set_style_border_color(
-                it, lv_color_hex(ui->theme == REC_THEME_OLED_DARK ? 0xFFFFFFU : 0x0037B3U), 0);
+                it, lv_color_hex(ui->theme == REC_THEME_OLED_DARK ? 0xFFFFFFU : 0xB81D3AU), 0);
             lv_obj_set_style_border_opa(it, foc ? 245 : 0, 0);
         } else if (i >= 4 && i <= 8) {
             lv_obj_set_style_bg_opa(it, foc ? LV_OPA_COVER : LV_OPA_TRANSP, 0);
@@ -529,7 +569,7 @@ static lv_obj_t *make_pill_btn(lv_obj_t *parent, rec_ui_ctx_t *ui,
     lv_obj_set_pos(b, x, y);
     lv_obj_set_size(b, w, h);
     style_elevated_card(b, ui->theme, bg_hex, r);
-    if (bg_hex == REC_ACCENT_HMOS_BLUE || bg_hex == 0xE84026U || bg_hex == 0xFF5C4DU) {
+    if (bg_hex == REC_ACCENT_PAEONIA_CRIMSON || bg_hex == REC_DANGER_PAEONIA_ORANGE || bg_hex == 0xFF7849U) {
         lv_obj_set_style_border_width(b, 0, 0);
     }
     if (act != REC_ACT_NONE) {
@@ -664,7 +704,7 @@ static lv_obj_t *build_home_canvas(rec_ui_ctx_t *ui, int interactive_home) {
 
     build_status_bar(scr, ui);
 
-    /* 1. Centered 216x216 Brand Halo + Official UniOHOS Logo + Minimalist Header */
+    /* 1. Centered 216x216 Brand Halo + Official PaeoniaOS Peony + Minimalist Header */
     (void)add_sdf_icon(scr, ui, REC_ICON_BRAND_HALO, 612, 192);
 
     lv_obj_t *lbl_brand = lv_label_create(scr);
@@ -727,7 +767,7 @@ static lv_obj_t *build_home_canvas(rec_ui_ctx_t *ui, int interactive_home) {
         lv_obj_t *ls = lv_label_create(tile);
         lv_label_set_text(ls, rec_tr(ui->lang, kTiles[i].sub));
         lv_obj_set_style_text_font(ls, f_body, 0);
-        lv_obj_set_style_text_color(ls, lv_color_hex(i == 0 ? 0xF0F6FFU : p.text_sub), 0);
+        lv_obj_set_style_text_color(ls, lv_color_hex(i == 0 ? 0xFFFFFFU : p.text_sub), 0);
         lv_obj_set_pos(ls, 48, 274);
 
         if (interactive_home) {
@@ -955,7 +995,7 @@ static lv_obj_t *create_bottom_sheet_screen(rec_ui_ctx_t *ui,
     } else {
         lv_obj_set_style_border_width(sh, 0, 0);
         lv_obj_set_style_shadow_width(sh, 64, 0);
-        lv_obj_set_style_shadow_color(sh, lv_color_hex(0x0F172AU), 0);
+        lv_obj_set_style_shadow_color(sh, lv_color_hex(0x1F1016U), 0);
         lv_obj_set_style_shadow_opa(sh, 36, 0);
         lv_obj_set_style_shadow_offset_y(sh, -8, 0);
     }
@@ -1089,7 +1129,7 @@ static lv_obj_t *build_power_confirm_sheet(rec_ui_ctx_t *ui) {
     lv_obj_add_event_cb(bc, on_goto_view_clicked, LV_EVENT_CLICKED, ui);
 
     (void)make_pill_btn(sh, ui, 704, 560, 616, 168, 76,
-                        is_poweroff ? p.danger : p.accent, 0xFFFFFFU,
+                        is_poweroff ? p.danger_btn : p.accent, 0xFFFFFFU,
                         ok_txt, f_card, REC_ACT_CONFIRM_POWER_EXEC);
     return scr;
 }
@@ -1405,7 +1445,7 @@ static lv_obj_t *build_hdc_sideload_screen(rec_ui_ctx_t *ui) {
     lv_obj_set_size(lbox, 1312, st_mode == 0 ? 1580 : 1396);
     lv_obj_set_scroll_dir(lbox, LV_DIR_VER);
     lv_obj_set_style_radius(lbox, 56, 0);
-    lv_obj_set_style_bg_color(lbox, lv_color_hex(0x090C12U), 0);
+    lv_obj_set_style_bg_color(lbox, lv_color_hex(0x0E0B0DU), 0);
     lv_obj_set_style_bg_opa(lbox, LV_OPA_COVER, 0);
     lv_obj_set_style_border_width(lbox, 1, 0);
     lv_obj_set_style_border_color(lbox, lv_color_hex(0xFFFFFFU), 0);
@@ -1419,7 +1459,7 @@ static lv_obj_t *build_hdc_sideload_screen(rec_ui_ctx_t *ui) {
                                 ? ui->hdc_log_text
                                 : rec_tr(ui->lang, REC_STR_HDC_LOG_READY));
     lv_obj_set_style_text_font(llog, f_mono, 0);
-    lv_obj_set_style_text_color(llog, lv_color_hex(0xE2E8F0U), 0);
+    lv_obj_set_style_text_color(llog, lv_color_hex(0xEDE6EAU), 0);
     ui->lbl_hdc_log = llog;
 
     /* Bottom Bar (`Y = 2864..3020`; bottom nav `<`/`O` handles return without duplicate button) */
@@ -1537,7 +1577,7 @@ static lv_obj_t *build_fastbootd_screen(rec_ui_ctx_t *ui) {
     lv_obj_set_size(vp, 1224, 1472);
     lv_obj_set_scroll_dir(vp, LV_DIR_VER);
     lv_obj_set_style_radius(vp, 48, 0);
-    lv_obj_set_style_bg_color(vp, lv_color_hex(0x090C12U), 0);
+    lv_obj_set_style_bg_color(vp, lv_color_hex(0x0E0B0DU), 0);
     lv_obj_set_style_bg_opa(vp, LV_OPA_COVER, 0);
     lv_obj_set_style_border_width(vp, 0, 0);
     lv_obj_set_style_pad_all(vp, 36, 0);
@@ -1553,7 +1593,7 @@ static lv_obj_t *build_fastbootd_screen(rec_ui_ctx_t *ui) {
     lv_obj_set_width(ls, 1140);
     lv_label_set_text(ls, fb_txt);
     lv_obj_set_style_text_font(ls, f_mono, 0);
-    lv_obj_set_style_text_color(ls, lv_color_hex(0xE2E8F0U), 0);
+    lv_obj_set_style_text_color(ls, lv_color_hex(0xEDE6EAU), 0);
     ui->lbl_fb_stats = ls;
 
     /* Dual Bottom Buttons (`Y = 2864..3020`) */
@@ -2394,7 +2434,7 @@ static lv_obj_t *build_fm_delete_sheet(rec_ui_ctx_t *ui) {
     lv_obj_add_event_cb(bc, on_goto_view_clicked, LV_EVENT_CLICKED, ui);
 
     (void)make_pill_btn(sh, ui, 704, 460, 616, 160, 72,
-                        p.danger, 0xFFFFFFU,
+                        p.danger_btn, 0xFFFFFFU,
                         rec_tr(ui->lang, REC_STR_FM_DELETE),
                         f_card, REC_ACT_FM_DELETE_COMMIT);
     return scr;
@@ -2866,6 +2906,16 @@ static lv_obj_t *build_backup_flash_screen(rec_ui_ctx_t *ui) {
 }
 
 /* === Complete Restore Browser (`REC_VIEW_RESTORE_SELECT`) & Multi-Part Checklist (`REC_VIEW_RESTORE_PARTS`) === */
+static int restore_set_conflicts_userdata(const rec_backup_set_entry_t *bs) {
+    if (!bs) return 1;
+    if (!bs->from_otg) return 1;
+    if (strncmp(bs->dir_path, "/data", 5) == 0 &&
+        (bs->dir_path[5] == '\0' || bs->dir_path[5] == '/')) {
+        return 1;
+    }
+    return 0;
+}
+
 static void on_backup_set_clicked(lv_event_t *e) {
     if (lv_event_get_code(e) != LV_EVENT_CLICKED) return;
     lv_obj_t *t = lv_event_get_target_obj(e);
@@ -2876,6 +2926,12 @@ static void on_backup_set_clicked(lv_event_t *e) {
     emit_haptic(ui, REC_HAPTIC_CLICK);
     ui->selected_backup_set_idx = idx;
     ui->restore_part_mask = ui->backup_sets[idx].avail_part_mask;
+    if (restore_set_conflicts_userdata(&ui->backup_sets[idx])) {
+        if (ui->restore_part_mask & REC_BK_BIT_USERDATA) {
+            ui->restore_part_mask &= ~REC_BK_BIT_USERDATA;
+            rec_ui_set_status(ui, rec_tr(ui->lang, REC_STR_MSG_RESTORE_SELF_BLOCKED));
+        }
+    }
     ui->restore_verify_enabled = ui->backup_sets[idx].has_sha256sums ? 1 : 0;
     rec_ui_show_view(ui, REC_VIEW_RESTORE_PARTS);
 }
@@ -2950,10 +3006,21 @@ static void on_restore_part_toggled(lv_event_t *e) {
     lv_obj_t *t = lv_event_get_target_obj(e);
     rec_ui_ctx_t *ui = (rec_ui_ctx_t *)lv_event_get_user_data(e);
     if (!ui || !t || ui->selected_backup_set_idx >= ui->backup_set_count) return;
-    uint32_t avail = ui->backup_sets[ui->selected_backup_set_idx].avail_part_mask;
+    const rec_backup_set_entry_t *bs = &ui->backup_sets[ui->selected_backup_set_idx];
+    uint32_t avail = bs->avail_part_mask;
     uint32_t bit = (1U << (uint32_t)(uintptr_t)lv_obj_get_user_data(t)) & avail;
     if (!bit) return;
+    if (bit == REC_BK_BIT_USERDATA && restore_set_conflicts_userdata(bs)) {
+        ui->restore_part_mask &= ~REC_BK_BIT_USERDATA;
+        emit_haptic(ui, REC_HAPTIC_CLICK);
+        rec_ui_set_status(ui, rec_tr(ui->lang, REC_STR_MSG_RESTORE_SELF_BLOCKED));
+        rec_ui_show_view(ui, REC_VIEW_RESTORE_PARTS);
+        return;
+    }
     ui->restore_part_mask ^= bit;
+    if (restore_set_conflicts_userdata(bs)) {
+        ui->restore_part_mask &= ~REC_BK_BIT_USERDATA;
+    }
     if (ui->restore_part_mask == 0U) ui->restore_part_mask = bit;
     emit_haptic(ui, REC_HAPTIC_TOGGLE);
     rec_ui_show_view(ui, REC_VIEW_RESTORE_PARTS);
@@ -2972,6 +3039,24 @@ static void on_restore_start_clicked(lv_event_t *e) {
     if (lv_event_get_code(e) != LV_EVENT_CLICKED) return;
     rec_ui_ctx_t *ui = (rec_ui_ctx_t *)lv_event_get_user_data(e);
     if (!ui) return;
+    if (ui->selected_backup_set_idx >= ui->backup_set_count) {
+        rec_ui_set_status(ui, rec_tr(ui->lang, REC_STR_STG_RS_NO_IMAGES));
+        return;
+    }
+    const rec_backup_set_entry_t *bs = &ui->backup_sets[ui->selected_backup_set_idx];
+    if ((ui->restore_part_mask & REC_BK_BIT_USERDATA) != 0U &&
+        restore_set_conflicts_userdata(bs)) {
+        ui->restore_part_mask &= ~REC_BK_BIT_USERDATA;
+        emit_haptic(ui, REC_HAPTIC_CLICK);
+        rec_ui_set_status(ui, rec_tr(ui->lang, REC_STR_MSG_RESTORE_SELF_BLOCKED));
+        rec_ui_show_view(ui, REC_VIEW_RESTORE_PARTS);
+        return;
+    }
+    if (ui->restore_part_mask == 0U) {
+        emit_haptic(ui, REC_HAPTIC_CLICK);
+        rec_ui_set_status(ui, rec_tr(ui->lang, REC_STR_STG_RS_NO_PARTS));
+        return;
+    }
     emit_haptic(ui, REC_HAPTIC_CLICK);
     prepare_task_confirm(ui, REC_TASK_RESTORE);
 }
@@ -3087,10 +3172,20 @@ static lv_obj_t *build_task_confirm_sheet(rec_ui_ctx_t *ui) {
     lv_obj_set_user_data(bc, (void *)(uintptr_t)ret_v);
     lv_obj_add_event_cb(bc, on_goto_view_clicked, LV_EVENT_CLICKED, ui);
 
+    int restore_blocked = 0;
+    if (ui->pending_task_kind == REC_TASK_RESTORE) {
+        if (ui->selected_backup_set_idx >= ui->backup_set_count || ui->restore_part_mask == 0U) {
+            restore_blocked = 1;
+        } else if ((ui->restore_part_mask & REC_BK_BIT_USERDATA) != 0U &&
+                   restore_set_conflicts_userdata(&ui->backup_sets[ui->selected_backup_set_idx])) {
+            restore_blocked = 1;
+        }
+    }
     (void)make_pill_btn(sh, ui, 704, 900, 616, 164, 72,
-                        p.accent, 0xFFFFFFU,
+                        restore_blocked ? p.card : p.accent,
+                        restore_blocked ? p.text_sub : 0xFFFFFFU,
                         rec_tr(ui->lang, REC_STR_TASK_START_NOW),
-                        f_card, REC_ACT_EXECUTE_CONFIRMED_TASK);
+                        f_card, restore_blocked ? REC_ACT_NONE : REC_ACT_EXECUTE_CONFIRMED_TASK);
     return scr;
 }
 
@@ -3119,7 +3214,7 @@ static lv_obj_t *build_task_progress_screen(rec_ui_ctx_t *ui) {
     lv_obj_t *lpct = lv_label_create(pcard);
     lv_label_set_text(lpct, ps);
     lv_obj_set_style_text_font(lpct, f_hero, 0);
-    lv_obj_set_style_text_color(lpct, lv_color_hex(ui->task_failed ? p.danger : (ui->task_running ? p.accent : p.ok)), 0);
+    lv_obj_set_style_text_color(lpct, lv_color_hex(ui->task_failed ? p.danger : (ui->task_running ? p.accent_text : p.ok)), 0);
     lv_obj_align(lpct, LV_ALIGN_TOP_MID, 0, 56);
     ui->lbl_task_pct = lpct;
 
@@ -3147,7 +3242,7 @@ static lv_obj_t *build_task_progress_screen(rec_ui_ctx_t *ui) {
     lv_obj_set_size(lbox, 1312, 2012);
     lv_obj_set_scroll_dir(lbox, LV_DIR_VER);
     lv_obj_set_style_radius(lbox, 56, 0);
-    lv_obj_set_style_bg_color(lbox, lv_color_hex(0x090C12U), 0);
+    lv_obj_set_style_bg_color(lbox, lv_color_hex(0x0E0B0DU), 0);
     lv_obj_set_style_bg_opa(lbox, LV_OPA_COVER, 0);
     lv_obj_set_style_border_width(lbox, 0, 0);
     lv_obj_set_style_pad_all(lbox, 36, 0);
@@ -3157,7 +3252,7 @@ static lv_obj_t *build_task_progress_screen(rec_ui_ctx_t *ui) {
     lv_obj_set_width(llog, 1220);
     lv_label_set_text(llog, ui->task_log_text);
     lv_obj_set_style_text_font(llog, f_mono, 0);
-    lv_obj_set_style_text_color(llog, lv_color_hex(0xE2E8F0U), 0);
+    lv_obj_set_style_text_color(llog, lv_color_hex(0xEDE6EAU), 0);
     ui->lbl_task_log = llog;
     lv_obj_scroll_to_y(lbox, LV_COORD_MAX, LV_ANIM_OFF);
 
@@ -3245,7 +3340,7 @@ static void refresh_wipe_yes_widgets(rec_ui_ctx_t *ui) {
     }
     if (ui->btn_wipe_confirm) {
         lv_obj_t *btn = (lv_obj_t *)ui->btn_wipe_confirm;
-        lv_obj_set_style_bg_color(btn, lv_color_hex(ok ? p.danger : p.card_inner), 0);
+        lv_obj_set_style_bg_color(btn, lv_color_hex(ok ? p.danger_btn : p.card_inner), 0);
         lv_obj_t *cl = lv_obj_get_child(btn, 0);
         if (cl) {
             lv_obj_set_style_text_color(cl, lv_color_hex(ok ? 0xFFFFFFU : p.text_sub), 0);
@@ -3396,11 +3491,11 @@ static void refresh_terminal_widgets(rec_ui_ctx_t *ui) {
         }
     }
     if (ui->lbl_term_cmd) {
-        char line[300];
+        char line[320];
         size_t cur = ui->terminal.cursor_pos <= ui->terminal.cmd_len
                          ? ui->terminal.cursor_pos
                          : ui->terminal.cmd_len;
-        snprintf(line, sizeof(line), "$ %.*s|%s",
+        snprintf(line, sizeof(line), "root@paeoniaos# %.*s|%s",
                  (int)cur, ui->terminal.cmd_buf,
                  ui->terminal.cmd_buf + cur);
         lv_label_set_text((lv_obj_t *)ui->lbl_term_cmd, line);
@@ -3487,7 +3582,7 @@ static void style_key_press_feedback(lv_obj_t *btn, rec_ui_theme_t theme, uint32
     lv_obj_set_style_bg_color(btn, lv_color_hex(pressed_hex), LV_STATE_PRESSED);
     lv_obj_set_style_bg_opa(btn, LV_OPA_COVER, LV_STATE_PRESSED);
     if (theme == REC_THEME_OLED_DARK) {
-        lv_obj_set_style_border_color(btn, lv_color_hex(0x60A5FAU), LV_STATE_PRESSED);
+        lv_obj_set_style_border_color(btn, lv_color_hex(0xF38FA3U), LV_STATE_PRESSED);
         lv_obj_set_style_border_opa(btn, 140, LV_STATE_PRESSED);
     }
 }
@@ -3607,7 +3702,7 @@ static lv_obj_t *build_terminal_screen(rec_ui_ctx_t *ui) {
     lv_obj_set_size(vp, 1360, vp_h);
     lv_obj_set_scroll_dir(vp, LV_DIR_VER);
     lv_obj_set_style_radius(vp, 48, 0);
-    lv_obj_set_style_bg_color(vp, lv_color_hex(0x090C12U), 0);
+    lv_obj_set_style_bg_color(vp, lv_color_hex(0x0E0B0DU), 0);
     lv_obj_set_style_bg_opa(vp, LV_OPA_COVER, 0);
     lv_obj_set_style_border_width(vp, 1, 0);
     lv_obj_set_style_border_color(vp, lv_color_hex(0xFFFFFFU), 0);
@@ -3619,7 +3714,7 @@ static lv_obj_t *build_terminal_screen(rec_ui_ctx_t *ui) {
     lv_label_set_long_mode(lout, LV_LABEL_LONG_WRAP);
     lv_obj_set_width(lout, 1288);
     lv_obj_set_style_text_font(lout, f_mono, 0);
-    lv_obj_set_style_text_color(lout, lv_color_hex(0xE2E8F0U), 0);
+    lv_obj_set_style_text_color(lout, lv_color_hex(0xEDE6EAU), 0);
     ui->lbl_term_out = lout;
 
     /* Live Prompt Input Bar */
@@ -4514,7 +4609,7 @@ static lv_obj_t *build_log_viewer_screen(rec_ui_ctx_t *ui) {
     lv_obj_set_size(box, 1328, 2388);
     lv_obj_set_scroll_dir(box, LV_DIR_VER);
     lv_obj_set_style_radius(box, 56, 0);
-    lv_obj_set_style_bg_color(box, lv_color_hex(0x090C12U), 0);
+    lv_obj_set_style_bg_color(box, lv_color_hex(0x0E0B0DU), 0);
     lv_obj_set_style_bg_opa(box, LV_OPA_COVER, 0);
     lv_obj_set_style_border_width(box, 0, 0);
     lv_obj_set_style_pad_all(box, 36, 0);
@@ -4527,7 +4622,7 @@ static lv_obj_t *build_log_viewer_screen(rec_ui_ctx_t *ui) {
     lv_obj_set_width(lb, 1236);
     lv_label_set_text(lb, ui->log_text[0] ? ui->log_text : rec_tr(ui->lang, empty_log_id));
     lv_obj_set_style_text_font(lb, f_mono, 0);
-    lv_obj_set_style_text_color(lb, lv_color_hex(0xE2E8F0U), 0);
+    lv_obj_set_style_text_color(lb, lv_color_hex(0xEDE6EAU), 0);
     ui->lbl_log_body = lb;
 
     /* Safe Bottom Export Bar (`Y = 2864..3020`): `导出到内置存储` + `导出到 OTG` */
@@ -4799,7 +4894,7 @@ static lv_obj_t *build_pin_screen(rec_ui_ctx_t *ui) {
             lv_obj_t *bc = lv_button_create(scr);
             lv_obj_set_pos(bc, 740, 2864);
             lv_obj_set_size(bc, 628, 156);
-            style_elevated_card(bc, ui->theme, in_clr ? p.danger : p.danger_soft, 78);
+            style_elevated_card(bc, ui->theme, in_clr ? p.danger_btn : p.danger_soft, 78);
             if (in_clr) lv_obj_set_style_border_width(bc, 0, 0);
             lv_obj_add_event_cb(bc, on_pin_mode_clear_clicked, LV_EVENT_CLICKED, ui);
             lv_obj_t *lc = lv_label_create(bc);
@@ -5223,8 +5318,8 @@ static lv_obj_t *build_wifi_screen(rec_ui_ctx_t *ui) {
                 lv_obj_remove_flag(badge, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
                 lv_obj_set_pos(badge, 1004, 44);
                 lv_obj_set_size(badge, 224, 64);
-                uint32_t ok_bg = (ui->theme == REC_THEME_OLED_DARK) ? 0x102E22U : 0xDCFCE7U;
-                uint32_t ok_fg = (ui->theme == REC_THEME_OLED_DARK) ? 0x4ADE80U : 0x15803DU;
+                uint32_t ok_bg = (ui->theme == REC_THEME_OLED_DARK) ? 0x102820U : 0xE6F4EEU;
+                uint32_t ok_fg = (ui->theme == REC_THEME_OLED_DARK) ? 0x34B388U : 0x23644CU;
                 style_elevated_card(badge, ui->theme, ap->connected ? ok_bg : p.card, 32);
                 lv_obj_t *lb = lv_label_create(badge);
                 lv_label_set_text(lb, ap->connected
@@ -5606,7 +5701,7 @@ static void attach_lock_overlay_to_screen(lv_obj_t *scr, rec_ui_ctx_t *ui) {
     lv_obj_set_pos(ov, 0, 0);
     lv_obj_set_size(ov, REC_UI_WIDTH, REC_UI_HEIGHT);
     lv_obj_set_style_radius(ov, 0, 0);
-    lv_obj_set_style_bg_color(ov, lv_color_hex(ui->theme == REC_THEME_OLED_DARK ? 0x000000U : 0xEDF1F7U), 0);
+    lv_obj_set_style_bg_color(ov, lv_color_hex(ui->theme == REC_THEME_OLED_DARK ? 0x000000U : 0xF0ECEEU), 0);
     lv_obj_set_style_bg_opa(ov, LV_OPA_COVER, 0);
     lv_obj_set_style_border_width(ov, 0, 0);
     lv_obj_set_style_pad_all(ov, 0, 0);
@@ -5885,14 +5980,15 @@ int rec_ui_init(rec_ui_ctx_t *ui,
     ui->wifi_snap.wireless_hdc_port = REC_WIFI_TCP_HDC_PORT;
     ui->wifi_snap.pin_allowed = 1;
 
-    snprintf(ui->telemetry.running_slot, sizeof(ui->telemetry.running_slot), "B");
-    snprintf(ui->telemetry.next_boot_slot, sizeof(ui->telemetry.next_boot_slot), "B");
-    snprintf(ui->telemetry.active_slot, sizeof(ui->telemetry.active_slot), "B");
+    snprintf(ui->telemetry.running_slot, sizeof(ui->telemetry.running_slot), "UNKNOWN");
+    snprintf(ui->telemetry.next_boot_slot, sizeof(ui->telemetry.next_boot_slot), "UNKNOWN");
+    snprintf(ui->telemetry.active_slot, sizeof(ui->telemetry.active_slot), "UNKNOWN");
     ui->telemetry.display_hz = 120U;
-    ui->telemetry.battery_valid = 1;
-    ui->telemetry.battery_pct = 86;
-    ui->telemetry.batt_temp_deci_c = 310;
-    ui->telemetry.soc_temp_deci_c = 310;
+    ui->telemetry.battery_valid = 0;
+    ui->telemetry.battery_pct = 0;
+    ui->telemetry.temp_valid = 0;
+    ui->telemetry.batt_temp_deci_c = 0;
+    ui->telemetry.soc_temp_deci_c = 0;
     ui->telemetry.usb_mode = 1;
     ui->telemetry.usb_shell_ready = (!pin_state || !pin_state->configured || pin_state->unlocked) ? 1 : 0;
     ui->telemetry.selinux_mode = REC_SELINUX_PERMISSIVE;
@@ -5989,7 +6085,7 @@ void rec_ui_set_theme(rec_ui_ctx_t *ui, rec_ui_theme_t theme) {
     if (!ui) return;
     ui->theme = theme;
     rec_icons_rebuild_theme(&ui->icons, theme == REC_THEME_OLED_DARK,
-                            ui->telemetry.battery_valid ? ui->telemetry.battery_pct : 86);
+                            ui->telemetry.battery_valid ? ui->telemetry.battery_pct : 0);
     rebuild_active_screen(ui);
 }
 

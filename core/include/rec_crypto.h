@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0
- * rec_crypto.h - Pure C11 Cryptographic Primitives for UniOHOS Recovery:
+ * rec_crypto.h - Pure C11 Cryptographic Primitives for PaeoniaOS Recovery:
  *   - SHA-256, HMAC-SHA256, PBKDF2-HMAC-SHA256 (RFC 2898 / 6070)
  *   - IEEE 802.3 CRC32 & Constant-Time Memory Comparison
  *   - Zero-Heap RSA-4096 PKCS#1 v1.5 & PSS (SHA-256 / MGF1) Verifier

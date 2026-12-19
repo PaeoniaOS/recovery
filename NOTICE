@@ -1,12 +1,14 @@
-UniOHOS/recovery
-Copyright 2026 UniOHOS Contributors
+PaeoniaOS/recovery
+Copyright 2026 PaeoniaOS Contributors
 
 Licensed under the Apache License, Version 2.0 (see LICENSE).
 
 Third-Party Components & Attributions:
 1. LVGL v9.2.2 (third_party/lvgl/)
    License: MIT License (see third_party/lvgl/LICENCE.txt and LICENSE-MIT).
-2. Noto Sans Medium (precomputed SDF metrics in core/include/rec_intro_wordmark_data.h)
-   License: SIL Open Font License 1.1 (no binary font tables included; reproducible via scripts/gen_wordmark_header.py).
+2. Noto Sans (Noto Sans Medium (sha256:635d93d1131d791f) and Noto Sans Regular (sha256:478c558ea716033c) [SIL Open Font License 1.1])
+   Used exclusively to bake the public precomputed wordmark SDF atlas in core/include/paeonia_recovery_sdf_data.h
+   (no binary font tables included; reproducible via scripts/gen_wordmark_header.py).
+   Main source SHA-256: 635d93d1131d791f2576de90b3bb0f7cdf61929906e8420a61b5f7f8e76420bb
 3. Upstream f2fs-tools 1.17.0 (NOT included in this repository)
    License: GPL-2.0-only; fetched externally at image-build time via scripts/fetch_f2fs_tools.sh as standalone binaries.

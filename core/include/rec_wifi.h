@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0
  * rec_wifi.h - On-Demand Lazy MT6639 Wi-Fi + Zero-Dep RFC 2131 DHCPv4 +
- * Parallel Wireless HDC (`hdcd -t` TCP :5555) Engine for UniOHOS Recovery.
+ * Parallel Wireless HDC (`hdcd -t` TCP :5555) Engine for PaeoniaOS Recovery.
  *
  * Design redlines:
  *   1. OFF by default at boot -> 0ms cold-boot overhead, zero rescue risk.

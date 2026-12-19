@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0
  * rec_log_export.c - Pure C11 Offline Sanitized Fault Bundle Exporter
- * for UniOHOS Recovery (zero external dependencies, TSan race-free).
+ * for PaeoniaOS Recovery (zero external dependencies, TSan race-free).
  */
 #define _GNU_SOURCE
 #include "rec_log_export.h"
@@ -217,8 +217,8 @@ int rec_log_format_sanitize_summary(const rec_sanitize_stats_t *stats,
     uint64_t total = rec_sanitize_stats_total(stats);
     int n = snprintf(
         buf, cap,
-        "=== UniOHOS Local Sanitization Summary ===\n"
-        "engine=uniohos-c-sanitizer-v1\n"
+        "=== PaeoniaOS Local Sanitization Summary ===\n"
+        "engine=paeoniaos-c-sanitizer-v1\n"
         "policy_ipv4_private=PRESERVED (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 127.0.0.0/8, 169.254.0.0/16)\n"
         "policy_ipv4_public=REDACTED\n"
         "policy_excluded_sources=sms,contacts,photos,dcim,/data/app/el2,nvdata,nvcfg,persist,fsg,efs,recovery_pin.hash,binary_archives\n"
@@ -2868,7 +2868,7 @@ int rec_log_export_fault_bundle(const rec_log_export_cfg_t *cfg,
     snprintf(ec.skip_leaf_b, sizeof(ec.skip_leaf_b), "%s", path_leaf(part_path));
 
     (void)db_append_cstr(&ec.manifest,
-                         "=== UniOHOS Recovery Fault Bundle Manifest ===\n"
+                         "=== PaeoniaOS Recovery Fault Bundle Manifest ===\n"
                          "format=posix-ustar-gzip\n"
                          "STATUS                      MEMBER                                            DETAIL\n");
 
@@ -2967,7 +2967,7 @@ int rec_log_export_fault_bundle(const rec_log_export_cfg_t *cfg,
         }
 
         static const char kFeedbackTpl[] =
-            "=== UniOHOS 故障反馈模板 ===\n"
+            "=== PaeoniaOS 故障反馈模板 ===\n"
             "ROM 版本：\n"
             "必现或偶现：\n"
             "简短复现步骤：\n"

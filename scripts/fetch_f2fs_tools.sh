@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
 # Fetch upstream GPL-2.0-only f2fs-tools 1.17.0 at local image-build time.
-# Upstream f2fs-tools sources are intentionally NOT vendored inside Apache-2.0 UniOHOS/recovery
+# Upstream f2fs-tools sources are intentionally NOT vendored inside Apache-2.0 PaeoniaOS/recovery
 # to preserve clean license separation.
 set -euo pipefail
 

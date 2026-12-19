@@ -23,6 +23,7 @@ LVGL_KEEP_PREFIXES = (
 )
 
 CORE_SRC_NAMES = [
+    "paeonia_vec_raster.c",
     "rec_lz4.c",
     "rec_crypto.c",
     "rec_boot_ctrl.c",
@@ -108,7 +109,7 @@ def run_mode(
     for idx, s in enumerate(own_srcs):
         o = mode_dir / "own" / f"own_{idx:03d}.o"
         objs.append(str(o))
-        extra = ["-O3", "-fno-math-errno", "-fno-trapping-math"] if s.name == "rec_intro_anim.c" else []
+        extra = ["-O3", "-fno-math-errno", "-fno-trapping-math"] if s.name in ("rec_intro_anim.c", "paeonia_vec_raster.c") else []
         jobs.append([cc, *base_flags, *own_warn, *extra, *san_own, *inc_flags, "-c", str(s), "-o", str(o)])
 
     def compile_one(cmd: list[str]) -> None:
@@ -134,7 +135,7 @@ def run_mode(
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Run UniOHOS Recovery host test suite")
+    ap = argparse.ArgumentParser(description="Run PaeoniaOS Recovery host test suite")
     ap.add_argument("--rec-root", type=Path, default=Path(__file__).resolve().parents[1])
     ap.add_argument("--cc", default=os.environ.get("CC", "clang"))
     ap.add_argument("--build-dir", type=Path, required=True)

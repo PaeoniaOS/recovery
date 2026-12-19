@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0
  * rec_charger.h - Chipset-Agnostic OLED-Safe Off-Mode Charger State Machine
- * and Pure-C Anti-Burn-In Framebuffer Renderer for UniOHOS Recovery.
+ * and Pure-C Anti-Burn-In Framebuffer Renderer for PaeoniaOS Recovery.
  *
  * Security & OLED Protection Contracts:
  *   1. Strict mode detection: CLI `--mode=charger` or safe fallback reading
@@ -34,6 +34,9 @@
 #define REC_CHG_DEFAULT_AWAKE_POLL_MS      500U    /* 500ms telemetry refresh while awake */
 #define REC_CHG_DEFAULT_SLEEP_POLL_MS      2500U   /* >= 2s low-power poll while blanked */
 #define REC_CHG_MIN_SLEEP_POLL_MS          2000U   /* Production floor for blanked sysfs poll */
+#define REC_CHG_MIN_BOOT_CAPACITY_PCT      5       /* >= 5% battery required before long-press boot */
+#define REC_CHG_VALID_TEMP_MIN_DECI_C      (-200)  /* -20.0 deg C raw battery/temp physical lower bound */
+#define REC_CHG_VALID_TEMP_MAX_DECI_C      (800)   /* +80.0 deg C raw battery/temp physical upper bound */
 
 /* Standard Linux evdev key codes (chipset-agnostic) */
 #define REC_CHG_KEY_POWER                  116U
@@ -49,6 +52,16 @@ typedef enum {
     REC_CHG_ACT_REBOOT_SYSTEM = 1, /* Clear misc & reboot(RB_AUTOBOOT) into HarmonyOS */
     REC_CHG_ACT_POWER_OFF     = 2  /* Safe reboot(RB_POWER_OFF) after unplug debounce */
 } rec_chg_action_t;
+
+typedef enum {
+    REC_CHG_BOOT_BLOCK_NONE            = 0,
+    REC_CHG_BOOT_BLOCK_NO_TELEMETRY    = 1,
+    REC_CHG_BOOT_BLOCK_UNPLUGGED       = 2,
+    REC_CHG_BOOT_BLOCK_LOW_BATTERY     = 3,
+    REC_CHG_BOOT_BLOCK_TEMP_ABNORMAL   = 4,
+    REC_CHG_BOOT_BLOCK_TEMP_UNKNOWN    = 5,
+    REC_CHG_BOOT_BLOCK_MISC_CLEAR_FAIL = 6
+} rec_chg_boot_block_reason_t;
 
 typedef enum {
     REC_CHG_SPEED_NONE       = 0,
@@ -81,16 +94,16 @@ typedef struct {
     int usb_online;          /* 1 if wired USB/AC is online */
     int wireless_online;     /* 1 if wireless pad is online */
 
-    int capacity_valid;      /* 1 if battery capacity was readable */
-    int capacity_pct;        /* Sanitized and clamped strictly to [0, 100] */
+    int capacity_valid;      /* 1 if raw battery capacity was strictly within [0, 100] */
+    int capacity_pct;        /* Valid battery percentage in [0, 100] when capacity_valid == 1 */
 
     int power_valid;         /* 1 if live charging wattage is valid */
     int power_mw;            /* Non-negative charging power in mW (0..240000) */
     int voltage_mv;          /* Battery voltage in mV */
     int current_ma;          /* Battery current in mA */
 
-    int temp_valid;          /* 1 if battery temperature is valid */
-    int batt_temp_deci_c;    /* 0.1 deg C (valid range [-400, 1000]) */
+    int temp_valid;          /* 1 if raw battery temperature (0.1 deg C) is within [-200, 800] */
+    int batt_temp_deci_c;    /* 0.1 deg C (valid range [-200, 800]) */
     int temp_abnormal;       /* 1 if overheat (>= 48.0 C) or freezing (<= 0.0 C) */
 
     int is_full;             /* 1 if status == Full or (capacity == 100 && online) */
@@ -117,6 +130,9 @@ typedef struct {
     /* Unplug continuous debounce tracker */
     int unplug_debouncing;
     uint64_t unplug_start_ms;
+
+    /* Last safety block reason when long-press boot was refused */
+    rec_chg_boot_block_reason_t last_boot_block_reason;
 } rec_charger_fsm_t;
 
 typedef struct {
@@ -163,6 +179,12 @@ uint32_t rec_charger_fsm_on_key(rec_charger_fsm_t *fsm,
 
 uint32_t rec_charger_fsm_tick(rec_charger_fsm_t *fsm, uint64_t now_ms);
 
+/* Unified safety check for long-press Power boot in off-mode charger:
+ * enforces live telemetry, active charger online (not unplug-debouncing),
+ * valid & safe temperature, and >= REC_CHG_MIN_BOOT_CAPACITY_PCT battery. */
+rec_chg_boot_block_reason_t rec_charger_fsm_boot_block_reason(const rec_charger_fsm_t *fsm);
+int rec_charger_fsm_can_boot(const rec_charger_fsm_t *fsm);
+
 /* Returns optimal poll() sleep timeout in ms:
  *   - Blanked steady state: >= sleep_poll_ms (default 2500ms)
  *   - Active key hold / unplug debounce / awake: tight bounded interval. */
@@ -183,7 +205,7 @@ const char *rec_charger_status_text(rec_lang_t lang, const rec_charger_fsm_t *fs
 int rec_charger_has_all_glyphs(const char *utf8_text);
 
 /* Pure-C, zero-dependency, thread-safe OLED charger frame renderer (`XRGB8888`).
- * Clears entire framebuffer to pure `#000000` and draws centered HarmonyOS-style
+ * Clears entire framebuffer to pure `#000000` and draws centered PaeoniaOS Recovery
  * charging ring, percentage, icon, bilingual status, wattage/temp, and burn-in shift.
  * Returns 0 on success, < 0 on invalid arguments. */
 int rec_charger_render_frame(uint32_t *fb_xrgb,

@@ -244,11 +244,38 @@ int rec_fastbootd_attach_super(rec_fastbootd_ctx_t *ctx, const char *super_path,
         return -2;
     }
     ctx->has_lp_meta = 1;
+    ctx->lp_state_uncertain = 0;
     (void)rec_lp_sync_dm_linear(&ctx->lp_meta, ctx->super_path,
                                 ctx->dm_ctrl_path[0] ? ctx->dm_ctrl_path : NULL,
                                 ctx->dev_dir, ctx->mapper_dir,
                                 ctx->dm_test_hook, ctx->dm_test_ctx, NULL);
     return 0;
+}
+
+static int fb_check_lp_not_uncertain(rec_fastbootd_ctx_t *ctx,
+                                     char resp_out[FB_RESP_CAP],
+                                     const char *op_desc) {
+    if (!ctx || !ctx->lp_state_uncertain) return 1;
+    ctx->flash_blocked_count++;
+    snprintf(resp_out, FB_RESP_CAP,
+             "FAILSuper metadata uncertain after unconfirmed rollback; resync before %.32s",
+             op_desc ? op_desc : "write");
+    return 0;
+}
+
+static int fb_write_super_checked(rec_fastbootd_ctx_t *ctx,
+                                  const rec_lp_metadata_t *staged,
+                                  char *err, size_t err_cap) {
+    int wrc = rec_lp_write_super_slot_with_ops(ctx->super_path, ctx->lp_slot_idx,
+                                               staged, ctx->lp_io_ops,
+                                               err, err_cap);
+    if (rec_lp_write_rc_is_uncertain(wrc)) {
+        ctx->lp_state_uncertain = 1;
+        ctx->has_lp_meta = 0;
+        memset(&ctx->lp_meta, 0, sizeof(ctx->lp_meta));
+        ctx->flash_blocked_count++;
+    }
+    return wrc;
 }
 
 static int fb_has_double_slot_suffix(const char *name) {
@@ -323,9 +350,30 @@ static int parse_u64_strict(const char *s, uint64_t *out) {
     return 0;
 }
 
+static void fb_refresh_battery(rec_fastbootd_ctx_t *ctx) {
+    if (!ctx || !ctx->battery_refresh_cb) return;
+    int valid = 0;
+    int pct = 0;
+    if (ctx->battery_refresh_cb(&valid, &pct, ctx->battery_refresh_ctx) == 0 && valid) {
+        ctx->battery_valid = 1;
+        ctx->battery_pct = pct;
+    } else {
+        ctx->battery_valid = 0;
+        ctx->battery_pct = 0;
+    }
+}
+
 static int fb_check_battery_ok(rec_fastbootd_ctx_t *ctx, char resp_out[FB_RESP_CAP],
                                const char *action_desc) {
-    if (ctx->battery_valid && ctx->battery_pct < 15) {
+    fb_refresh_battery(ctx);
+    if (!ctx->battery_valid) {
+        ctx->flash_blocked_count++;
+        snprintf(resp_out, FB_RESP_CAP,
+                 "FAILBattery telemetry unknown; connect charger and retry %s",
+                 action_desc ? action_desc : "flash");
+        return 0;
+    }
+    if (ctx->battery_pct < 15) {
         ctx->flash_blocked_count++;
         snprintf(resp_out, FB_RESP_CAP, "FAILLow battery (<15%%), charge before %s",
                  action_desc ? action_desc : "flash");
@@ -1519,7 +1567,8 @@ int rec_fastbootd_handle_cmd(rec_fastbootd_ctx_t *ctx, const char *cmd,
         } else if (strcmp(var, "max-download-size") == 0) {
             snprintf(resp_out, FB_RESP_CAP, "OKAY0x%08zx", ctx->dl_cap);
         } else if (strcmp(var, "battery-soc-ok") == 0) {
-            int ok = (!ctx->battery_valid || ctx->battery_pct >= 15) ? 1 : 0;
+            fb_refresh_battery(ctx);
+            int ok = (ctx->battery_valid && ctx->battery_pct >= 15) ? 1 : 0;
             snprintf(resp_out, FB_RESP_CAP, "OKAY%s", ok ? "yes" : "no");
         } else if (strcmp(var, "unlocked") == 0) {
             snprintf(resp_out, FB_RESP_CAP, "OKAYyes");
@@ -1620,6 +1669,9 @@ int rec_fastbootd_handle_cmd(rec_fastbootd_ctx_t *ctx, const char *cmd,
     }
 
     if (strncmp(cmd, "flash:", 6) == 0) {
+        if (!fb_check_lp_not_uncertain(ctx, resp_out, "flash")) {
+            return -8;
+        }
         const char *part_req = cmd + 6;
         char resolved_part[96];
         const char *part = part_req;
@@ -1710,11 +1762,16 @@ int rec_fastbootd_handle_cmd(rec_fastbootd_ctx_t *ctx, const char *cmd,
         /* Tear down active dm-linear mappings BEFORE overwriting super block device */
         if (strcmp(part, "super") == 0) {
             uint32_t removed = 0U;
-            (void)rec_lp_teardown_dm_devices(ctx->has_lp_meta ? &ctx->lp_meta : NULL,
-                                             ctx->dm_ctrl_path[0] ? ctx->dm_ctrl_path : NULL,
-                                             ctx->mapper_dir,
-                                             ctx->dm_teardown_hook, ctx->dm_test_ctx,
-                                             &removed);
+            if (rec_lp_teardown_dm_devices(ctx->has_lp_meta ? &ctx->lp_meta : NULL,
+                                           ctx->dm_ctrl_path[0] ? ctx->dm_ctrl_path : NULL,
+                                           ctx->mapper_dir,
+                                           ctx->dm_teardown_hook, ctx->dm_test_ctx,
+                                           &removed) != 0) {
+                ctx->flash_blocked_count++;
+                snprintf(resp_out, FB_RESP_CAP,
+                         "FAILFailed tearing down active dm-linear mappings before flash:super");
+                return -5;
+            }
             ctx->has_lp_meta = 0;
             ctx->super_dm_teardowns++;
         }
@@ -1807,6 +1864,9 @@ int rec_fastbootd_handle_cmd(rec_fastbootd_ctx_t *ctx, const char *cmd,
     }
 
     if (strncmp(cmd, "create-logical-partition:", 25) == 0) {
+        if (!fb_check_lp_not_uncertain(ctx, resp_out, "partition create")) {
+            return -8;
+        }
         if (!ctx->has_lp_meta || !ctx->super_path[0]) {
             snprintf(resp_out, FB_RESP_CAP, "FAILSuper metadata unavailable");
             return -1;
@@ -1855,13 +1915,12 @@ int rec_fastbootd_handle_cmd(rec_fastbootd_ctx_t *ctx, const char *cmd,
         }
         int crc = rec_lp_create_partition_ex(staged, buf, sz, peers, peer_cnt, err, sizeof(err));
         free(peers);
-        if (crc != 0 ||
-            rec_lp_write_super_slot(ctx->super_path, ctx->lp_slot_idx, staged,
-                                    err, sizeof(err)) != 0) {
+        int wrc = 0;
+        if (crc != 0 || (wrc = fb_write_super_checked(ctx, staged, err, sizeof(err))) != 0) {
             if (crc == -1 || crc == -8) ctx->flash_blocked_count++;
             free(staged);
             snprintf(resp_out, FB_RESP_CAP, "FAIL%.110s", err[0] ? err : "create failed");
-            return -2;
+            return rec_lp_write_rc_is_uncertain(wrc) ? -8 : -2;
         }
         ctx->lp_meta = *staged;
         free(staged);
@@ -1874,6 +1933,9 @@ int rec_fastbootd_handle_cmd(rec_fastbootd_ctx_t *ctx, const char *cmd,
     }
 
     if (strncmp(cmd, "delete-logical-partition:", 25) == 0) {
+        if (!fb_check_lp_not_uncertain(ctx, resp_out, "partition delete")) {
+            return -8;
+        }
         if (!ctx->has_lp_meta || !ctx->super_path[0]) {
             snprintf(resp_out, FB_RESP_CAP, "FAILSuper metadata unavailable");
             return -1;
@@ -1896,13 +1958,12 @@ int rec_fastbootd_handle_cmd(rec_fastbootd_ctx_t *ctx, const char *cmd,
         *staged = ctx->lp_meta;
         char err[80] = "";
         int drc = rec_lp_delete_partition(staged, pname, err, sizeof(err));
-        if (drc != 0 ||
-            rec_lp_write_super_slot(ctx->super_path, ctx->lp_slot_idx, staged,
-                                    err, sizeof(err)) != 0) {
+        int wrc = 0;
+        if (drc != 0 || (wrc = fb_write_super_checked(ctx, staged, err, sizeof(err))) != 0) {
             if (drc == -1) ctx->flash_blocked_count++;
             free(staged);
-            snprintf(resp_out, FB_RESP_CAP, "FAIL%s", err[0] ? err : "delete failed");
-            return -2;
+            snprintf(resp_out, FB_RESP_CAP, "FAIL%.110s", err[0] ? err : "delete failed");
+            return rec_lp_write_rc_is_uncertain(wrc) ? -8 : -2;
         }
         ctx->lp_meta = *staged;
         free(staged);
@@ -1915,6 +1976,9 @@ int rec_fastbootd_handle_cmd(rec_fastbootd_ctx_t *ctx, const char *cmd,
     }
 
     if (strncmp(cmd, "resize-logical-partition:", 25) == 0) {
+        if (!fb_check_lp_not_uncertain(ctx, resp_out, "partition resize")) {
+            return -8;
+        }
         if (!ctx->has_lp_meta || !ctx->super_path[0]) {
             snprintf(resp_out, FB_RESP_CAP, "FAILSuper metadata unavailable");
             return -1;
@@ -1992,13 +2056,23 @@ int rec_fastbootd_handle_cmd(rec_fastbootd_ctx_t *ctx, const char *cmd,
         int rrc = rec_lp_resize_partition_ex(staged, target_lp, sz, peers, peer_cnt,
                                              err, sizeof(err));
         free(peers);
-        if (rrc != 0 ||
-            rec_lp_write_super_slot(ctx->super_path, ctx->lp_slot_idx, staged,
-                                    err, sizeof(err)) != 0) {
+        if (rrc != 0) {
             if (rrc == -1 || rrc == -7) ctx->flash_blocked_count++;
             free(staged);
             snprintf(resp_out, FB_RESP_CAP, "FAIL%.110s", err[0] ? err : "resize failed");
             return -2;
+        }
+        if (memcmp(staged, &ctx->lp_meta, sizeof(*staged)) == 0) {
+            /* Same aligned size no-op: keep exact metadata & dm-linear mapping untouched */
+            free(staged);
+            snprintf(resp_out, FB_RESP_CAP, "OKAY");
+            return 0;
+        }
+        int wrc = fb_write_super_checked(ctx, staged, err, sizeof(err));
+        if (wrc != 0) {
+            free(staged);
+            snprintf(resp_out, FB_RESP_CAP, "FAIL%.110s", err[0] ? err : "resize write failed");
+            return rec_lp_write_rc_is_uncertain(wrc) ? -8 : -2;
         }
         ctx->lp_meta = *staged;
         free(staged);

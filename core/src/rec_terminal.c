@@ -142,7 +142,7 @@ void rec_term_init(rec_terminal_t *term, const char *initial_cwd) {
     snprintf(term->cwd, sizeof(term->cwd), "%s",
              (initial_cwd && initial_cwd[0]) ? initial_cwd : "/");
     static const char kWelcome[] =
-        "UniOHOS Recovery Shell (/bin/sh + toybox)\n";
+        "PaeoniaOS Recovery Shell (/bin/sh + toybox)\n";
     append_output(term, kWelcome, sizeof(kWelcome) - 1U);
 }
 
@@ -398,7 +398,7 @@ void rec_term_format_prompt_line(const rec_terminal_t *term, char *out, size_t c
     memcpy(left, term->cmd_buf, cpos);
     left[cpos] = '\0';
     const char *right = term->cmd_buf + cpos;
-    snprintf(out, cap, "root@uniohos:%s# %s_%s", term->cwd, left, right);
+    snprintf(out, cap, "root@paeoniaos:%s# %s_%s", term->cwd, left, right);
 }
 
 int rec_term_execute(rec_terminal_t *term, const char *cmd_override) {
@@ -417,10 +417,11 @@ int rec_term_execute(rec_terminal_t *term, const char *cmd_override) {
     rec_term_interrupt(term);
 
     char prompt_line[560];
-    int pn = snprintf(prompt_line, sizeof(prompt_line), "\nroot@uniohos:%s# %s\n",
+    int pn = snprintf(prompt_line, sizeof(prompt_line), "\nroot@paeoniaos:%s# %s\n",
                       term->cwd, saved_cmd);
     if (pn > 0) {
-        append_output(term, prompt_line, (size_t)pn);
+        size_t len = (size_t)pn >= sizeof(prompt_line) ? sizeof(prompt_line) - 1U : (size_t)pn;
+        append_output(term, prompt_line, len);
     }
 
     if (strcmp(saved_cmd, "clear") == 0) {
