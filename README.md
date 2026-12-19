@@ -37,7 +37,7 @@
 
 ---
 
-## 3. Quick Start (30-Second 3-Mode Host Verification)
+## 3. Quick Start (3-Mode Host Verification)
 
 ```bash
 # Run hygiene check and 3-mode host verification (Normal, ASan+UBSan, TSan)
@@ -46,7 +46,7 @@ make CC=clang verify
 
 ---
 
-## 4. Upstream & Downstream Ecosystem
+## 4. Related Repositories
 
 - **Official Documentation Portal**: [Recovery Engine Guide](https://paeoniaos.github.io/docs/tools/recovery)
 - **Reference Silicon Adaptation**: [`PaeoniaOS-Devices/xiaomi-xring-o1-bsp`](https://github.com/PaeoniaOS-Devices/xiaomi-xring-o1-bsp) (`common/recovery-platform/`)
