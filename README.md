@@ -7,7 +7,7 @@
 **Chipset-Agnostic Graphical Recovery Engine for HarmonyOS & OpenHarmony Porting**
 
 > **Official Documentation**: [Recovery Engine & Boot Control Guide — PaeoniaOS Docs Portal](https://paeoniaos.github.io/docs/tools/recovery)  
-> **Early Development & Compliance**: PaeoniaOS is under active development and interfaces may change. Public repositories contain source code, recipes, and documentation only (no proprietary firmware or prebuilt commercial images); see [`LEGAL.md`](https://github.com/PaeoniaOS/.github/blob/main/LEGAL.md) for full compliance and non-affiliation terms.
+> **Project Scope & Compliance**: PaeoniaOS is **not a standalone operating system**; it is an open-source project porting HarmonyOS & OpenHarmony to non-native hardware (BSP, verification, recovery, and tooling). Currently under active development with zero proprietary firmware or prebuilt commercial images hosted; see [`LEGAL.md`](https://github.com/PaeoniaOS/.github/blob/main/LEGAL.md).
 
 ---
 
@@ -60,4 +60,4 @@ make CC=clang verify
 - Licensed under the [Apache License, Version 2.0](LICENSE). Verbatim LVGL v9.2.2 sources in `third_party/lvgl/` remain under the [MIT License](LICENSE-MIT).
 - Public wordmark SDF data in `core/include/paeonia_recovery_sdf_data.h` is reproducibly baked from SIL OFL 1.1 open-source fonts (`Noto Sans Medium (sha256:635d93d1131d791f) and Noto Sans Regular (sha256:478c558ea716033c) [SIL Open Font License 1.1]`); zero binary font files or non-OFL precomputed glyph headers are distributed.
 - **Compliance & Contributing**: Source and configuration only (zero proprietary binaries); commits require DCO 1.1 sign-off (`git commit -s`). See [`LEGAL.md`](https://github.com/PaeoniaOS/.github/blob/main/LEGAL.md) and [`CONTRIBUTING.md`](https://github.com/PaeoniaOS/.github/blob/main/CONTRIBUTING.md).
-- **Non-Affiliation**: Independent open-source community, not affiliated with any silicon or device vendor; brand names are used solely for hardware compatibility identification.
+- **Non-Affiliation**: PaeoniaOS is not a standalone operating system; it is an independent open-source project porting HarmonyOS & OpenHarmony to non-native hardware, not affiliated with any silicon or device vendor; brand names are used solely for hardware compatibility identification.
