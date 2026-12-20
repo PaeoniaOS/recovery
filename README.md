@@ -40,8 +40,9 @@
 ## 3. Quick Start (3-Mode Host Verification)
 
 ```bash
-# Run hygiene check and 3-mode host verification (Normal, ASan+UBSan, TSan)
-make CC=clang verify
+# Run 3-mode host verification (Normal, ASan+UBSan+LSan, TSan)
+make CC=clang all
+make CC=clang test-sanitizers
 ```
 
 ---
@@ -59,5 +60,5 @@ make CC=clang verify
 
 - Licensed under the [Apache License, Version 2.0](LICENSE). Verbatim LVGL v9.2.2 sources in `third_party/lvgl/` remain under the [MIT License](LICENSE-MIT).
 - Public wordmark SDF data in `core/include/paeonia_recovery_sdf_data.h` is reproducibly baked from SIL OFL 1.1 open-source fonts (`Noto Sans Medium (sha256:635d93d1131d791f) and Noto Sans Regular (sha256:478c558ea716033c) [SIL Open Font License 1.1]`); zero binary font files or non-OFL precomputed glyph headers are distributed.
-- **Compliance & Contributing**: Source and configuration only (zero proprietary binaries); commits require DCO 1.1 sign-off (`git commit -s`). See [`LEGAL.md`](https://github.com/PaeoniaOS/.github/blob/main/LEGAL.md) and [`CONTRIBUTING.md`](https://github.com/PaeoniaOS/.github/blob/main/CONTRIBUTING.md).
+- **Compliance & Contributing**: Source and configuration only (zero proprietary binaries); commits require DCO 1.1 sign-off (`git commit -s`); run `make CC=clang verify` (includes hygiene check and all 3 test modes) before opening a PR. See [`LEGAL.md`](https://github.com/PaeoniaOS/.github/blob/main/LEGAL.md) and [`CONTRIBUTING.md`](https://github.com/PaeoniaOS/.github/blob/main/CONTRIBUTING.md).
 - **Non-Affiliation**: PaeoniaOS is not a standalone operating system; it is an independent open-source project porting HarmonyOS & OpenHarmony to non-native hardware, not affiliated with any silicon or device vendor; brand names are used solely for hardware compatibility identification.

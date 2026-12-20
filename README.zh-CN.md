@@ -40,8 +40,9 @@
 ## 3. 快速上手（本地构建与三模验证）
 
 ```bash
-# 运行仓库卫生门禁与三模宿主机单测（Normal / ASan+UBSan / TSan）
-make CC=clang verify
+# 运行三模宿主机单测（Normal / ASan+UBSan+LSan / TSan）
+make CC=clang all
+make CC=clang test-sanitizers
 ```
 
 ---
@@ -59,5 +60,5 @@ make CC=clang verify
 
 - 本项目核心代码遵循 [Apache License 2.0](LICENSE)；`third_party/lvgl/` 保留上游 [MIT 许可证](LICENSE-MIT)。
 - 公开版 `core/include/paeonia_recovery_sdf_data.h` 字标 SDF 由 SIL OFL 1.1 开源字体（`Noto Sans Medium (sha256:635d93d1131d791f) and Noto Sans Regular (sha256:478c558ea716033c) [SIL Open Font License 1.1]`）可复现生成，不含任何二进制字体表或非 OFL 预计算字形头文件。
-- **开源合规与贡献**：仅接收纯文本源码与配置（不含任何闭源固件或编译二进制），提交须附带 DCO 1.1 签名（`git commit -s`），详见 [`LEGAL.zh-CN.md`](https://github.com/PaeoniaOS/.github/blob/main/LEGAL.zh-CN.md) 与 [`CONTRIBUTING.zh-CN.md`](https://github.com/PaeoniaOS/.github/blob/main/CONTRIBUTING.zh-CN.md)。
+- **开源合规与贡献**：仅接收纯文本源码与配置（不含任何闭源固件或编译二进制），提交须附带 DCO 1.1 签名（`git commit -s`），提交 PR 前可运行 `make CC=clang verify`（含卫生门禁与三模测试）自检，详见 [`LEGAL.zh-CN.md`](https://github.com/PaeoniaOS/.github/blob/main/LEGAL.zh-CN.md) 与 [`CONTRIBUTING.zh-CN.md`](https://github.com/PaeoniaOS/.github/blob/main/CONTRIBUTING.zh-CN.md)。
 - **项目定位与非官方声明**：PaeoniaOS 并非独立操作系统，而是将 HarmonyOS 与 OpenHarmony 移植到非原生硬件的独立开源项目，与各芯片及终端厂商无隶属或背书关系，文中品牌名称仅用于硬件兼容说明。
