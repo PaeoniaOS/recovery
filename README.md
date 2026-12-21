@@ -2,11 +2,11 @@
 
 # PaeoniaOS/recovery
 
-[![CI](https://github.com/PaeoniaOS/recovery/actions/workflows/ci.yml/badge.svg)](https://github.com/PaeoniaOS/recovery/actions/workflows/ci.yml) [![Latest Release](https://img.shields.io/github/v/release/PaeoniaOS/recovery?include_prereleases&label=Release)](https://github.com/PaeoniaOS/recovery/releases) [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-23644C)](LICENSE) [![Docs Portal](https://img.shields.io/badge/Docs-PaeoniaOS_Portal-D62846)](https://paeoniaos.github.io/docs/tools/recovery)
+[![CI](https://github.com/PaeoniaOS/recovery/actions/workflows/ci.yml/badge.svg)](https://github.com/PaeoniaOS/recovery/actions/workflows/ci.yml) [![Latest Release](https://img.shields.io/github/v/release/PaeoniaOS/recovery?include_prereleases&label=Release)](https://github.com/PaeoniaOS/recovery/releases) [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-23644C)](LICENSE) [![Docs Portal](https://img.shields.io/badge/Docs-PaeoniaOS_Portal-D62846)](https://paeoniaos.com/tools/recovery)
 
 **Chipset-Agnostic Graphical Recovery Engine for HarmonyOS & OpenHarmony Porting**
 
-> **Official Documentation**: [Recovery Engine & Boot Control Guide — PaeoniaOS Docs Portal](https://paeoniaos.github.io/docs/tools/recovery)  
+> **Official Documentation**: [Recovery Engine & Boot Control Guide — PaeoniaOS Docs Portal](https://paeoniaos.com/tools/recovery)  
 > **Project Scope & Compliance**: **Bringing HarmonyOS to more devices.** PaeoniaOS is **not a standalone operating system**; it is an open-source project porting HarmonyOS & OpenHarmony to non-native hardware (BSP, verification, recovery, and tooling). Currently under active development with zero proprietary firmware or prebuilt commercial images hosted; see [`LEGAL.md`](https://github.com/PaeoniaOS/.github/blob/main/LEGAL.md).
 
 ---
@@ -49,7 +49,7 @@ make CC=clang test-sanitizers
 
 ## 4. Related Repositories
 
-- **Official Documentation Portal**: [Recovery Engine Guide](https://paeoniaos.github.io/docs/tools/recovery)
+- **Official Documentation Portal**: [Recovery Engine Guide](https://paeoniaos.com/tools/recovery)
 - **Reference Silicon Adaptation**: [`PaeoniaOS-Devices/xiaomi-xring-o1-bsp`](https://github.com/PaeoniaOS-Devices/xiaomi-xring-o1-bsp) (`common/recovery-platform/`)
 - **Core Runtime & Builder**: [`PaeoniaOS/core`](https://github.com/PaeoniaOS/core), [`PaeoniaOS/builder`](https://github.com/PaeoniaOS/builder)
 - **Architecture Details & Attributions**: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md), [`CREDITS.md`](CREDITS.md), and [`NOTICE`](NOTICE)

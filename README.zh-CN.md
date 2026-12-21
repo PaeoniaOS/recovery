@@ -2,11 +2,11 @@
 
 # PaeoniaOS/recovery
 
-[![CI 状态](https://github.com/PaeoniaOS/recovery/actions/workflows/ci.yml/badge.svg)](https://github.com/PaeoniaOS/recovery/actions/workflows/ci.yml) [![最新版本](https://img.shields.io/github/v/release/PaeoniaOS/recovery?include_prereleases&label=%E7%89%88%E6%9C%AC)](https://github.com/PaeoniaOS/recovery/releases) [![开源许可证：Apache-2.0](https://img.shields.io/badge/%E8%AE%B8%E5%8F%AF%E8%AF%81-Apache--2.0-23644C)](LICENSE) [![官方文档站](https://img.shields.io/badge/%E6%96%87%E6%A1%A3-PaeoniaOS_%E4%B8%AD%E6%96%87%E9%97%A8%E6%88%B7-D62846)](https://paeoniaos.github.io/docs/zh/tools/recovery)
+[![CI 状态](https://github.com/PaeoniaOS/recovery/actions/workflows/ci.yml/badge.svg)](https://github.com/PaeoniaOS/recovery/actions/workflows/ci.yml) [![最新版本](https://img.shields.io/github/v/release/PaeoniaOS/recovery?include_prereleases&label=%E7%89%88%E6%9C%AC)](https://github.com/PaeoniaOS/recovery/releases) [![开源许可证：Apache-2.0](https://img.shields.io/badge/%E8%AE%B8%E5%8F%AF%E8%AF%81-Apache--2.0-23644C)](LICENSE) [![官方文档站](https://img.shields.io/badge/%E6%96%87%E6%A1%A3-PaeoniaOS_%E4%B8%AD%E6%96%87%E9%97%A8%E6%88%B7-D62846)](https://paeoniaos.com/zh/tools/recovery)
 
 **面向非原生硬件 HarmonyOS 与 OpenHarmony 移植的芯片无关通用恢复模式核心仓库**
 
-> **官方文档专题**：[Recovery 恢复模式与启动控制文档：PaeoniaOS 文档站](https://paeoniaos.github.io/docs/zh/tools/recovery)  
+> **官方文档专题**：[Recovery 恢复模式与启动控制文档：PaeoniaOS 文档站](https://paeoniaos.com/zh/tools/recovery)  
 > **项目定位与合规说明**：**把鸿蒙带到更多设备。** PaeoniaOS **并非独立操作系统**，而是将 HarmonyOS 与 OpenHarmony 移植到非原生硬件的开源项目（提供硬件适配层、内核校验、图形恢复与测试工具）。当前处于早期迭代阶段，公开仓库不托管闭源固件或商业预编译镜像；完整合规与非官方关联说明见 [`LEGAL.zh-CN.md`](https://github.com/PaeoniaOS/.github/blob/main/LEGAL.zh-CN.md)。
 
 ---
@@ -49,7 +49,7 @@ make CC=clang test-sanitizers
 
 ## 4. 相关仓库
 
-- **官方文档站点**：[Recovery 恢复模式专题](https://paeoniaos.github.io/docs/zh/tools/recovery)
+- **官方文档站点**：[Recovery 恢复模式专题](https://paeoniaos.com/zh/tools/recovery)
 - **参考芯片硬件适配层**：[`PaeoniaOS-Devices/xiaomi-xring-o1-bsp`](https://github.com/PaeoniaOS-Devices/xiaomi-xring-o1-bsp)（`common/recovery-platform/`）
 - **核心运行态与构建工具**：[`PaeoniaOS/core`](https://github.com/PaeoniaOS/core)、[`PaeoniaOS/builder`](https://github.com/PaeoniaOS/builder)
 - **架构文档与开源致谢**：[`docs/ARCHITECTURE.zh-CN.md`](docs/ARCHITECTURE.zh-CN.md)、[`CREDITS.zh-CN.md`](CREDITS.zh-CN.md) 与 [`NOTICE`](NOTICE)
