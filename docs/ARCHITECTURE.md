@@ -16,7 +16,7 @@
 ## 2. License Hygiene
 
 - `core/`, `scripts/`, and `tests/` are licensed under `Apache-2.0`.
-- `third_party/lvgl/` is verbatim LVGL v9.2.2 under `MIT`.
+- `third_party/lvgl/` is LVGL v9.2.2 under `MIT` with unused `lv_font_simsun_{14,16}_cjk.c` pruned (see `third_party/lvgl/README.md`).
 - `core/include/paeonia_bloom_vec_data.h` and `kPaeoniaIconSdfLz4` in `paeonia_recovery_sdf_data.h` contain pure-geometry peony brand vectors/SDFs only.
 - The public wordmark SDF atlas (`kPaeoniaWmSdfLz4`) inside `core/include/paeonia_recovery_sdf_data.h` is baked reproducibly from `Noto Sans Medium (sha256:635d93d1131d791f) and Noto Sans Regular (sha256:478c558ea716033c) [SIL Open Font License 1.1]` via `scripts/gen_wordmark_header.py` (zero binary font tables, zero non-OFL precomputed glyph SDFs).
 - Upstream `f2fs-tools 1.17.0` (`GPL-2.0-only`) is never committed into this repository and is fetched externally at image-build time via `scripts/fetch_f2fs_tools.sh`.

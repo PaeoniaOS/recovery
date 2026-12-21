@@ -38,6 +38,14 @@ RX_TOKEN = re.compile(
 )
 RX_EN_ZH_SWITCHER_LINK = re.compile(r"\[简体中文\]\([^)]+\.zh-CN\.md\)|^\s*text:\s*\x22简体中文\x22\s*$", re.M)
 RX_CJK = re.compile(r"[\u4e00-\u9fff]")
+RX_SIMSUN_FILENAME = re.compile(r"simsun", re.I)
+RX_SIMSUN_FONT_REF = re.compile(r"simsun\.woff", re.I)
+SIMSUN_DOC_ALLOWLIST = frozenset({
+    "NOTICE",
+    "CREDITS.md",
+    "CREDITS.zh-CN.md",
+    "third_party/lvgl/README.md",
+})
 RX_BAT_CHCP_65001 = re.compile(r'(?:^|[\s&|(@\\])"?chcp(?:\.com)?"?\s+65001\b', re.I | re.M)
 RX_BAT_SET_P = re.compile(r"(?:^|[\s&|(@])set\s*/p\b", re.I)
 RX_BAT_CARET = re.compile(r"\^[()&|<>%]")
@@ -333,6 +341,9 @@ def main() -> int:
         if not p.is_file():
             continue
         ext = p.suffix.lower()
+        if RX_SIMSUN_FILENAME.search(p.name):
+            issues.append(f"forbidden_commercial_font_file:{rel}")
+            continue
         if ext in FORBIDDEN_EXTS or ".so." in p.name.lower():
             issues.append(f"forbidden_ext:{rel}")
             continue
@@ -353,6 +364,8 @@ def main() -> int:
             continue
         is_self_gate = rel in ("scripts/check_hygiene.py", "scripts/check_repo_hygiene.py")
         if not is_self_gate:
+            if rel not in SIMSUN_DOC_ALLOWLIST and RX_SIMSUN_FONT_REF.search(txt):
+                issues.append(f"forbidden_commercial_font_ref:{rel}")
             if RX_HOST_HOME.search(txt) or RX_MACOS_HOME.search(txt):
                 issues.append(f"host_home:{rel}")
             if RX_PRIV_KEY.search(txt) or RX_TOKEN.search(txt):

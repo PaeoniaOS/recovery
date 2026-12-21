@@ -16,7 +16,7 @@
 ## 2. 许可证隔离边界
 
 - `core/`、`scripts/` 与 `tests/` 采用 `Apache-2.0`。
-- `third_party/lvgl/` 保留上游 LVGL v9.2.2 原样代码与 `MIT` 许可证。
+- `third_party/lvgl/` 保留上游 LVGL v9.2.2（`MIT`），已裁剪未启用的 `lv_font_simsun_{14,16}_cjk.c`（详见 `third_party/lvgl/README.md`）。
 - `core/include/paeonia_bloom_vec_data.h` 与 `kPaeoniaIconSdfLz4` 仅包含纯几何牡丹矢量与 SDF 数据。
 - 公开版 `core/include/paeonia_recovery_sdf_data.h` 中的字标 SDF 图集由 `Noto Sans Medium (sha256:635d93d1131d791f) and Noto Sans Regular (sha256:478c558ea716033c) [SIL Open Font License 1.1]` 通过 `scripts/gen_wordmark_header.py` 确定性重烘焙，不含任何二进制字体表或非 OFL 预计算字形数据。
 - 上游 `f2fs-tools 1.17.0`（`GPL-2.0-only`）不入本仓，在本地构建镜像时通过 `scripts/fetch_f2fs_tools.sh` 独立拉取并编译为独立静态可执行文件。
