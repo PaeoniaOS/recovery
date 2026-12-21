@@ -18,7 +18,7 @@
 | 目录 | 许可证 | 核心职责 |
 | :--- | :--- | :--- |
 | [`core/`](core/) | `Apache-2.0` | 跨芯片 LVGL v9.2 恢复界面、120fps 多核 R-B1 方案 C 牡丹绽放与 SDF 入场动效引擎（`paeonia_vec_raster.c`）、多协议启动控制（标准 `BCB` / `BCAB` 与可扩展平台一次性控制 `DJBC`）、离线脱敏日志包导出（`rec_log_export`）、`HDC Sideload`、流式 Sparse/ZIP64 用户态 `Fastbootd`、多 extent `liblp` 逻辑分区解析、全分区挂载与备份还原、文件管理、触屏终端、按需 Wi-Fi 状态机、ARMv8 CRC32/SHA-256 密码原语与 6 位 PBKDF2 密码锁。 |
-| [`third_party/lvgl/`](third_party/lvgl/) | `MIT` | 上游 LVGL v9.2.2 纯 C 子集，支持零联网依赖离线编译与宿主机单测。 |
+| [`third_party/lvgl/`](third_party/lvgl/) | `MIT` | 上游 LVGL v9.2.2 纯 C 子集（已裁剪未启用的 `lv_font_simsun_{14,16}_cjk.c`），支持零联网依赖离线编译与宿主机单测。 |
 | [`scripts/`](scripts/) | `Apache-2.0` | 多核宿主机测试驱动（`run_host_tests.py`）、本地字标 SDF 重烘焙脚本（`gen_wordmark_header.py`）、上游 `f2fs-tools` 拉取脚本（`fetch_f2fs_tools.sh`）与卫生门禁（`check_hygiene.py`）。 |
 | [`tests/`](tests/) | `Apache-2.0` | 三套独立宿主机单测（`test_recovery_core.c`、`test_rec_log_export.c` 与 `test_charger_mode.c`），在 `-D_FORTIFY_SOURCE=3` 下以 Normal、ASan+UBSan+LSan 与 TSan 三模校验全部 20 个核心源文件。 |
 
@@ -58,7 +58,7 @@ make CC=clang test-sanitizers
 
 ## 5. 开源许可证与合规
 
-- 本项目核心代码遵循 [Apache License 2.0](LICENSE)；`third_party/lvgl/` 保留上游 [MIT 许可证](LICENSE-MIT)。
+- 本项目核心代码遵循 [Apache License 2.0](LICENSE)；`third_party/lvgl/` 保留上游 [MIT 许可证](LICENSE-MIT)（已裁剪商业字体衍生文件详见 `third_party/lvgl/README.md`）。
 - 公开版 `core/include/paeonia_recovery_sdf_data.h` 字标 SDF 由 SIL OFL 1.1 开源字体（`Noto Sans Medium (sha256:635d93d1131d791f) and Noto Sans Regular (sha256:478c558ea716033c) [SIL Open Font License 1.1]`）可复现生成，不含任何二进制字体表或非 OFL 预计算字形头文件。
 - **开源合规与贡献**：仅接收纯文本源码与配置（不含任何闭源固件或编译二进制），提交须附带 DCO 1.1 签名（`git commit -s`），提交 PR 前可运行 `make CC=clang verify`（含卫生门禁与三模测试）自检，详见 [`LEGAL.zh-CN.md`](https://github.com/PaeoniaOS/.github/blob/main/LEGAL.zh-CN.md) 与 [`CONTRIBUTING.zh-CN.md`](https://github.com/PaeoniaOS/.github/blob/main/CONTRIBUTING.zh-CN.md)。
 - **项目定位与非官方声明**：PaeoniaOS 并非独立操作系统，而是将 HarmonyOS 与 OpenHarmony 移植到非原生硬件的独立开源项目，与各芯片及终端厂商无隶属或背书关系，文中品牌名称仅用于硬件兼容说明。
