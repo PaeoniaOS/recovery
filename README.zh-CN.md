@@ -36,16 +36,25 @@
 | [`scripts/`](scripts/) | `Apache-2.0` | 宿主机测试驱动、字标 SDF 生成器、外部 `f2fs-tools` 拉取与卫生检查脚本。 |
 | [`tests/`](tests/) | `Apache-2.0` | 覆盖 20 个核心模块的宿主机测试集，支持 Normal、ASan/UBSan/LSan 与 TSan 三种模式。 |
 
+## 快速验证
+
+完整三模校验（`normal`、`asan_ubsan`、`tsan`）需安装 `clang`；默认 `make test` 亦兼容 `gcc`。
+
+```bash
+make CC=clang verify
+```
+
 <details>
 <summary>核心模块说明与可选辅助脚本</summary>
 
 - **界面与开场动效**：基于 LVGL v9.2 的高刷界面，包含关机充电状态机（`rec_charger`）、深浅主题切换、中英文界面与多线程 R-B1 方案 C 牡丹绽放渲染器（`paeonia_vec_raster.c`）。
 - **协议与存储**：支持 `BCB` / `BCAB` / `DJBC` 启动控制、`rec_log_export`、`HDC Sideload`、流式 Sparse/ZIP64 `Fastbootd`、`liblp`、备份还原、文件管理、终端与 Wi-Fi 状态机。
 - **安全与自检**：内置 CRC32/SHA-256 与 6 位 PBKDF2 密码锁；`test_recovery_core.c`、`test_rec_log_export.c`、`test_charger_mode.c` 均在 `-D_FORTIFY_SOURCE=3` 下验证。
-- **可选字标重建**：使用本地 SIL OFL 1.1 字体重新生成 `core/include/paeonia_recovery_sdf_data.h`（默认由 `Noto Sans Medium (sha256:635d93d1131d791f) and Noto Sans Regular (sha256:478c558ea716033c) [SIL Open Font License 1.1]` 生成）：
+- **可选字标重建**：**仅在**重新生成 `core/include/paeonia_recovery_sdf_data.h` 时才需要 `numpy` 与 `fonttools`（默认已由 `Noto Sans Medium (sha256:635d93d1131d791f) and Noto Sans Regular (sha256:478c558ea716033c) [SIL Open Font License 1.1]` 生成）：
 
 ```bash
-python3 -B scripts/gen_wordmark_header.py --font /path/to/NotoSans-Medium.ttf --font-sub /path/to/NotoSans-Regular.ttf --out core/include/paeonia_recovery_sdf_data.h
+# 请将 FONT_PATH 与 FONT_SUB_PATH 指向本机 NotoSans-Medium.ttf / NotoSans-Regular.ttf
+python3 -B scripts/gen_wordmark_header.py --font "$FONT_PATH" --font-sub "$FONT_SUB_PATH" --out core/include/paeonia_recovery_sdf_data.h
 ```
 
 - **可选 `f2fs-tools`**：打包镜像时可在仓库外按需拉取 `GPL-2.0-only` 的 `f2fs-tools 1.17.0`：
@@ -56,11 +65,14 @@ bash scripts/fetch_f2fs_tools.sh
 
 </details>
 
-## 快速验证
+## 参考资料与致谢
 
-```bash
-make CC=clang verify
-```
+- [OpenHarmony](https://www.openharmony.cn/)（`Apache-2.0`）与 [`developtools_hdc`](https://gitcode.com/openharmony/developtools_hdc)（`Apache-2.0`）。
+- [LVGL](https://github.com/lvgl/lvgl)（`MIT`）：精简版 v9.2.2 C 图形 UI 核心。
+- [`f2fs-tools`](https://git.kernel.org/pub/scm/linux/kernel/git/jaegeuk/f2fs-tools.git)（`GPL-2.0-only` / `LGPL-2.1`）：打包镜像时按需外部拉取。
+- [Android `fastbootd`](https://source.android.com/docs/core/architecture/bootloader/fastbootd) 与 [动态分区（`liblp`）](https://source.android.com/docs/core/ota/dynamic_partitions/implement)（`Apache-2.0`）。
+- [Google Noto Sans](https://github.com/notofonts/latin-greek-cyrillic)（`SIL OFL 1.1`）：字标 SDF 字体来源。
+- [LLVM / Clang](https://llvm.org/)（`Apache-2.0 WITH LLVM-exception`）与 [SPDX License List](https://spdx.org/licenses/)。
 
 ## 相关仓库
 

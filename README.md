@@ -36,16 +36,25 @@ Board-specific display, touch, haptics, USB gadget, and Stage-1 routing live in 
 | [`scripts/`](scripts/) | `Apache-2.0` | Host test runner, wordmark SDF generator, external `f2fs-tools` fetcher, and hygiene check. |
 | [`tests/`](tests/) | `Apache-2.0` | Host test suites covering 20 core modules across Normal, ASan/UBSan/LSan, and TSan builds. |
 
+## Quick Start
+
+Requires `clang` for the full three-mode sanitizer suite (`normal`, `asan_ubsan`, `tsan`). Default `make test` also builds cleanly with `gcc`.
+
+```bash
+make CC=clang verify
+```
+
 <details>
 <summary>Core modules and optional helper scripts</summary>
 
 - **UI and intro animation**: LVGL v9.2 interface, off-mode charger state machine (`rec_charger`), light/dark theme toggle, bilingual text, and the multi-threaded R-B1 Option C peony bloom and SDF intro renderer (`paeonia_vec_raster.c`).
 - **Protocols and storage**: `BCB` / `BCAB` / `DJBC` boot control, `rec_log_export`, `HDC Sideload`, streaming Sparse/ZIP64 `Fastbootd`, `liblp`, backup/restore, file manager, terminal, and Wi-Fi state machine.
 - **Security and verification**: CRC32/SHA-256, 6-digit PBKDF2 PIN lock, and host suites (`test_recovery_core.c`, `test_rec_log_export.c`, `test_charger_mode.c`) compiled with `-D_FORTIFY_SOURCE=3`.
-- **Optional font regeneration**: Rebuild `core/include/paeonia_recovery_sdf_data.h` locally from SIL OFL 1.1 fonts (default baked from `Noto Sans Medium (sha256:635d93d1131d791f) and Noto Sans Regular (sha256:478c558ea716033c) [SIL Open Font License 1.1]`):
+- **Optional font regeneration**: `numpy` and `fonttools` are required **only** when regenerating `core/include/paeonia_recovery_sdf_data.h` from SIL OFL 1.1 fonts (default baked from `Noto Sans Medium (sha256:635d93d1131d791f) and Noto Sans Regular (sha256:478c558ea716033c) [SIL Open Font License 1.1]`):
 
 ```bash
-python3 -B scripts/gen_wordmark_header.py --font /path/to/NotoSans-Medium.ttf --font-sub /path/to/NotoSans-Regular.ttf --out core/include/paeonia_recovery_sdf_data.h
+# Set FONT_PATH and FONT_SUB_PATH to your local NotoSans-Medium.ttf / NotoSans-Regular.ttf
+python3 -B scripts/gen_wordmark_header.py --font "$FONT_PATH" --font-sub "$FONT_SUB_PATH" --out core/include/paeonia_recovery_sdf_data.h
 ```
 
 - **Optional `f2fs-tools`**: Fetch `GPL-2.0-only` `f2fs-tools 1.17.0` outside Git when packing recovery images:
@@ -56,11 +65,14 @@ bash scripts/fetch_f2fs_tools.sh
 
 </details>
 
-## Quick Start
+## References & Credits
 
-```bash
-make CC=clang verify
-```
+- [OpenHarmony](https://www.openharmony.cn/) (`Apache-2.0`) and [`developtools_hdc`](https://gitcode.com/openharmony/developtools_hdc) (`Apache-2.0`).
+- [LVGL](https://github.com/lvgl/lvgl) (`MIT`) — trimmed v9.2.2 C graphical UI core.
+- [`f2fs-tools`](https://git.kernel.org/pub/scm/linux/kernel/git/jaegeuk/f2fs-tools.git) (`GPL-2.0-only` / `LGPL-2.1`) — fetched externally at image-pack time.
+- [Android `fastbootd`](https://source.android.com/docs/core/architecture/bootloader/fastbootd) and [Dynamic Partitions (`liblp`)](https://source.android.com/docs/core/ota/dynamic_partitions/implement) (`Apache-2.0`).
+- [Google Noto Sans](https://github.com/notofonts/latin-greek-cyrillic) (`SIL OFL 1.1`) — wordmark SDF font source.
+- [LLVM / Clang](https://llvm.org/) (`Apache-2.0 WITH LLVM-exception`) and [SPDX License List](https://spdx.org/licenses/).
 
 ## Related
 

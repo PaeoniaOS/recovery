@@ -84,7 +84,7 @@ static void append_output(rec_terminal_t *term, const char *txt, size_t len) {
         off += chunk;
 
         if (clen == 0U) continue;
-        if (clen >= REC_TERM_OUT_CAP - 1U) {
+        if (REC_TERM_OUT_CAP - 1U <= sizeof(clean) && clen >= REC_TERM_OUT_CAP - 1U) {
             const char *tail = clean + (clen - (REC_TERM_OUT_CAP - 2U));
             size_t keep = REC_TERM_OUT_CAP - 2U;
             memcpy(term->out_buf, tail, keep);
