@@ -85,6 +85,10 @@ def run_mode(
         "-U_FORTIFY_SOURCE", "-D_FORTIFY_SOURCE=3",
     ]
     own_warn = ["-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter"]
+    cc_ver = subprocess.run([cc, "--version"], capture_output=True, text=True).stdout.lower()
+    if "clang" not in cc_ver:
+        # GCC treats FORTIFY warn_unused_result and bounded snprintf truncation as -Werror.
+        own_warn.extend(["-Wno-unused-result", "-Wno-format-truncation"])
 
     san_own: list[str] = []
     san_lv: list[str] = []

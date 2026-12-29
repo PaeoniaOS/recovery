@@ -29,7 +29,9 @@ int paeonia_vec_decode_stream(const uint8_t *comp, uint32_t comp_len,
                               uint16_t *out_sub_counts, uint32_t total_subs,
                               int16_t *out_xs_q4, int16_t *out_ys_q4, uint32_t total_pts) {
     if (!comp || !out_sub_counts || !out_xs_q4 || !out_ys_q4) return -1;
+#if SIZE_MAX / 2U < UINT32_MAX
     if ((size_t)total_subs > (SIZE_MAX / 2U)) return -1;
+#endif
     const size_t subs_bytes = (size_t)total_subs * 2U;
     if ((size_t)total_pts > ((SIZE_MAX - subs_bytes) / 4U)) return -1;
     const size_t raw_bytes = subs_bytes + (size_t)total_pts * 4U;
