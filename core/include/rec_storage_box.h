@@ -1,11 +1,11 @@
 /* SPDX-License-Identifier: Apache-2.0
  * rec_storage_box.h - UFS-Aligned Zero-Compress F2FS Maintenance, 11-Partition Default-All Backup/Restore,
- * Whitelisted `.img` + `.zip` (`META-INF/update-binary` & `uniohos-module/install.sh`)
+ * Whitelisted `.img` + `.zip` (`META-INF/update-binary` & `paeoniaos-module/install.sh`)
  * Installer with Optional Verification, 17-Partition `RO/RW` Mount Manager,
  * 3-State SELinux Mode, Diagnostics Exporter & Pstore Log Tail Reader.
  */
-#ifndef UNIOHOS_REC_STORAGE_BOX_H
-#define UNIOHOS_REC_STORAGE_BOX_H
+#ifndef PAEONIAOS_REC_STORAGE_BOX_H
+#define PAEONIAOS_REC_STORAGE_BOX_H
 
 #include "rec_pin_auth.h"
 
@@ -166,8 +166,68 @@ rec_selinux_mode_t rec_storage_get_selinux_mode(const char *dijun_vendor_dir);
 int rec_storage_set_selinux_phase(const char *dijun_vendor_dir, int phase);
 int rec_storage_get_selinux_phase(const char *dijun_vendor_dir);
 
-/* 11-Partition Multi-Select Backup, Set Discovery & Selective Restore */
+/* Backup index verification & fail-closed restore error codes */
+#define REC_BK_OK                      0
+#define REC_BK_ERR_INVALID_ARG        (-1)
+#define REC_BK_ERR_NO_MANIFEST        (-2)
+#define REC_BK_ERR_BAD_MANIFEST       (-3)
+#define REC_BK_ERR_NO_SHA256SUMS      (-4)
+#define REC_BK_ERR_BAD_SHA256SUMS     (-5)
+#define REC_BK_ERR_MISSING_OR_SYMLINK (-6)
+#define REC_BK_ERR_HASH_MISMATCH      (-7)
+#define REC_BK_ERR_BYTES_MISMATCH     (-8)
+#define REC_BK_ERR_COMPANION_INVALID  (-9)
+#define REC_BK_ERR_READONLY_FORBIDDEN (-16)
+
+typedef struct {
+    int linked;
+    int persist_readonly;
+    char schema[48];
+    char container_magic[16];
+    uint32_t container_version;
+    char archive_file[160];
+    uint64_t archive_bytes;
+    char archive_sha256[65];
+    char recovery_format[64];
+    uint32_t recovery_part_count;
+    uint32_t recovery_part_mask;
+    uint64_t recovery_total_bytes;
+    int recovery_sha256sums_present;
+} rec_backup_companion_info_t;
+
+typedef struct {
+    char format[64];
+    uint32_t part_count;
+    uint32_t part_mask;
+    uint32_t restore_safe_mask; /* persist (bit 7) is ALWAYS 0 (read-only) */
+    uint64_t total_bytes;
+    uint32_t sha256_entry_count;
+    uint64_t part_sizes[REC_BK_PART_COUNT];
+    char part_sha256[REC_BK_PART_COUNT][65];
+    int verified_flag;
+    int has_manifest;
+    int has_sha256sums;
+    int checksums_matched;
+    int has_companion_manifest;
+    int companion_verified;
+    rec_backup_companion_info_t companion;
+} rec_backup_verify_info_t;
+
+/* 11-Partition Multi-Select Backup, Index Consistency Verify, Set Discovery & Selective Restore */
 const char *rec_storage_backup_part_name(uint32_t idx);
+int rec_storage_backup_part_is_restore_safe(uint32_t idx);
+int rec_storage_backup_part_name_is_restore_safe(const char *part_name);
+int rec_storage_parse_backup_manifest_txt(const char *txt,
+                                          rec_backup_verify_info_t *out_info,
+                                          char *err_buf, size_t err_cap);
+int rec_storage_verify_companion_manifest(const char *companion_dir,
+                                          const char *recovery_dir,
+                                          rec_backup_companion_info_t *out_info,
+                                          char *err_buf, size_t err_cap);
+int rec_storage_verify_backup_dir(const char *backup_dir,
+                                  int require_manifest,
+                                  rec_backup_verify_info_t *out_info,
+                                  char *err_buf, size_t err_cap);
 int rec_storage_verify_real_rw_mount(const char *dir_path,
                                      const char *proc_mounts_path,
                                      char *out_fstype, size_t fstype_cap,
@@ -289,7 +349,7 @@ int rec_storage_flash_image_file(const char *img_path,
                                  uint64_t *out_written_bytes,
                                  char *err_buf, size_t err_cap);
 
-/* Install `.zip` / `.sota` package (supports DSOT v2.1, `uniohos-module/install.sh`
+/* Install `.zip` / `.sota` package (supports DSOT v2.1, `paeoniaos-module/install.sh`
  * PaeoniaOS extension modules, and standard `META-INF/.../update-binary`) */
 int rec_storage_install_zip_package(const char *pkg_path,
                                     const char *pub_der_path,

@@ -17,8 +17,8 @@
  *   5. Ultra-low-power sleep polling (`>= 2s` sysfs cadence while blanked) with
  *      instant key wakeup and zero fastbootd / HDC / wipe / data-mount exposure.
  */
-#ifndef UNIOHOS_REC_CHARGER_H
-#define UNIOHOS_REC_CHARGER_H
+#ifndef PAEONIAOS_REC_CHARGER_H
+#define PAEONIAOS_REC_CHARGER_H
 
 #include "rec_i18n.h"
 

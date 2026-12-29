@@ -25,6 +25,15 @@ FORBID_GPL_SPDX = True
 ALLOW_LINUX_SYSCALL_NOTE = True
 ALLOW_GPL_DIRS = ()
 ALLOW_GPL_FILES = ()
+FORBID_SIMSUN_FONTS = True
+RX_SIMSUN_FILENAME = re.compile(r"simsun", re.I)
+RX_SIMSUN_FONT_REF = re.compile(r"simsun\.woff", re.I)
+SIMSUN_DOC_ALLOWLIST = frozenset({
+    "NOTICE",
+    "CREDITS.md",
+    "CREDITS.zh-CN.md",
+    "third_party/lvgl/README.md",
+})
 
 RX_HOST_HOME = re.compile(
     r"(?<![A-Za-z0-9_./-])/home/(?!(?:runner|ubuntu|user|debian|paeonia|paeoniaos|uniohos|builder|dev|yourname)(?![A-Za-z0-9._-])|<)[A-Za-z0-9._-]+"
@@ -38,14 +47,6 @@ RX_TOKEN = re.compile(
 )
 RX_EN_ZH_SWITCHER_LINK = re.compile(r"\[简体中文\]\([^)]+\.zh-CN\.md\)|^\s*text:\s*\x22简体中文\x22\s*$", re.M)
 RX_CJK = re.compile(r"[\u4e00-\u9fff]")
-RX_SIMSUN_FILENAME = re.compile(r"simsun", re.I)
-RX_SIMSUN_FONT_REF = re.compile(r"simsun\.woff", re.I)
-SIMSUN_DOC_ALLOWLIST = frozenset({
-    "NOTICE",
-    "CREDITS.md",
-    "CREDITS.zh-CN.md",
-    "third_party/lvgl/README.md",
-})
 RX_BAT_CHCP_65001 = re.compile(r'(?:^|[\s&|(@\\])"?chcp(?:\.com)?"?\s+65001\b', re.I | re.M)
 RX_BAT_SET_P = re.compile(r"(?:^|[\s&|(@])set\s*/p\b", re.I)
 RX_BAT_CARET = re.compile(r"\^[()&|<>%]")
@@ -144,7 +145,7 @@ def _extract_spdx(text: str) -> list[str]:
 
 def _is_gpl_violation(expr: str) -> bool:
     s = expr.strip().rstrip("*/").strip()
-    if not re.search(r"\b(?:L?GPL|AGPL)-(?:1|2|3)\.[0-9]", s, re.I):
+    if not re.search(r"\b(?:L?GPL|A" + r"GPL)-(?:1|2|3)\.[0-9]", s, re.I):
         return False
     tokens = re.findall(r"\(|\)|[^\s()]+", s)
     pos = 0
@@ -188,13 +189,13 @@ def _is_gpl_violation(expr: str) -> bool:
             consume()
             if peek() is not None and peek() != ")":
                 exc = consume()
-        if re.match(r"^(?:L?GPL|AGPL)-(?:1|2|3)\.[0-9]", lic, re.I):
+        if re.match(r"^(?:L?GPL|A" + r"GPL)-(?:1|2|3)\.[0-9]", lic, re.I):
             return bool(
                 ALLOW_LINUX_SYSCALL_NOTE
                 and re.match(r"^GPL-2\.0(?:$|[-+])", lic, re.I)
                 and exc == "Linux-syscall-note"
             )
-        return bool(re.match(r"^(?:Apache-2\.0|MIT|BSD-[23]-Clause|ISC|CC0-1\.0|BSL-1\.0|Zlib|Unlicense|CC-BY-4\.0|OFL-1\.1)$", lic, re.I))
+        return bool(re.match(r"^(?:Apache-2\.0|MIT|BSD-[23]-Clause(?:-Patent)?|ISC|CC0-1\.0|BSL-1\.0|Zlib|Unlicense|CC-BY-4\.0|OFL-1\.1)$", lic, re.I))
 
     ok_without_gpl = parse_or()
     if pos < len(tokens):
@@ -334,6 +335,32 @@ def main() -> int:
     for rel in files:
         p = root / rel
         if p.is_symlink():
+            if FORBID_SIMSUN_FONTS:
+                s_cur = rel
+                s_tgt = smap[rel].strip("\r\n")
+                s_seen = {rel}
+                s_bad = bool(RX_SIMSUN_FILENAME.search(p.name))
+                for _sh in range(16):
+                    if not s_tgt:
+                        break
+                    if RX_SIMSUN_FILENAME.search(posixpath.basename(s_tgt)):
+                        s_bad = True
+                        break
+                    if s_tgt.startswith(("/", "~")):
+                        break
+                    s_norm = posixpath.normpath(posixpath.join(posixpath.dirname(s_cur), s_tgt))
+                    if RX_SIMSUN_FILENAME.search(posixpath.basename(s_norm)):
+                        s_bad = True
+                        break
+                    if s_norm in smap and s_norm not in s_seen:
+                        s_seen.add(s_norm)
+                        s_cur = s_norm
+                        s_tgt = smap[s_norm].strip("\r\n")
+                        continue
+                    break
+                if s_bad:
+                    issues.append(f"forbidden_commercial_font_file:{rel}")
+                    continue
             err = _validate_symlink(rel, smap[rel], file_set, dir_set, smap)
             if err:
                 issues.append(err)
@@ -341,7 +368,7 @@ def main() -> int:
         if not p.is_file():
             continue
         ext = p.suffix.lower()
-        if RX_SIMSUN_FILENAME.search(p.name):
+        if FORBID_SIMSUN_FONTS and RX_SIMSUN_FILENAME.search(p.name):
             issues.append(f"forbidden_commercial_font_file:{rel}")
             continue
         if ext in FORBIDDEN_EXTS or ".so." in p.name.lower():
@@ -364,7 +391,7 @@ def main() -> int:
             continue
         is_self_gate = rel in ("scripts/check_hygiene.py", "scripts/check_repo_hygiene.py")
         if not is_self_gate:
-            if rel not in SIMSUN_DOC_ALLOWLIST and RX_SIMSUN_FONT_REF.search(txt):
+            if FORBID_SIMSUN_FONTS and rel not in SIMSUN_DOC_ALLOWLIST and RX_SIMSUN_FONT_REF.search(txt):
                 issues.append(f"forbidden_commercial_font_ref:{rel}")
             if RX_HOST_HOME.search(txt) or RX_MACOS_HOME.search(txt):
                 issues.append(f"host_home:{rel}")

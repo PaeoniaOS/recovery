@@ -9,8 +9,8 @@
  *
  * Public export wordmark SDF baked reproducibly from Noto Sans (SIL Open Font License 1.1).
  */
-#ifndef UNIOHOS_REC_INTRO_ANIM_H
-#define UNIOHOS_REC_INTRO_ANIM_H
+#ifndef PAEONIAOS_REC_INTRO_ANIM_H
+#define PAEONIAOS_REC_INTRO_ANIM_H
 
 #include <stdint.h>
 

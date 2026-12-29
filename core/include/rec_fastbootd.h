@@ -12,8 +12,8 @@
  *   - Supports legal dual-slot `*_a` & `*_b` targets; blocks physical GPT,
  *     L2 bootchain, bootloader relock, unverified `boot_logo`, and calibration!
  */
-#ifndef UNIOHOS_REC_FASTBOOTD_H
-#define UNIOHOS_REC_FASTBOOTD_H
+#ifndef PAEONIAOS_REC_FASTBOOTD_H
+#define PAEONIAOS_REC_FASTBOOTD_H
 
 #include "rec_liblp.h"
 

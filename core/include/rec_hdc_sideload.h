@@ -3,8 +3,8 @@
  * Streaming Update Receiver (`hdc sideload <pkg>` / `hdc update <pkg>` /
  * `hdc file send`) with Optional Integrity Verification & Live Log Buffer.
  */
-#ifndef UNIOHOS_REC_HDC_SIDELOAD_H
-#define UNIOHOS_REC_HDC_SIDELOAD_H
+#ifndef PAEONIAOS_REC_HDC_SIDELOAD_H
+#define PAEONIAOS_REC_HDC_SIDELOAD_H
 
 #include <stddef.h>
 #include <stdint.h>

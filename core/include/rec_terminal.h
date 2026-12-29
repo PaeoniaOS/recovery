@@ -3,8 +3,8 @@
  * via non-blocking PTY/pipe with persistent `cwd`, cursor editing, command history
  * `Up/Down`, `TAB` path/command completion, `CTRL+C`/`CTRL+L`/`CTRL+U`, and `ESC`).
  */
-#ifndef UNIOHOS_REC_TERMINAL_H
-#define UNIOHOS_REC_TERMINAL_H
+#ifndef PAEONIAOS_REC_TERMINAL_H
+#define PAEONIAOS_REC_TERMINAL_H
 
 #include <stddef.h>
 #include <stdint.h>

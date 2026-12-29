@@ -995,11 +995,94 @@ static const char *const kBackupPartsAll[REC_BK_PART_COUNT] = {
     "recovery_b", "misc", "persist", "modem_b", "super", "userdata"
 };
 
-/* `persist` is read-only backed up; never overwritten during bulk restore */
+/* `persist` (bit 7) and all L2/GPT/TEE/calibration partitions are read-only;
+ * they may be backed up and verified, NEVER overwritten during restore.
+ * Strictly mirrors `ota_is_partition_blacklisted()` traversal, suffix, and case rules. */
 static int is_restore_safe_backup_part(const char *part) {
-    if (!part) return 0;
-    if (strcmp(part, "persist") == 0) return 0;
+    if (!part || !part[0]) return 0;
+    size_t len = strlen(part);
+    if (len >= OTA_MAX_NAME_LEN) return 0;
+    if (strchr(part, '/') != NULL || strchr(part, '\\') != NULL ||
+        strstr(part, "..") != NULL) {
+        return 0;
+    }
+
+    char low[OTA_MAX_NAME_LEN];
+    for (size_t i = 0U; i < len; ++i) {
+        unsigned char uc = (unsigned char)part[i];
+        if (uc < 0x21U || uc > 0x7EU) return 0;
+        low[i] = (char)tolower(uc);
+    }
+    low[len] = '\0';
+
+    /* Reject double-slot suffixes (_a_b, _b_a, _a_a, _b_b) */
+    if (len >= 4U && low[len - 4U] == '_' &&
+        (low[len - 3U] == 'a' || low[len - 3U] == 'b') &&
+        low[len - 2U] == '_' &&
+        (low[len - 1U] == 'a' || low[len - 1U] == 'b')) {
+        return 0;
+    }
+
+    if (strstr(low, "gpt") != NULL ||
+        strstr(low, "boot_logo") != NULL ||
+        strstr(low, "modem_secure") != NULL ||
+        strncmp(low, "xloader", 7U) == 0 ||
+        strncmp(low, "xctrl_", 6U) == 0 ||
+        strncmp(low, "sd", 2U) == 0 ||
+        strncmp(low, "mmcblk", 6U) == 0 ||
+        strncmp(low, "bootlu", 6U) == 0 ||
+        strncmp(low, "nvme", 4U) == 0) {
+        return 0;
+    }
+
+    char base[OTA_MAX_NAME_LEN];
+    memcpy(base, low, len + 1U);
+    size_t blen = len;
+    for (;;) {
+        if (blen >= 7U && strcmp(base + blen - 7U, "_backup") == 0) {
+            blen -= 7U;
+            base[blen] = '\0';
+        } else if (blen >= 4U && strcmp(base + blen - 4U, "_bak") == 0) {
+            blen -= 4U;
+            base[blen] = '\0';
+        } else if (blen >= 2U && base[blen - 2U] == '_' &&
+                   (base[blen - 1U] == 'a' || base[blen - 1U] == 'b')) {
+            blen -= 2U;
+            base[blen] = '\0';
+        } else {
+            break;
+        }
+    }
+    if (blen == 0U) return 0;
+
+    static const char *const kCoreReadonly[] = {
+        DSOT_CORE_READONLY_BLACKLIST_INIT,
+        "persistbak", "pgpt", "sgpt", "ptable", "mbr", "ebr", "rpmb", "efuse",
+        "teeos", "bl32", "mitee", "xring_tee", "mitee_log", "uefisecapp",
+        "xsp", "abl", "xbl", "xbl_config", "tz", "hyp",
+        "preloader", "lk", "lk2", "rom_ext", "auth_cert", "seccfg", "secdata", "otp",
+        "nvdata", "nvcfg", "nvram", "nvmem",
+        "conn_calidata", "certification", "secure_storage",
+        "modemnvm_factory", "modemnvm_backup", "modemnvm_img",
+        "keystore", "metadata", "proinfo", "protect_f", "protect_s", "protect1", "protect2",
+        "oeminfo", "efs", "fsg", "fsc", "modemst1", "modemst2"
+    };
+    for (size_t i = 0U; i < sizeof(kCoreReadonly) / sizeof(kCoreReadonly[0]); ++i) {
+        if (strcmp(base, kCoreReadonly[i]) == 0 || strcmp(low, kCoreReadonly[i]) == 0) {
+            return 0;
+        }
+    }
     return 1;
+}
+
+int rec_storage_backup_part_is_restore_safe(uint32_t idx) {
+    if (idx >= REC_BK_PART_COUNT) return 0;
+    if (idx == 7U) return 0; /* REC_BK_BIT_PERSIST hardcoded read-only */
+    return is_restore_safe_backup_part(kBackupPartsAll[idx]);
+}
+
+int rec_storage_backup_part_name_is_restore_safe(const char *part_name) {
+    return is_restore_safe_backup_part(part_name);
 }
 
 static const char *const kFlashTargetsB[REC_FLASH_TARGET_COUNT] = {
@@ -1760,7 +1843,7 @@ int rec_storage_backup_selected_strict(const char *by_name_dir,
     char man_path[768], man_txt[256];
     snprintf(man_path, sizeof(man_path), "%s/manifest.txt", stage_dir);
     snprintf(man_txt, sizeof(man_txt),
-             "format=uniohos-backup-v1\npart_count=%u\npart_mask=0x%03X\nbytes=%llu\nverified=%d\n",
+             "format=paeoniaos-backup-v1\npart_count=%u\npart_mask=0x%03X\nbytes=%llu\nverified=%d\n",
              ok_cnt, saved_mask, (unsigned long long)total_bytes, verify_checksum ? 1 : 0);
     if (inplace_write_conf(man_path, man_txt) != 0 || fsync_dir_path(stage_dir) != 0) {
         cleanup_staging_dir(stage_dir);
@@ -1842,6 +1925,1134 @@ int rec_storage_backup_boot_chain_b(const char *by_name_dir,
                                           0x07U, 1, out_count, err_buf, err_cap);
 }
 
+static void bk_set_err(char *err_buf, size_t err_cap, const char *msg) {
+    if (!err_buf || err_cap == 0U) return;
+    snprintf(err_buf, err_cap, "%s", msg ? msg : "");
+}
+
+static uint32_t bk_popcount_mask11(uint32_t m) {
+    uint32_t c = 0U;
+    for (uint32_t i = 0U; i < REC_BK_PART_COUNT; ++i) {
+        if ((m & (1U << i)) != 0U) c++;
+    }
+    return c;
+}
+
+static int bk_has_ctrl_or_traversal(const char *path) {
+    if (!path || !path[0]) return 1;
+    for (size_t i = 0U; path[i] != '\0'; ++i) {
+        unsigned char c = (unsigned char)path[i];
+        if (c < 0x20U || c == 0x7FU || c == '\\') return 1;
+    }
+    const char *p = path;
+    while (*p) {
+        while (*p == '/') p++;
+        if (!*p) break;
+        const char *seg = p;
+        while (*p && *p != '/') p++;
+        size_t slen = (size_t)(p - seg);
+        if (slen == 2U && seg[0] == '.' && seg[1] == '.') return 1;
+    }
+    return 0;
+}
+
+/* Component-by-component open with O_DIRECTORY | O_NOFOLLOW (zero symlink escape). */
+static int bk_open_dir_nofollow(const char *dir_path) {
+    if (!dir_path || bk_has_ctrl_or_traversal(dir_path)) return -1;
+    int fd = -1;
+    const char *p = dir_path;
+    if (*p == '/') {
+        fd = open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        while (*p == '/') p++;
+    } else {
+        fd = open(".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    }
+    if (fd < 0) return -1;
+
+    while (*p != '\0') {
+        const char *seg_start = p;
+        while (*p != '\0' && *p != '/') p++;
+        size_t slen = (size_t)(p - seg_start);
+        while (*p == '/') p++;
+        if (slen == 0U || (slen == 1U && seg_start[0] == '.')) continue;
+        if (slen == 2U && seg_start[0] == '.' && seg_start[1] == '.') {
+            close(fd);
+            return -1;
+        }
+        char seg[256];
+        if (slen >= sizeof(seg)) {
+            close(fd);
+            return -1;
+        }
+        memcpy(seg, seg_start, slen);
+        seg[slen] = '\0';
+        int nfd = openat(fd, seg, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        close(fd);
+        if (nfd < 0) return -1;
+        fd = nfd;
+    }
+    return fd;
+}
+
+static int bk_read_small_regular_at(int dir_fd, const char *leaf,
+                                    char *buf, size_t cap, size_t *out_len) {
+    if (dir_fd < 0 || !leaf || !leaf[0] || strchr(leaf, '/') != NULL ||
+        strstr(leaf, "..") != NULL || !buf || cap < 2U) {
+        return -1;
+    }
+    int fd = openat(dir_fd, leaf, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) return -1;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 ||
+        (uint64_t)st.st_size >= (uint64_t)cap) {
+        close(fd);
+        return -1;
+    }
+    size_t want = (size_t)st.st_size;
+    size_t got = 0U;
+    while (got < want) {
+        ssize_t r = read(fd, buf + got, want - got);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            close(fd);
+            return -1;
+        }
+        if (r == 0) break;
+        got += (size_t)r;
+    }
+    close(fd);
+    if (got != want) return -1;
+    buf[got] = '\0';
+    if (out_len) *out_len = got;
+    return 0;
+}
+
+static int bk_hash_regular_at_sha256(int dir_fd, const char *leaf,
+                                     uint64_t *out_size, char out_hex[65]) {
+    if (dir_fd < 0 || !leaf || !leaf[0] || strchr(leaf, '/') != NULL || !out_hex) {
+        return -1;
+    }
+    int fd = openat(dir_fd, leaf, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) return -1;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) {
+        close(fd);
+        return -1;
+    }
+    const size_t io_cap = 65536U;
+    uint8_t *io_buf = (uint8_t *)malloc(io_cap);
+    if (!io_buf) {
+        close(fd);
+        return -1;
+    }
+    rec_sha256_ctx_t ctx;
+    rec_sha256_init(&ctx);
+    uint64_t total = 0ULL;
+    int err = 0;
+    for (;;) {
+        ssize_t r = read(fd, io_buf, io_cap);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            err = -1;
+            break;
+        }
+        if (r == 0) break;
+        rec_sha256_update(&ctx, io_buf, (size_t)r);
+        total += (uint64_t)r;
+    }
+    free(io_buf);
+    close(fd);
+    if (err != 0 || total == 0ULL || total != (uint64_t)st.st_size) return -1;
+    uint8_t digest[32];
+    rec_sha256_final(&ctx, digest);
+    rec_hex_encode(digest, 32U, out_hex);
+    if (out_size) *out_size = total;
+    return 0;
+}
+
+static int bk_parse_u64_dec(const char *s, uint64_t *out) {
+    if (!s || !isdigit((unsigned char)s[0]) || !out) return -1;
+    uint64_t v = 0ULL;
+    for (size_t i = 0U; s[i] != '\0'; ++i) {
+        if (!isdigit((unsigned char)s[i])) return -1;
+        uint64_t d = (uint64_t)(s[i] - '0');
+        if (v > (UINT64_MAX - d) / 10ULL) return -1;
+        v = v * 10ULL + d;
+    }
+    *out = v;
+    return 0;
+}
+
+static int bk_parse_u32_hex(const char *s, uint32_t *out) {
+    if (!s || s[0] != '0' || (s[1] != 'x' && s[1] != 'X') || s[2] == '\0' || !out) return -1;
+    uint32_t v = 0U;
+    for (size_t i = 2U; s[i] != '\0'; ++i) {
+        unsigned char c = (unsigned char)s[i];
+        uint32_t d;
+        if (c >= '0' && c <= '9') d = (uint32_t)(c - '0');
+        else if (c >= 'a' && c <= 'f') d = 10U + (uint32_t)(c - 'a');
+        else if (c >= 'A' && c <= 'F') d = 10U + (uint32_t)(c - 'A');
+        else return -1;
+        if (v > (UINT32_MAX - d) / 16U) return -1;
+        v = (v << 4U) | d;
+    }
+    *out = v;
+    return 0;
+}
+
+static int bk_find_part_idx_by_img_name(const char *fname) {
+    if (!fname || !fname[0]) return -1;
+    for (uint32_t i = 0U; i < REC_BK_PART_COUNT; ++i) {
+        char expect[64];
+        int n = snprintf(expect, sizeof(expect), "%s.img", kBackupPartsAll[i]);
+        if (n > 0 && strcmp(fname, expect) == 0) return (int)i;
+    }
+    return -1;
+}
+
+int rec_storage_parse_backup_manifest_txt(const char *txt,
+                                          rec_backup_verify_info_t *out_info,
+                                          char *err_buf, size_t err_cap) {
+    if (!txt || !out_info) {
+        bk_set_err(err_buf, err_cap, "invalid manifest input");
+        return REC_BK_ERR_INVALID_ARG;
+    }
+    memset(out_info, 0, sizeof(*out_info));
+    int saw_format = 0, saw_count = 0, saw_mask = 0, saw_bytes = 0, saw_verified = 0;
+
+    const char *p = txt;
+    while (*p != '\0') {
+        const char *nl = strchr(p, '\n');
+        size_t llen = nl ? (size_t)(nl - p) : strlen(p);
+        while (llen > 0U && (p[llen - 1U] == '\r' || p[llen - 1U] == ' ' || p[llen - 1U] == '\t')) {
+            llen--;
+        }
+        if (llen > 0U) {
+            char line[256];
+            if (llen >= sizeof(line)) {
+                bk_set_err(err_buf, err_cap, "manifest line too long");
+                return REC_BK_ERR_BAD_MANIFEST;
+            }
+            memcpy(line, p, llen);
+            line[llen] = '\0';
+            char *eq = strchr(line, '=');
+            if (!eq) {
+                bk_set_err(err_buf, err_cap, "malformed manifest line");
+                return REC_BK_ERR_BAD_MANIFEST;
+            }
+            *eq = '\0';
+            const char *k = line;
+            const char *v = eq + 1;
+            if (strcmp(k, "format") == 0) {
+                if (saw_format || strcmp(v, "paeoniaos-backup-v1") != 0) {
+                    bk_set_err(err_buf, err_cap, "invalid or duplicate manifest format");
+                    return REC_BK_ERR_BAD_MANIFEST;
+                }
+                snprintf(out_info->format, sizeof(out_info->format), "%s", v);
+                saw_format = 1;
+            } else if (strcmp(k, "part_count") == 0) {
+                uint64_t pc = 0ULL;
+                if (saw_count || bk_parse_u64_dec(v, &pc) != 0 ||
+                    pc == 0ULL || pc > REC_BK_PART_COUNT) {
+                    bk_set_err(err_buf, err_cap, "invalid or duplicate part_count");
+                    return REC_BK_ERR_BAD_MANIFEST;
+                }
+                out_info->part_count = (uint32_t)pc;
+                saw_count = 1;
+            } else if (strcmp(k, "part_mask") == 0) {
+                uint32_t pm = 0U;
+                if (saw_mask || bk_parse_u32_hex(v, &pm) != 0 ||
+                    pm == 0U || (pm & ~REC_BK_MASK_ALL) != 0U) {
+                    bk_set_err(err_buf, err_cap, "invalid or duplicate part_mask");
+                    return REC_BK_ERR_BAD_MANIFEST;
+                }
+                out_info->part_mask = pm;
+                saw_mask = 1;
+            } else if (strcmp(k, "bytes") == 0) {
+                if (saw_bytes || bk_parse_u64_dec(v, &out_info->total_bytes) != 0 ||
+                    out_info->total_bytes == 0ULL) {
+                    bk_set_err(err_buf, err_cap, "invalid or duplicate bytes field");
+                    return REC_BK_ERR_BAD_MANIFEST;
+                }
+                saw_bytes = 1;
+            } else if (strcmp(k, "verified") == 0) {
+                if (saw_verified) {
+                    bk_set_err(err_buf, err_cap, "duplicate verified flag");
+                    return REC_BK_ERR_BAD_MANIFEST;
+                }
+                if (strcmp(v, "1") == 0) out_info->verified_flag = 1;
+                else if (strcmp(v, "0") == 0) out_info->verified_flag = 0;
+                else {
+                    bk_set_err(err_buf, err_cap, "invalid verified flag");
+                    return REC_BK_ERR_BAD_MANIFEST;
+                }
+                saw_verified = 1;
+            } else {
+                bk_set_err(err_buf, err_cap, "unknown manifest key");
+                return REC_BK_ERR_BAD_MANIFEST;
+            }
+        }
+        if (!nl) break;
+        p = nl + 1;
+    }
+
+    if (!saw_format || !saw_count || !saw_mask || !saw_bytes || !saw_verified) {
+        bk_set_err(err_buf, err_cap, "missing required recovery manifest fields");
+        return REC_BK_ERR_BAD_MANIFEST;
+    }
+    if (bk_popcount_mask11(out_info->part_mask) != out_info->part_count) {
+        bk_set_err(err_buf, err_cap, "part_count does not match popcount(part_mask)");
+        return REC_BK_ERR_BAD_MANIFEST;
+    }
+    out_info->has_manifest = 1;
+    out_info->restore_safe_mask = out_info->part_mask & ~REC_BK_BIT_PERSIST;
+    return REC_BK_OK;
+}
+
+static int bk_parse_sha256sums_strict(const char *txt,
+                                      uint32_t *out_seen_mask,
+                                      uint32_t *out_entries,
+                                      char out_sha[REC_BK_PART_COUNT][65],
+                                      char *err_buf, size_t err_cap) {
+    if (!txt || !out_seen_mask || !out_entries || !out_sha) {
+        return REC_BK_ERR_BAD_SHA256SUMS;
+    }
+    uint32_t seen_mask = 0U;
+    uint32_t entries = 0U;
+    const char *p = txt;
+    while (*p != '\0') {
+        const char *nl = strchr(p, '\n');
+        size_t llen = nl ? (size_t)(nl - p) : strlen(p);
+        while (llen > 0U && (p[llen - 1U] == '\r' || p[llen - 1U] == ' ' || p[llen - 1U] == '\t')) {
+            llen--;
+        }
+        if (llen > 0U) {
+            if (llen < 67U || llen >= 192U || p[64] != ' ' || p[65] != ' ') {
+                bk_set_err(err_buf, err_cap, "malformed SHA256SUMS line");
+                return REC_BK_ERR_BAD_SHA256SUMS;
+            }
+            char hex[65];
+            for (size_t i = 0U; i < 64U; ++i) {
+                if (!isxdigit((unsigned char)p[i])) {
+                    bk_set_err(err_buf, err_cap, "non-hex digest in SHA256SUMS");
+                    return REC_BK_ERR_BAD_SHA256SUMS;
+                }
+                hex[i] = (char)tolower((unsigned char)p[i]);
+            }
+            hex[64] = '\0';
+
+            size_t flen = llen - 66U;
+            char fname[128];
+            if (flen == 0U || flen >= sizeof(fname)) {
+                bk_set_err(err_buf, err_cap, "invalid filename in SHA256SUMS");
+                return REC_BK_ERR_BAD_SHA256SUMS;
+            }
+            memcpy(fname, p + 66U, flen);
+            fname[flen] = '\0';
+            if (strchr(fname, '/') != NULL || strchr(fname, '\\') != NULL ||
+                strstr(fname, "..") != NULL) {
+                bk_set_err(err_buf, err_cap, "path traversal rejected in SHA256SUMS");
+                return REC_BK_ERR_BAD_SHA256SUMS;
+            }
+            int pidx = bk_find_part_idx_by_img_name(fname);
+            if (pidx < 0) {
+                bk_set_err(err_buf, err_cap, "unknown partition entry in SHA256SUMS");
+                return REC_BK_ERR_BAD_SHA256SUMS;
+            }
+            if ((seen_mask & (1U << (uint32_t)pidx)) != 0U) {
+                bk_set_err(err_buf, err_cap, "duplicate partition entry in SHA256SUMS");
+                return REC_BK_ERR_BAD_SHA256SUMS;
+            }
+            seen_mask |= (1U << (uint32_t)pidx);
+            memcpy(out_sha[pidx], hex, 65U);
+            entries++;
+        }
+        if (!nl) break;
+        p = nl + 1;
+    }
+    if (entries == 0U) {
+        bk_set_err(err_buf, err_cap, "empty SHA256SUMS");
+        return REC_BK_ERR_BAD_SHA256SUMS;
+    }
+    *out_seen_mask = seen_mask;
+    *out_entries = entries;
+    return REC_BK_OK;
+}
+
+/* Minimal strict JSON helpers for Wave O4 `backup_manifest.json` companion check (stack-safe). */
+static void bk_json_ws(const char **pp) {
+    const char *p = *pp;
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    *pp = p;
+}
+
+static int bk_json_parse_str(const char **pp, char *out, size_t cap) {
+    bk_json_ws(pp);
+    const char *p = *pp;
+    if (*p != '"') return -1;
+    p++;
+    size_t len = 0U;
+    while (*p && *p != '"') {
+        unsigned char c = (unsigned char)*p;
+        if (c < 0x20U) return -1;
+        char ch = (char)c;
+        if (ch == '\\') {
+            p++;
+            if (*p == '"' || *p == '\\' || *p == '/') ch = *p;
+            else if (*p == 'n') ch = '\n';
+            else if (*p == 'r') ch = '\r';
+            else if (*p == 't') ch = '\t';
+            else return -1;
+        }
+        if (out && cap > 0U) {
+            if (len + 1U >= cap) return -1;
+            out[len++] = ch;
+        }
+        p++;
+    }
+    if (*p != '"') return -1;
+    if (out && cap > 0U) out[len] = '\0';
+    *pp = p + 1;
+    return 0;
+}
+
+static int bk_json_parse_u64(const char **pp, uint64_t *out) {
+    bk_json_ws(pp);
+    const char *p = *pp;
+    if (!isdigit((unsigned char)*p)) return -1;
+    if (*p == '0' && isdigit((unsigned char)p[1])) return -1;
+    uint64_t v = 0ULL;
+    while (isdigit((unsigned char)*p)) {
+        uint64_t d = (uint64_t)(*p - '0');
+        if (v > (UINT64_MAX - d) / 10ULL) return -1;
+        v = v * 10ULL + d;
+        p++;
+    }
+    if (out) *out = v;
+    *pp = p;
+    return 0;
+}
+
+static int bk_json_parse_bool(const char **pp, int *out) {
+    bk_json_ws(pp);
+    const char *p = *pp;
+    if (strncmp(p, "true", 4U) == 0) {
+        if (out) *out = 1;
+        *pp = p + 4;
+        return 0;
+    }
+    if (strncmp(p, "false", 5U) == 0) {
+        if (out) *out = 0;
+        *pp = p + 5;
+        return 0;
+    }
+    return -1;
+}
+
+static int bk_json_skip_value(const char **pp, int depth) {
+    if (depth > 16) return -1;
+    bk_json_ws(pp);
+    const char *p = *pp;
+    if (*p == '"') return bk_json_parse_str(pp, NULL, 0U);
+    if (*p == 't' || *p == 'f') return bk_json_parse_bool(pp, NULL);
+    if (strncmp(p, "null", 4U) == 0) { *pp = p + 4; return 0; }
+    if (*p == '-' || isdigit((unsigned char)*p)) {
+        if (*p == '-') p++;
+        if (!isdigit((unsigned char)*p)) return -1;
+        while (isdigit((unsigned char)*p)) p++;
+        if (*p == '.') {
+            p++;
+            if (!isdigit((unsigned char)*p)) return -1;
+            while (isdigit((unsigned char)*p)) p++;
+        }
+        if (*p == 'e' || *p == 'E') {
+            p++;
+            if (*p == '+' || *p == '-') p++;
+            if (!isdigit((unsigned char)*p)) return -1;
+            while (isdigit((unsigned char)*p)) p++;
+        }
+        *pp = p;
+        return 0;
+    }
+    if (*p == '[') {
+        p++;
+        bk_json_ws(&p);
+        if (*p == ']') { *pp = p + 1; return 0; }
+        for (;;) {
+            if (bk_json_skip_value(&p, depth + 1) != 0) return -1;
+            bk_json_ws(&p);
+            if (*p == ']') { *pp = p + 1; return 0; }
+            if (*p != ',') return -1;
+            p++;
+        }
+    }
+    if (*p == '{') {
+        p++;
+        bk_json_ws(&p);
+        if (*p == '}') { *pp = p + 1; return 0; }
+        for (;;) {
+            if (bk_json_parse_str(&p, NULL, 0U) != 0) return -1;
+            bk_json_ws(&p);
+            if (*p != ':') return -1;
+            p++;
+            if (bk_json_skip_value(&p, depth + 1) != 0) return -1;
+            bk_json_ws(&p);
+            if (*p == '}') { *pp = p + 1; return 0; }
+            if (*p != ',') return -1;
+            p++;
+        }
+    }
+    return -1;
+}
+
+static int bk_is_safe_pabk_leaf(const char *leaf) {
+    if (!leaf || !leaf[0]) return 0;
+    size_t len = strlen(leaf);
+    if (len < 6U || len >= 150U) return 0;
+    if (strcmp(leaf + len - 5U, ".pabk") != 0) return 0;
+    if (leaf[0] == '.') return 0;
+    for (size_t i = 0U; i < len; ++i) {
+        unsigned char c = (unsigned char)leaf[i];
+        int ok = ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                  (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-');
+        if (!ok) return 0;
+    }
+    if (strstr(leaf, "..") != NULL) return 0;
+    return 1;
+}
+
+static int bk_is_hex64_lower(const char *in, char out_lower[65]) {
+    if (!in || strlen(in) != 64U) return 0;
+    for (size_t i = 0U; i < 64U; ++i) {
+        if (!isxdigit((unsigned char)in[i])) return 0;
+        out_lower[i] = (char)tolower((unsigned char)in[i]);
+    }
+    out_lower[64] = '\0';
+    return 1;
+}
+
+static uint32_t bk_rd_le32(const uint8_t p[4]) {
+    return ((uint32_t)p[0]) | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static int bk_verify_paeobk01_container_at(int dir_fd, const char *leaf,
+                                           uint64_t expect_bytes,
+                                           const char expect_sha[65],
+                                           char *err_buf, size_t err_cap) {
+    int fd = openat(dir_fd, leaf, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) {
+        bk_set_err(err_buf, err_cap, "companion PAEOBK01 container missing or symlink");
+        return REC_BK_ERR_COMPANION_INVALID;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 128 ||
+        (uint64_t)st.st_size != expect_bytes) {
+        close(fd);
+        bk_set_err(err_buf, err_cap, "companion PAEOBK01 container size mismatch or non-regular");
+        return REC_BK_ERR_COMPANION_INVALID;
+    }
+
+    uint8_t hdr[128];
+    if (pread_exact_retry(fd, hdr, sizeof(hdr), 0ULL) != 0) {
+        close(fd);
+        bk_set_err(err_buf, err_cap, "companion PAEOBK01 header read failed");
+        return REC_BK_ERR_COMPANION_INVALID;
+    }
+    uint32_t ver = bk_rd_le32(hdr + 8U);
+    uint32_t flags = bk_rd_le32(hdr + 12U);
+    uint32_t kdf_id = bk_rd_le32(hdr + 16U);
+    uint32_t iters = bk_rd_le32(hdr + 20U);
+    uint32_t cipher_id = bk_rd_le32(hdr + 24U);
+    uint32_t chunk_sz = bk_rd_le32(hdr + 28U);
+    uint32_t rsv = bk_rd_le32(hdr + 76U);
+    uint8_t hdr_sha[32];
+    rec_sha256_oneshot(hdr, 96U, hdr_sha);
+    if (memcmp(hdr, "PAEOBK01", 8U) != 0 || ver != 1U ||
+        (flags & ~0x0FU) != 0U || kdf_id != 1U ||
+        iters < 100000U || iters > 5000000U ||
+        cipher_id != 1U || chunk_sz < 4096U || chunk_sz > 1048576U ||
+        rsv != 0U || !rec_ct_memeq(hdr_sha, hdr + 96U, 32U)) {
+        memset(hdr, 0, sizeof(hdr));
+        close(fd);
+        bk_set_err(err_buf, err_cap, "companion PAEOBK01 header validation failed");
+        return REC_BK_ERR_COMPANION_INVALID;
+    }
+    /* Zero out salt/nonce bytes immediately so nothing sensitive lingers in stack */
+    memset(hdr, 0, sizeof(hdr));
+
+    const size_t io_cap = 65536U;
+    uint8_t *io_buf = (uint8_t *)malloc(io_cap);
+    if (!io_buf) {
+        close(fd);
+        return REC_BK_ERR_COMPANION_INVALID;
+    }
+    rec_sha256_ctx_t ctx;
+    rec_sha256_init(&ctx);
+    uint64_t total = 0ULL;
+    int rerr = 0;
+    for (;;) {
+        ssize_t r = read(fd, io_buf, io_cap);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            rerr = -1;
+            break;
+        }
+        if (r == 0) break;
+        rec_sha256_update(&ctx, io_buf, (size_t)r);
+        total += (uint64_t)r;
+    }
+    free(io_buf);
+    close(fd);
+    if (rerr != 0 || total != expect_bytes) {
+        bk_set_err(err_buf, err_cap, "companion PAEOBK01 stream read error");
+        return REC_BK_ERR_COMPANION_INVALID;
+    }
+    uint8_t dig[32];
+    char got_hex[65];
+    rec_sha256_final(&ctx, dig);
+    rec_hex_encode(dig, 32U, got_hex);
+    if (!rec_ct_memeq((const uint8_t *)got_hex, (const uint8_t *)expect_sha, 64U)) {
+        bk_set_err(err_buf, err_cap, "companion PAEOBK01 archive SHA-256 mismatch");
+        return REC_BK_ERR_COMPANION_INVALID;
+    }
+    return REC_BK_OK;
+}
+
+/* Heap-allocated JSON object key dedup table (128 KiB OHOS musl thread stack safe) */
+typedef struct {
+    char (*keys)[64];
+    size_t count;
+    size_t cap;
+} bk_seen_keys_t;
+
+static int bk_ascii_ieq(const char *a, const char *b) {
+    if (!a || !b) return 0;
+    while (*a && *b) {
+        if (tolower((unsigned char)*a) != tolower((unsigned char)*b)) return 0;
+        a++;
+        b++;
+    }
+    return (*a == '\0' && *b == '\0') ? 1 : 0;
+}
+
+static int bk_seen_keys_add(bk_seen_keys_t *sk, const char *key) {
+    if (!sk || !key || !key[0] || strlen(key) >= 64U) return -1;
+    for (size_t i = 0U; i < sk->count; ++i) {
+        if (strcmp(sk->keys[i], key) == 0) return -2; /* duplicate key rejected */
+    }
+    if (sk->count >= 256U) return -3;
+    if (sk->count == sk->cap) {
+        size_t ncap = (sk->cap == 0U) ? 16U : (sk->cap * 2U);
+        if (ncap > 256U) ncap = 256U;
+        char (*nkeys)[64] = (char (*)[64])realloc(sk->keys, ncap * sizeof(*nkeys));
+        if (!nkeys) return -4;
+        sk->keys = nkeys;
+        sk->cap = ncap;
+    }
+    memcpy(sk->keys[sk->count], key, strlen(key) + 1U);
+    sk->count++;
+    return 0;
+}
+
+static void bk_seen_keys_free(bk_seen_keys_t *sk) {
+    if (!sk) return;
+    free(sk->keys);
+    sk->keys = NULL;
+    sk->count = 0U;
+    sk->cap = 0U;
+}
+
+static int bk_parse_recovery_subobj(const char **pp,
+                                    rec_backup_companion_info_t *info,
+                                    int *out_saw_persist_ro,
+                                    int *out_saw_sums_present,
+                                    int *out_saw_total_bytes,
+                                    char part_sha_opt[REC_BK_PART_COUNT][65],
+                                    uint32_t *out_part_sha_mask) {
+    bk_json_ws(pp);
+    const char *p = *pp;
+    if (*p != '{') return -1;
+    p++;
+    bk_json_ws(&p);
+    if (*p == '}') { *pp = p + 1; return 0; }
+    bk_seen_keys_t sub_keys = {0};
+    int rc = 0;
+    for (;;) {
+        char key[64];
+        if (bk_json_parse_str(&p, key, sizeof(key)) != 0 ||
+            bk_seen_keys_add(&sub_keys, key) != 0) {
+            rc = -1;
+            break;
+        }
+        bk_json_ws(&p);
+        if (*p != ':') { rc = -1; break; }
+        p++;
+        bk_json_ws(&p);
+        if (strcmp(key, "linked") == 0) {
+            if (bk_json_parse_bool(&p, &info->linked) != 0) { rc = -1; break; }
+        } else if (strcmp(key, "persist_readonly") == 0) {
+            if (bk_json_parse_bool(&p, &info->persist_readonly) != 0) { rc = -1; break; }
+            if (out_saw_persist_ro) *out_saw_persist_ro = 1;
+        } else if (strcmp(key, "sha256sums_present") == 0) {
+            if (bk_json_parse_bool(&p, &info->recovery_sha256sums_present) != 0) { rc = -1; break; }
+            if (out_saw_sums_present) *out_saw_sums_present = 1;
+        } else if (strcmp(key, "format") == 0) {
+            if (bk_json_parse_str(&p, info->recovery_format, sizeof(info->recovery_format)) != 0) { rc = -1; break; }
+        } else if (strcmp(key, "part_count") == 0) {
+            uint64_t v = 0ULL;
+            if (bk_json_parse_u64(&p, &v) != 0 || v > REC_BK_PART_COUNT) { rc = -1; break; }
+            info->recovery_part_count = (uint32_t)v;
+        } else if (strcmp(key, "part_mask") == 0) {
+            char ms[32];
+            if (bk_json_parse_str(&p, ms, sizeof(ms)) != 0) { rc = -1; break; }
+            if (bk_parse_u32_hex(ms, &info->recovery_part_mask) != 0) { rc = -1; break; }
+        } else if (strcmp(key, "total_bytes") == 0) {
+            if (bk_json_parse_u64(&p, &info->recovery_total_bytes) != 0) { rc = -1; break; }
+            if (out_saw_total_bytes) *out_saw_total_bytes = 1;
+        } else if (strcmp(key, "parts") == 0) {
+            if (*p != '[') { rc = -1; break; }
+            p++;
+            bk_json_ws(&p);
+            if (*p != ']') {
+                for (;;) {
+                    bk_json_ws(&p);
+                    if (*p != '{') { rc = -1; break; }
+                    p++;
+                    int bit = -1;
+                    int has_name = 0;
+                    char pname[64] = {0};
+                    int has_safe = 0, safe_val = 0;
+                    char psha[65] = {0};
+                    bk_seen_keys_t part_keys = {0};
+                    bk_json_ws(&p);
+                    if (*p != '}') {
+                        for (;;) {
+                            char pk[64];
+                            if (bk_json_parse_str(&p, pk, sizeof(pk)) != 0 ||
+                                bk_seen_keys_add(&part_keys, pk) != 0) {
+                                rc = -1;
+                                break;
+                            }
+                            bk_json_ws(&p);
+                            if (*p != ':') { rc = -1; break; }
+                            p++;
+                            if (strcmp(pk, "bit") == 0) {
+                                uint64_t bv = 0ULL;
+                                if (bk_json_parse_u64(&p, &bv) != 0 || bv >= REC_BK_PART_COUNT) { rc = -1; break; }
+                                bit = (int)bv;
+                            } else if (strcmp(pk, "name") == 0) {
+                                if (bk_json_parse_str(&p, pname, sizeof(pname)) != 0) { rc = -1; break; }
+                                has_name = 1;
+                            } else if (strcmp(pk, "restore_safe") == 0) {
+                                if (bk_json_parse_bool(&p, &safe_val) != 0) { rc = -1; break; }
+                                has_safe = 1;
+                            } else if (strcmp(pk, "sha256") == 0) {
+                                char raw_s[80];
+                                if (bk_json_parse_str(&p, raw_s, sizeof(raw_s)) != 0) { rc = -1; break; }
+                                if (raw_s[0] != '\0' && !bk_is_hex64_lower(raw_s, psha)) { rc = -1; break; }
+                            } else {
+                                if (bk_json_skip_value(&p, 2) != 0) { rc = -1; break; }
+                            }
+                            bk_json_ws(&p);
+                            if (*p == '}') { p++; break; }
+                            if (*p != ',') { rc = -1; break; }
+                            p++;
+                        }
+                    } else {
+                        p++;
+                    }
+                    bk_seen_keys_free(&part_keys);
+                    if (rc != 0) break;
+                    /* Dual guard: reject persist/blacklist whether identified by bit OR name (case-insensitive) */
+                    if (bit >= 0 && has_name && !bk_ascii_ieq(pname, kBackupPartsAll[bit])) {
+                        rc = -1;
+                        break;
+                    }
+                    if (has_safe && safe_val != 0) {
+                        if (bit == 7 || (has_name && !rec_storage_backup_part_name_is_restore_safe(pname))) {
+                            rc = -1;
+                            break;
+                        }
+                    }
+                    if (bit < 0 && has_name) {
+                        for (uint32_t k = 0U; k < REC_BK_PART_COUNT; ++k) {
+                            if (bk_ascii_ieq(pname, kBackupPartsAll[k])) {
+                                bit = (int)k;
+                                break;
+                            }
+                        }
+                    }
+                    if (bit >= 0 && bit < (int)REC_BK_PART_COUNT && psha[0] != '\0') {
+                        memcpy(part_sha_opt[bit], psha, 65U);
+                        *out_part_sha_mask |= (1U << (uint32_t)bit);
+                    }
+                    bk_json_ws(&p);
+                    if (*p == ']') { p++; break; }
+                    if (*p != ',') { rc = -1; break; }
+                    p++;
+                }
+            } else {
+                p++;
+            }
+            if (rc != 0) break;
+        } else {
+            if (bk_json_skip_value(&p, 1) != 0) { rc = -1; break; }
+        }
+        bk_json_ws(&p);
+        if (*p == '}') { *pp = p + 1; break; }
+        if (*p != ',') { rc = -1; break; }
+        p++;
+    }
+    bk_seen_keys_free(&sub_keys);
+    return rc;
+}
+
+static int bk_verify_backup_dir_internal(const char *backup_dir,
+                                         int require_manifest,
+                                         int check_companion,
+                                         rec_backup_verify_info_t *out_info,
+                                         char *err_buf, size_t err_cap);
+
+static int bk_verify_companion_internal(const char *companion_dir,
+                                        const rec_backup_verify_info_t *rec_info_opt,
+                                        const char *recovery_dir_opt,
+                                        rec_backup_companion_info_t *out_info,
+                                        char *err_buf, size_t err_cap) {
+    rec_backup_companion_info_t local_info;
+    rec_backup_companion_info_t *info = out_info ? out_info : &local_info;
+    memset(info, 0, sizeof(*info));
+
+    if (!companion_dir || !companion_dir[0]) {
+        bk_set_err(err_buf, err_cap, "invalid companion backup dir");
+        return REC_BK_ERR_COMPANION_INVALID;
+    }
+    int cdfd = bk_open_dir_nofollow(companion_dir);
+    if (cdfd < 0) {
+        bk_set_err(err_buf, err_cap, "cannot open companion dir (missing or symlink)");
+        return REC_BK_ERR_COMPANION_INVALID;
+    }
+    const size_t jcap = 65536U;
+    char *jbuf = (char *)malloc(jcap);
+    if (!jbuf) {
+        close(cdfd);
+        return REC_BK_ERR_COMPANION_INVALID;
+    }
+    if (bk_read_small_regular_at(cdfd, "backup_manifest.json", jbuf, jcap, NULL) != 0) {
+        free(jbuf);
+        close(cdfd);
+        bk_set_err(err_buf, err_cap, "companion backup_manifest.json missing or symlink");
+        return REC_BK_ERR_COMPANION_INVALID;
+    }
+
+    int encrypted = 0, saw_enc = 0;
+    int plain_forbid = 0, saw_pf = 0;
+    int saw_schema = 0, saw_magic = 0, saw_ver = 0, saw_afile = 0, saw_abytes = 0, saw_asha = 0;
+    int saw_rec_persist_ro = 0, saw_rec_sums_present = 0, saw_rec_total_bytes = 0;
+    char raw_asha[80] = {0};
+    char part_sha_opt[REC_BK_PART_COUNT][65];
+    memset(part_sha_opt, 0, sizeof(part_sha_opt));
+    uint32_t part_sha_mask = 0U;
+
+    const char *p = jbuf;
+    int jerr = 0;
+    bk_seen_keys_t top_keys = {0};
+    bk_json_ws(&p);
+    if (*p != '{') {
+        jerr = -1;
+    } else {
+        p++;
+        bk_json_ws(&p);
+        if (*p == '}') {
+            jerr = -1;
+        } else {
+            for (;;) {
+                char key[64];
+                if (bk_json_parse_str(&p, key, sizeof(key)) != 0 ||
+                    bk_seen_keys_add(&top_keys, key) != 0) {
+                    jerr = -1;
+                    break;
+                }
+                bk_json_ws(&p);
+                if (*p != ':') { jerr = -1; break; }
+                p++;
+                if (strcmp(key, "schema") == 0) {
+                    if (saw_schema || bk_json_parse_str(&p, info->schema, sizeof(info->schema)) != 0) {
+                        jerr = -1; break;
+                    }
+                    saw_schema = 1;
+                } else if (strcmp(key, "container_magic") == 0) {
+                    if (saw_magic || bk_json_parse_str(&p, info->container_magic, sizeof(info->container_magic)) != 0) {
+                        jerr = -1; break;
+                    }
+                    saw_magic = 1;
+                } else if (strcmp(key, "container_version") == 0) {
+                    uint64_t v = 0ULL;
+                    if (saw_ver || bk_json_parse_u64(&p, &v) != 0 || v != 1ULL) {
+                        jerr = -1; break;
+                    }
+                    info->container_version = (uint32_t)v;
+                    saw_ver = 1;
+                } else if (strcmp(key, "encrypted") == 0) {
+                    if (saw_enc || bk_json_parse_bool(&p, &encrypted) != 0) { jerr = -1; break; }
+                    saw_enc = 1;
+                } else if (strcmp(key, "plaintext_backup_forbidden") == 0) {
+                    if (saw_pf || bk_json_parse_bool(&p, &plain_forbid) != 0) { jerr = -1; break; }
+                    saw_pf = 1;
+                } else if (strcmp(key, "archive_file") == 0) {
+                    if (saw_afile || bk_json_parse_str(&p, info->archive_file, sizeof(info->archive_file)) != 0) {
+                        jerr = -1; break;
+                    }
+                    saw_afile = 1;
+                } else if (strcmp(key, "archive_bytes") == 0) {
+                    if (saw_abytes || bk_json_parse_u64(&p, &info->archive_bytes) != 0 || info->archive_bytes < 128ULL) {
+                        jerr = -1; break;
+                    }
+                    saw_abytes = 1;
+                } else if (strcmp(key, "archive_sha256") == 0) {
+                    if (saw_asha || bk_json_parse_str(&p, raw_asha, sizeof(raw_asha)) != 0) {
+                        jerr = -1; break;
+                    }
+                    saw_asha = 1;
+                } else if (strcmp(key, "recovery_backup") == 0) {
+                    if (bk_parse_recovery_subobj(&p, info,
+                                                 &saw_rec_persist_ro,
+                                                 &saw_rec_sums_present,
+                                                 &saw_rec_total_bytes,
+                                                 part_sha_opt, &part_sha_mask) != 0) {
+                        jerr = -1; break;
+                    }
+                } else {
+                    if (bk_json_skip_value(&p, 0) != 0) { jerr = -1; break; }
+                }
+                bk_json_ws(&p);
+                if (*p == '}') { p++; break; }
+                if (*p != ',') { jerr = -1; break; }
+                p++;
+            }
+        }
+        if (jerr == 0) {
+            bk_json_ws(&p);
+            if (*p != '\0') jerr = -1;
+        }
+    }
+    bk_seen_keys_free(&top_keys);
+    free(jbuf);
+
+    if (jerr != 0 || !saw_schema || !saw_magic || !saw_ver ||
+        !saw_enc || !saw_pf || !saw_afile || !saw_abytes || !saw_asha ||
+        strcmp(info->schema, "paeoniaos.local_backup.v1") != 0 ||
+        strcmp(info->container_magic, "PAEOBK01") != 0 ||
+        encrypted != 1 || plain_forbid != 1 ||
+        !bk_is_safe_pabk_leaf(info->archive_file) ||
+        !bk_is_hex64_lower(raw_asha, info->archive_sha256)) {
+        close(cdfd);
+        bk_set_err(err_buf, err_cap, "companion backup_manifest.json invalid fields");
+        return REC_BK_ERR_COMPANION_INVALID;
+    }
+
+    int crc = bk_verify_paeobk01_container_at(cdfd, info->archive_file,
+                                              info->archive_bytes, info->archive_sha256,
+                                              err_buf, err_cap);
+    close(cdfd);
+    if (crc != REC_BK_OK) return crc;
+
+    if (info->linked) {
+        if (strcmp(info->recovery_format, "paeoniaos-backup-v1") != 0 ||
+            !saw_rec_persist_ro || info->persist_readonly != 1 ||
+            !saw_rec_sums_present || info->recovery_sha256sums_present != 1 ||
+            !saw_rec_total_bytes || info->recovery_total_bytes == 0ULL ||
+            info->recovery_part_count == 0U ||
+            (info->recovery_part_mask & ~REC_BK_MASK_ALL) != 0U ||
+            bk_popcount_mask11(info->recovery_part_mask) != info->recovery_part_count) {
+            bk_set_err(err_buf, err_cap, "companion recovery_backup metadata invalid");
+            return REC_BK_ERR_COMPANION_INVALID;
+        }
+        rec_backup_verify_info_t rec_local;
+        const rec_backup_verify_info_t *ri = rec_info_opt;
+        if (!ri && recovery_dir_opt && recovery_dir_opt[0]) {
+            if (bk_verify_backup_dir_internal(recovery_dir_opt, 1, 0, &rec_local,
+                                              err_buf, err_cap) != REC_BK_OK) {
+                return REC_BK_ERR_COMPANION_INVALID;
+            }
+            ri = &rec_local;
+        }
+        if (ri) {
+            if (info->recovery_part_count != ri->part_count ||
+                info->recovery_part_mask != ri->part_mask ||
+                info->recovery_total_bytes != ri->total_bytes) {
+                bk_set_err(err_buf, err_cap, "companion recovery_backup mismatch against recovery dir");
+                return REC_BK_ERR_COMPANION_INVALID;
+            }
+            for (uint32_t i = 0U; i < REC_BK_PART_COUNT; ++i) {
+                if ((part_sha_mask & (1U << i)) != 0U) {
+                    if (!rec_ct_memeq((const uint8_t *)part_sha_opt[i],
+                                      (const uint8_t *)ri->part_sha256[i], 64U)) {
+                        bk_set_err(err_buf, err_cap, "companion recovery part SHA-256 mismatch");
+                        return REC_BK_ERR_COMPANION_INVALID;
+                    }
+                }
+            }
+        }
+    }
+    return REC_BK_OK;
+}
+
+int rec_storage_verify_companion_manifest(const char *companion_dir,
+                                          const char *recovery_dir,
+                                          rec_backup_companion_info_t *out_info,
+                                          char *err_buf, size_t err_cap) {
+    return bk_verify_companion_internal(companion_dir, NULL, recovery_dir,
+                                        out_info, err_buf, err_cap);
+}
+
+static int bk_verify_backup_dir_internal(const char *backup_dir,
+                                         int require_manifest,
+                                         int check_companion,
+                                         rec_backup_verify_info_t *out_info,
+                                         char *err_buf, size_t err_cap) {
+    rec_backup_verify_info_t local_info;
+    rec_backup_verify_info_t *info = out_info ? out_info : &local_info;
+    memset(info, 0, sizeof(*info));
+
+    if (!backup_dir || !backup_dir[0]) {
+        bk_set_err(err_buf, err_cap, "invalid backup directory path");
+        return REC_BK_ERR_INVALID_ARG;
+    }
+    int dfd = bk_open_dir_nofollow(backup_dir);
+    if (dfd < 0) {
+        bk_set_err(err_buf, err_cap, "cannot open backup directory (missing, traversal, or symlink)");
+        return REC_BK_ERR_MISSING_OR_SYMLINK;
+    }
+
+    char *man_buf = (char *)malloc(4096U);
+    char *sums_buf = (char *)malloc(16384U);
+    if (!man_buf || !sums_buf) {
+        free(man_buf);
+        free(sums_buf);
+        close(dfd);
+        return REC_BK_ERR_INVALID_ARG;
+    }
+
+    int have_man = (bk_read_small_regular_at(dfd, "manifest.txt", man_buf, 4096U, NULL) == 0);
+    if (!have_man) {
+        if (require_manifest) {
+            free(man_buf);
+            free(sums_buf);
+            close(dfd);
+            bk_set_err(err_buf, err_cap, "manifest.txt missing or symlink");
+            return REC_BK_ERR_NO_MANIFEST;
+        }
+    } else {
+        int mrc = rec_storage_parse_backup_manifest_txt(man_buf, info, err_buf, err_cap);
+        if (mrc != REC_BK_OK) {
+            free(man_buf);
+            free(sums_buf);
+            close(dfd);
+            return mrc;
+        }
+    }
+
+    if (bk_read_small_regular_at(dfd, "SHA256SUMS", sums_buf, 16384U, NULL) != 0) {
+        free(man_buf);
+        free(sums_buf);
+        close(dfd);
+        bk_set_err(err_buf, err_cap, "SHA256SUMS missing or symlink");
+        return REC_BK_ERR_NO_SHA256SUMS;
+    }
+
+    uint32_t sums_mask = 0U;
+    uint32_t sums_cnt = 0U;
+    int src = bk_parse_sha256sums_strict(sums_buf, &sums_mask, &sums_cnt,
+                                         info->part_sha256, err_buf, err_cap);
+    free(man_buf);
+    free(sums_buf);
+    if (src != REC_BK_OK) {
+        close(dfd);
+        return src;
+    }
+    info->has_sha256sums = 1;
+    info->sha256_entry_count = sums_cnt;
+
+    if (have_man) {
+        if (sums_mask != info->part_mask) {
+            close(dfd);
+            bk_set_err(err_buf, err_cap, "SHA256SUMS does not cover exact part_mask");
+            return REC_BK_ERR_BAD_SHA256SUMS;
+        }
+    } else {
+        info->part_mask = sums_mask;
+        info->part_count = sums_cnt;
+        info->restore_safe_mask = sums_mask & ~REC_BK_BIT_PERSIST;
+    }
+
+    uint64_t sum_bytes = 0ULL;
+    for (uint32_t i = 0U; i < REC_BK_PART_COUNT; ++i) {
+        if ((info->part_mask & (1U << i)) == 0U) continue;
+        char leaf[64];
+        int ln = snprintf(leaf, sizeof(leaf), "%s.img", kBackupPartsAll[i]);
+        if (ln <= 0 || (size_t)ln >= sizeof(leaf)) {
+            close(dfd);
+            return REC_BK_ERR_MISSING_OR_SYMLINK;
+        }
+        uint64_t sz = 0ULL;
+        char got_hex[65];
+        if (bk_hash_regular_at_sha256(dfd, leaf, &sz, got_hex) != 0) {
+            close(dfd);
+            bk_set_err(err_buf, err_cap, "partition image missing, empty, symlink, or unreadable");
+            return REC_BK_ERR_MISSING_OR_SYMLINK;
+        }
+        if (!rec_ct_memeq((const uint8_t *)got_hex, (const uint8_t *)info->part_sha256[i], 64U)) {
+            close(dfd);
+            bk_set_err(err_buf, err_cap, "partition image SHA-256 mismatch");
+            return REC_BK_ERR_HASH_MISMATCH;
+        }
+        if (sum_bytes > UINT64_MAX - sz) {
+            close(dfd);
+            bk_set_err(err_buf, err_cap, "total_bytes overflow");
+            return REC_BK_ERR_BYTES_MISMATCH;
+        }
+        info->part_sizes[i] = sz;
+        sum_bytes += sz;
+    }
+
+    if (have_man && sum_bytes != info->total_bytes) {
+        close(dfd);
+        bk_set_err(err_buf, err_cap, "manifest total_bytes mismatch against actual image sizes");
+        return REC_BK_ERR_BYTES_MISMATCH;
+    }
+    if (!have_man) {
+        info->total_bytes = sum_bytes;
+    }
+    info->checksums_matched = 1;
+    info->restore_safe_mask = info->part_mask & ~REC_BK_BIT_PERSIST;
+
+    if (check_companion) {
+        struct stat cst;
+        if (fstatat(dfd, "backup_manifest.json", &cst, AT_SYMLINK_NOFOLLOW) == 0) {
+            info->has_companion_manifest = 1;
+            int crc = bk_verify_companion_internal(backup_dir, info, NULL,
+                                                   &info->companion, err_buf, err_cap);
+            if (crc != REC_BK_OK) {
+                close(dfd);
+                return crc;
+            }
+            info->companion_verified = 1;
+        }
+    }
+
+    close(dfd);
+    return REC_BK_OK;
+}
+
+int rec_storage_verify_backup_dir(const char *backup_dir,
+                                  int require_manifest,
+                                  rec_backup_verify_info_t *out_info,
+                                  char *err_buf, size_t err_cap) {
+    return bk_verify_backup_dir_internal(backup_dir, require_manifest, 1,
+                                         out_info, err_buf, err_cap);
+}
+
 static void inspect_candidate_backup_dir(const char *dir_path, int is_otg,
                                          rec_backup_set_entry_t out_sets[REC_MAX_BACKUP_SETS],
                                          uint32_t *io_cnt) {
@@ -1868,6 +3079,7 @@ static void inspect_candidate_backup_dir(const char *dir_path, int is_otg,
 
     char sums_p[512];
     snprintf(sums_p, sizeof(sums_p), "%s/SHA256SUMS", dir_path);
+    struct stat sst;
     const char *leaf = strrchr(dir_path, '/');
     leaf = (leaf && leaf[1]) ? (leaf + 1) : dir_path;
 
@@ -1878,7 +3090,7 @@ static void inspect_candidate_backup_dir(const char *dir_path, int is_otg,
     ent->avail_part_mask = mask;
     ent->part_count = pcnt;
     ent->total_bytes = bytes;
-    ent->has_sha256sums = (access(sums_p, R_OK) == 0) ? 1 : 0;
+    ent->has_sha256sums = (lstat(sums_p, &sst) == 0 && S_ISREG(sst.st_mode) && sst.st_size > 0) ? 1 : 0;
     ent->from_otg = is_otg ? 1 : 0;
 }
 
@@ -1913,42 +3125,6 @@ uint32_t rec_storage_scan_backup_sets(const char *internal_parent,
     scan_backup_parent(otg_parent, 1, out_sets, &cnt);
     scan_backup_parent(internal_parent, 0, out_sets, &cnt);
     return cnt;
-}
-
-static int find_sha256_manifest_entry(const char *sums_txt, const char *part_name,
-                                      char out_hex[65]) {
-    if (!sums_txt || !part_name || !out_hex) return -1;
-    out_hex[0] = '\0';
-    char fname[64];
-    snprintf(fname, sizeof(fname), "%s.img", part_name);
-    size_t flen = strlen(fname);
-
-    const char *line = sums_txt;
-    while (*line) {
-        const char *nl = strchr(line, '\n');
-        size_t llen = nl ? (size_t)(nl - line) : strlen(line);
-        while (llen > 0U && (line[llen - 1U] == '\r' || line[llen - 1U] == ' ' || line[llen - 1U] == '\t')) {
-            llen--;
-        }
-        if (llen == 64U + 2U + flen &&
-            line[64] == ' ' && line[65] == ' ' &&
-            memcmp(line + 66, fname, flen) == 0) {
-            int hex_ok = 1;
-            for (size_t k = 0U; k < 64U; ++k) {
-                if (!isxdigit((unsigned char)line[k])) { hex_ok = 0; break; }
-            }
-            if (hex_ok) {
-                for (size_t k = 0U; k < 64U; ++k) {
-                    out_hex[k] = (char)tolower((unsigned char)line[k]);
-                }
-                out_hex[64] = '\0';
-                return 0;
-            }
-        }
-        if (!nl) break;
-        line = nl + 1;
-    }
-    return -1;
 }
 
 static uint32_t count_mask_bits(uint32_t m) {
@@ -2167,12 +3343,31 @@ int rec_storage_restore_selected_strict(const char *src_backup_dir,
     memset(&rep, 0, sizeof(rep));
     if (out_report) memset(out_report, 0, sizeof(*out_report));
 
-    if (!src_backup_dir || !src_backup_dir[0]) return -1;
+    if (!src_backup_dir || !src_backup_dir[0]) return REC_BK_ERR_INVALID_ARG;
+
+    /* Fail-closed read-only protection: NEVER permit restore to target persist (bit 7)
+     * or any unknown/L2/GPT blacklisted partition bit. */
+    if ((selected_part_mask & REC_BK_BIT_PERSIST) != 0U ||
+        (selected_part_mask & ~REC_BK_MASK_ALL) != 0U) {
+        rep.prep_failed = 1;
+        rep.failed_mask = selected_part_mask & (REC_BK_BIT_PERSIST | ~REC_BK_MASK_ALL);
+        if (out_report) *out_report = rep;
+        bk_set_err(err_buf, err_cap,
+                   "BLOCKED: persist (bit 7) and L2/GPT partitions are read-only and cannot be overwritten");
+        return REC_BK_ERR_READONLY_FORBIDDEN;
+    }
 
     uint32_t eff_mask = 0U;
     for (uint32_t i = 0U; i < REC_BK_PART_COUNT; ++i) {
         if ((selected_part_mask & (1U << i)) == 0U) continue;
-        if (!is_restore_safe_backup_part(kBackupPartsAll[i])) continue;
+        if (!rec_storage_backup_part_is_restore_safe(i)) {
+            rep.prep_failed = 1;
+            rep.failed_mask = (1U << i);
+            if (out_report) *out_report = rep;
+            bk_set_err(err_buf, err_cap,
+                       "BLOCKED: read-only partition cannot be overwritten during restore");
+            return REC_BK_ERR_READONLY_FORBIDDEN;
+        }
         eff_mask |= (1U << i);
     }
     rep.requested_mask = eff_mask;
@@ -2188,85 +3383,63 @@ int rec_storage_restore_selected_strict(const char *src_backup_dir,
     const char *dst_dir = (by_name_dir && by_name_dir[0]) ? by_name_dir : "/dev/block/by-name";
     uint32_t total_parts = count_mask_bits(eff_mask);
 
-    /* Phase 1: Pre-flight backup manifest, EVERY selected image, sizes, and SHA-256 */
-    char sums_txt[16384];
-    memset(sums_txt, 0, sizeof(sums_txt));
-    if (verify_checksum) {
-        char sums_path[512];
-        snprintf(sums_path, sizeof(sums_path), "%s/SHA256SUMS", src_backup_dir);
-        int mfd = open(sums_path, O_RDONLY | O_CLOEXEC);
-        if (mfd < 0) {
-            rep.prep_failed = 1;
-            rep.unexecuted_mask = eff_mask;
-            rep.unexecuted_count = total_parts;
-            if (out_report) *out_report = rep;
-            if (err_buf && err_cap) {
-                snprintf(err_buf, err_cap, "%s",
-                         rec_tr(rec_i18n_get_active_lang(), REC_STR_STG_RS_NO_MANIFEST));
-            }
-            return -2;
-        }
-        size_t sgot = 0U;
-        while (sgot < sizeof(sums_txt) - 1U) {
-            ssize_t sr = read(mfd, sums_txt + sgot, sizeof(sums_txt) - 1U - sgot);
-            if (sr < 0) {
-                if (errno == EINTR) continue;
-                close(mfd);
-                rep.prep_failed = 1;
-                rep.unexecuted_mask = eff_mask;
-                rep.unexecuted_count = total_parts;
-                if (out_report) *out_report = rep;
-                return -3;
-            }
-            if (sr == 0) break;
-            sgot += (size_t)sr;
-        }
-        close(mfd);
-        if (sgot == 0U) {
-            rep.prep_failed = 1;
-            rep.unexecuted_mask = eff_mask;
-            rep.unexecuted_count = total_parts;
-            if (out_report) *out_report = rep;
-            if (err_buf && err_cap) {
-                snprintf(err_buf, err_cap, "%s",
-                         rec_tr(rec_i18n_get_active_lang(), REC_STR_STG_RS_NO_MANIFEST));
-            }
-            return -3;
-        }
-        sums_txt[sgot] = '\0';
+    /* Open backup directory strictly without symlinks (O_NOFOLLOW per component) */
+    int bk_dfd = bk_open_dir_nofollow(src_backup_dir);
+    if (bk_dfd < 0) {
+        rep.prep_failed = 1;
+        rep.unexecuted_mask = eff_mask;
+        rep.unexecuted_count = total_parts;
+        if (out_report) *out_report = rep;
+        bk_set_err(err_buf, err_cap, "backup directory missing, traversal, or symlink rejected");
+        return -2;
     }
 
+    /* Phase 1: Full strict index consistency gate (manifest.txt + SHA256SUMS + popcount +
+     * total_bytes + O_NOFOLLOW regular-file SHA-256 + optional PAEOBK01 companion) */
     if (verify_checksum && progress_cb) {
         progress_cb(10U, rec_tr(rec_i18n_get_active_lang(), REC_STR_STG_RS_VERIFYING), user_ctx);
     }
 
     uint64_t img_sizes[REC_BK_PART_COUNT];
     memset(img_sizes, 0, sizeof(img_sizes));
-    for (uint32_t i = 0U; i < REC_BK_PART_COUNT; ++i) {
-        if ((eff_mask & (1U << i)) == 0U) continue;
-        char img_p[512];
-        snprintf(img_p, sizeof(img_p), "%s/%s.img", src_backup_dir, kBackupPartsAll[i]);
-        struct stat ist;
-        if (stat(img_p, &ist) != 0 || !S_ISREG(ist.st_mode) || ist.st_size <= 0 ||
-            access(img_p, R_OK) != 0) {
+    if (verify_checksum) {
+        rec_backup_verify_info_t vinfo;
+        char verr[192] = {0};
+        int vrc = rec_storage_verify_backup_dir(src_backup_dir, 1, &vinfo, verr, sizeof(verr));
+        if (vrc != REC_BK_OK) {
+            close(bk_dfd);
             rep.prep_failed = 1;
-            rep.failed_mask = (1U << i);
-            rep.failed_count = 1U;
-            rep.unexecuted_mask = eff_mask & ~(1U << i);
-            rep.unexecuted_count = count_mask_bits(rep.unexecuted_mask);
+            rep.unexecuted_mask = eff_mask;
+            rep.unexecuted_count = total_parts;
             if (out_report) *out_report = rep;
-            if (err_buf && err_cap) {
-                snprintf(err_buf, err_cap,
-                         rec_tr(rec_i18n_get_active_lang(), REC_STR_STG_RS_MISSING_IMG_FMT),
-                         kBackupPartsAll[i]);
-            }
+            bk_set_err(err_buf, err_cap, verr[0] ? verr : "backup index verification failed");
+            if (vrc == REC_BK_ERR_HASH_MISMATCH) return -5;
+            if (vrc == REC_BK_ERR_MISSING_OR_SYMLINK) return -4;
+            return -2;
+        }
+        if ((eff_mask & vinfo.part_mask) != eff_mask) {
+            close(bk_dfd);
+            rep.prep_failed = 1;
+            rep.unexecuted_mask = eff_mask;
+            rep.unexecuted_count = total_parts;
+            if (out_report) *out_report = rep;
+            bk_set_err(err_buf, err_cap, "requested partition not present in verified backup manifest");
             return -4;
         }
-        img_sizes[i] = (uint64_t)ist.st_size;
-
-        if (verify_checksum) {
-            char expect_hex[65], actual_hex[65];
-            if (find_sha256_manifest_entry(sums_txt, kBackupPartsAll[i], expect_hex) != 0) {
+        for (uint32_t i = 0U; i < REC_BK_PART_COUNT; ++i) {
+            if ((eff_mask & (1U << i)) != 0U) {
+                img_sizes[i] = vinfo.part_sizes[i];
+            }
+        }
+    } else {
+        for (uint32_t i = 0U; i < REC_BK_PART_COUNT; ++i) {
+            if ((eff_mask & (1U << i)) == 0U) continue;
+            char leaf[64];
+            snprintf(leaf, sizeof(leaf), "%s.img", kBackupPartsAll[i]);
+            struct stat ist;
+            if (fstatat(bk_dfd, leaf, &ist, AT_SYMLINK_NOFOLLOW) != 0 ||
+                !S_ISREG(ist.st_mode) || ist.st_size <= 0) {
+                close(bk_dfd);
                 rep.prep_failed = 1;
                 rep.failed_mask = (1U << i);
                 rep.failed_count = 1U;
@@ -2280,27 +3453,14 @@ int rec_storage_restore_selected_strict(const char *src_backup_dir,
                 }
                 return -4;
             }
-            if (compute_file_sha256(img_p, actual_hex) != 0 ||
-                !rec_ct_memeq((const uint8_t *)actual_hex, (const uint8_t *)expect_hex, 64U)) {
-                rep.prep_failed = 1;
-                rep.failed_mask = (1U << i);
-                rep.failed_count = 1U;
-                rep.unexecuted_mask = eff_mask & ~(1U << i);
-                rep.unexecuted_count = count_mask_bits(rep.unexecuted_mask);
-                if (out_report) *out_report = rep;
-                if (err_buf && err_cap) {
-                    snprintf(err_buf, err_cap,
-                             rec_tr(rec_i18n_get_active_lang(), REC_STR_STG_RS_HASH_MISMATCH_FMT),
-                             kBackupPartsAll[i]);
-                }
-                return -5;
-            }
+            img_sizes[i] = (uint64_t)ist.st_size;
         }
     }
 
     /* Phase 2: Prevent self-destructive restore (e.g. backup on target userdata/super) */
     if (rec_storage_check_restore_source_conflict(src_backup_dir, dst_dir, eff_mask,
                                                   proc_mounts_path, err_buf, err_cap) != 0) {
+        close(bk_dfd);
         rep.prep_failed = 1;
         rep.unexecuted_mask = eff_mask;
         rep.unexecuted_count = total_parts;
@@ -2313,6 +3473,7 @@ int rec_storage_restore_selected_strict(const char *src_backup_dir,
         char prep_err[192] = "";
         if (prepare_hook(eff_mask, src_backup_dir, dst_dir, hook_ctx,
                          prep_err, sizeof(prep_err)) != 0) {
+            close(bk_dfd);
             rep.prep_failed = 1;
             rep.unexecuted_mask = eff_mask;
             rep.unexecuted_count = total_parts;
@@ -2330,6 +3491,7 @@ int rec_storage_restore_selected_strict(const char *src_backup_dir,
     /* Phase 4: Verify userdata/super targets are genuinely unmounted before exclusive open */
     if (verify_restore_targets_unmounted(dst_dir, eff_mask, proc_mounts_path,
                                          err_buf, err_cap) != 0) {
+        close(bk_dfd);
         rep.prep_failed = 1;
         rep.unexecuted_mask = eff_mask;
         rep.unexecuted_count = total_parts;
@@ -2346,10 +3508,30 @@ int rec_storage_restore_selected_strict(const char *src_backup_dir,
         char part_p[512];
         snprintf(part_p, sizeof(part_p), "%s/%s", dst_dir, kBackupPartsAll[i]);
         struct stat tst;
+        if (lstat(part_p, &tst) != 0) {
+            for (uint32_t j = 0U; j < i; ++j) {
+                if (dfds[j] >= 0) { close(dfds[j]); dfds[j] = -1; }
+            }
+            close(bk_dfd);
+            rep.prep_failed = 1;
+            rep.failed_mask = (1U << i);
+            rep.failed_count = 1U;
+            rep.unexecuted_mask = eff_mask & ~(1U << i);
+            rep.unexecuted_count = count_mask_bits(rep.unexecuted_mask);
+            if (out_report) *out_report = rep;
+            if (err_buf && err_cap) {
+                snprintf(err_buf, err_cap,
+                         rec_tr(rec_i18n_get_active_lang(), REC_STR_STG_FL_OPEN_TGT_FMT),
+                         kBackupPartsAll[i]);
+            }
+            return -6;
+        }
+        /* Allow by-name symlinks pointing to real block devices, reject symlinks to unexpected targets via stat */
         if (stat(part_p, &tst) != 0 || (!S_ISBLK(tst.st_mode) && !S_ISREG(tst.st_mode))) {
             for (uint32_t j = 0U; j < i; ++j) {
                 if (dfds[j] >= 0) { close(dfds[j]); dfds[j] = -1; }
             }
+            close(bk_dfd);
             rep.prep_failed = 1;
             rep.failed_mask = (1U << i);
             rep.failed_count = 1U;
@@ -2372,6 +3554,7 @@ int rec_storage_restore_selected_strict(const char *src_backup_dir,
             for (uint32_t j = 0U; j < i; ++j) {
                 if (dfds[j] >= 0) { close(dfds[j]); dfds[j] = -1; }
             }
+            close(bk_dfd);
             rep.prep_failed = 1;
             rep.failed_mask = (1U << i);
             rep.failed_count = 1U;
@@ -2396,6 +3579,7 @@ int rec_storage_restore_selected_strict(const char *src_backup_dir,
                 for (uint32_t j = 0U; j < i; ++j) {
                     if (dfds[j] >= 0) { close(dfds[j]); dfds[j] = -1; }
                 }
+                close(bk_dfd);
                 rep.prep_failed = 1;
                 rep.failed_mask = (1U << i);
                 rep.failed_count = 1U;
@@ -2417,6 +3601,7 @@ int rec_storage_restore_selected_strict(const char *src_backup_dir,
             for (uint32_t j = 0U; j < i; ++j) {
                 if (dfds[j] >= 0) { close(dfds[j]); dfds[j] = -1; }
             }
+            close(bk_dfd);
             rep.prep_failed = 1;
             rep.failed_mask = (1U << i);
             rep.failed_count = 1U;
@@ -2439,6 +3624,7 @@ int rec_storage_restore_selected_strict(const char *src_backup_dir,
         for (uint32_t j = 0U; j < REC_BK_PART_COUNT; ++j) {
             if (dfds[j] >= 0) { close(dfds[j]); dfds[j] = -1; }
         }
+        close(bk_dfd);
         rep.prep_failed = 1;
         rep.unexecuted_mask = eff_mask;
         rep.unexecuted_count = total_parts;
@@ -2446,13 +3632,13 @@ int rec_storage_restore_selected_strict(const char *src_backup_dir,
         return -8;
     }
 
-    /* Phase 6: Write EVERY selected partition, checking read, write, length, fsync, and close */
+    /* Phase 6: Write EVERY selected partition using openat(O_NOFOLLOW), checking read/write/fsync/close */
     int write_rc = 0;
     const char *first_fail_part = NULL;
     for (uint32_t i = 0U; i < REC_BK_PART_COUNT; ++i) {
         if ((eff_mask & (1U << i)) == 0U) continue;
-        char img_p[512];
-        snprintf(img_p, sizeof(img_p), "%s/%s.img", src_backup_dir, kBackupPartsAll[i]);
+        char leaf[64];
+        snprintf(leaf, sizeof(leaf), "%s.img", kBackupPartsAll[i]);
 
         char rmsg[128];
         snprintf(rmsg, sizeof(rmsg),
@@ -2463,8 +3649,10 @@ int rec_storage_restore_selected_strict(const char *src_backup_dir,
             progress_cb(pct, rmsg, user_ctx);
         }
 
-        int sfd = open(img_p, O_RDONLY | O_CLOEXEC);
-        if (sfd < 0) {
+        int sfd = openat(bk_dfd, leaf, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+        struct stat sst;
+        if (sfd < 0 || fstat(sfd, &sst) != 0 || !S_ISREG(sst.st_mode)) {
+            if (sfd >= 0) close(sfd);
             rep.failed_mask |= (1U << i);
             rep.failed_count++;
             first_fail_part = kBackupPartsAll[i];
@@ -2521,6 +3709,7 @@ int rec_storage_restore_selected_strict(const char *src_backup_dir,
     }
 
     free(buf);
+    close(bk_dfd);
     for (uint32_t j = 0U; j < REC_BK_PART_COUNT; ++j) {
         if (dfds[j] >= 0) { close(dfds[j]); dfds[j] = -1; }
     }
@@ -2597,47 +3786,26 @@ int rec_storage_restore_backup_ex(const char *src_backup_dir,
 
     uint32_t avail_mask = 0U;
     if (verify_checksum) {
-        char sums_path[512];
-        snprintf(sums_path, sizeof(sums_path), "%s/SHA256SUMS", src_backup_dir);
-        int mfd = open(sums_path, O_RDONLY | O_CLOEXEC);
-        if (mfd < 0) {
-            if (err_buf && err_cap) {
-                snprintf(err_buf, err_cap, "%s",
-                         rec_tr(rec_i18n_get_active_lang(), REC_STR_STG_RS_NO_MANIFEST));
-            }
-            return -2;
+        rec_backup_verify_info_t vinfo;
+        int vrc = rec_storage_verify_backup_dir(src_backup_dir, 1, &vinfo, err_buf, err_cap);
+        if (vrc != REC_BK_OK) {
+            return (vrc == REC_BK_ERR_HASH_MISMATCH) ? -5 : -2;
         }
-        char sums_txt[16384];
-        size_t sgot = 0U;
-        while (sgot < sizeof(sums_txt) - 1U) {
-            ssize_t sr = read(mfd, sums_txt + sgot, sizeof(sums_txt) - 1U - sgot);
-            if (sr < 0) {
-                if (errno == EINTR) continue;
-                close(mfd);
-                return -3;
-            }
-            if (sr == 0) break;
-            sgot += (size_t)sr;
-        }
-        close(mfd);
-        sums_txt[sgot] = '\0';
-        for (uint32_t i = 0U; i < REC_BK_PART_COUNT; ++i) {
-            if (!is_restore_safe_backup_part(kBackupPartsAll[i])) continue;
-            char hex[65];
-            if (find_sha256_manifest_entry(sums_txt, kBackupPartsAll[i], hex) == 0) {
-                avail_mask |= (1U << i);
-            }
-        }
+        avail_mask = vinfo.restore_safe_mask;
     } else {
+        int bk_dfd = bk_open_dir_nofollow(src_backup_dir);
+        if (bk_dfd < 0) return -2;
         for (uint32_t i = 0U; i < REC_BK_PART_COUNT; ++i) {
-            if (!is_restore_safe_backup_part(kBackupPartsAll[i])) continue;
-            char img_p[512];
-            snprintf(img_p, sizeof(img_p), "%s/%s.img", src_backup_dir, kBackupPartsAll[i]);
+            if (!rec_storage_backup_part_is_restore_safe(i)) continue;
+            char leaf[64];
+            snprintf(leaf, sizeof(leaf), "%s.img", kBackupPartsAll[i]);
             struct stat st;
-            if (stat(img_p, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0) {
+            if (fstatat(bk_dfd, leaf, &st, AT_SYMLINK_NOFOLLOW) == 0 &&
+                S_ISREG(st.st_mode) && st.st_size > 0) {
                 avail_mask |= (1U << i);
             }
         }
+        close(bk_dfd);
     }
 
     if (avail_mask == 0U) {
@@ -3177,7 +4345,7 @@ int rec_storage_flash_image_slot_ex(const char *img_path,
 /* Pure-C11 RFC 1951 Deflate streaming decompressor (stored + fixed Huffman +
  * dynamic Huffman, zero external dependencies, zero mutable globals, TSan-safe)
  * and hardened ZIP (`PK\x03\x04`, methods 0 & 8) extractor for
- * `uniohos-module/install.sh` and `META-INF/com/google/android/update-binary`. */
+ * `paeoniaos-module/install.sh` and `META-INF/com/google/android/update-binary`. */
 #define REC_INFLATE_OK             0
 #define REC_INFLATE_ERR_PARAM     (-1)
 #define REC_INFLATE_ERR_MEM       (-2)
@@ -3221,7 +4389,7 @@ int rec_storage_extract_zip_fd_ex(int zfd, const char *dest_dir,
                                   uint64_t max_file_bytes,
                                   uint64_t max_total_bytes,
                                   uint32_t max_entries,
-                                  int *out_has_uniohos_mod,
+                                  int *out_has_paeoniaos_mod,
                                   int *out_has_update_binary,
                                   char *out_sota_entry, size_t sota_cap);
 
@@ -4583,10 +5751,10 @@ int rec_storage_extract_zip_fd_ex(int zfd, const char *dest_dir,
                                   uint64_t max_file_bytes,
                                   uint64_t max_total_bytes,
                                   uint32_t max_entries,
-                                  int *out_has_uniohos_mod,
+                                  int *out_has_paeoniaos_mod,
                                   int *out_has_update_binary,
                                   char *out_sota_entry, size_t sota_cap) {
-    if (out_has_uniohos_mod) *out_has_uniohos_mod = 0;
+    if (out_has_paeoniaos_mod) *out_has_paeoniaos_mod = 0;
     if (out_has_update_binary) *out_has_update_binary = 0;
     if (out_sota_entry && sota_cap > 0U) out_sota_entry[0] = '\0';
     if (zfd < 0 || !dest_dir || !dest_dir[0]) return -1;
@@ -4813,7 +5981,7 @@ int rec_storage_extract_zip_fd_ex(int zfd, const char *dest_dir,
                                     out_path, sizeof(out_path));
         if (rc != 0) break;
         total_extracted += ent->uncomp_sz;
-        if (strcmp(ent->name, "uniohos-module/install.sh") == 0) found_mod = 1;
+        if (strcmp(ent->name, "paeoniaos-module/install.sh") == 0) found_mod = 1;
         if (strcmp(ent->name, "META-INF/com/google/android/update-binary") == 0) found_ub = 1;
         if (ent->name_len > 5U && strcmp(ent->name + ent->name_len - 5U, ".sota") == 0) {
             snprintf(found_sota, sizeof(found_sota), "%s", out_path);
@@ -4829,7 +5997,7 @@ int rec_storage_extract_zip_fd_ex(int zfd, const char *dest_dir,
     free(buf);
     close(root_dfd);
     if (rc != 0) return rc;
-    if (out_has_uniohos_mod) *out_has_uniohos_mod = found_mod;
+    if (out_has_paeoniaos_mod) *out_has_paeoniaos_mod = found_mod;
     if (out_has_update_binary) *out_has_update_binary = found_ub;
     if (out_sota_entry && sota_cap > 0U && found_sota[0] != '\0') {
         size_t slen = strlen(found_sota);
@@ -4841,14 +6009,14 @@ int rec_storage_extract_zip_fd_ex(int zfd, const char *dest_dir,
 
 static int extract_zip_entries(int zfd, const char *dest_dir,
                                uint64_t max_total_bytes,
-                               int *out_has_uniohos_mod,
+                               int *out_has_paeoniaos_mod,
                                int *out_has_update_binary,
                                char *out_sota_entry, size_t sota_cap) {
     return rec_storage_extract_zip_fd_ex(zfd, dest_dir,
                                          REC_ZIP_DEFAULT_MAX_FILE_BYTES,
                                          max_total_bytes,
                                          REC_ZIP_DEFAULT_MAX_ENTRIES,
-                                         out_has_uniohos_mod,
+                                         out_has_paeoniaos_mod,
                                          out_has_update_binary,
                                          out_sota_entry, sota_cap);
 }
@@ -4867,12 +6035,11 @@ static int run_installer_script(const char *script_path, const char *arg1,
             if (dn > 2) close(dn);
         }
         char mod_env[320];
-        snprintf(mod_env, sizeof(mod_env), "MODPATH=%s", modpath_env ? modpath_env : "/data/uniohos/modules");
+        snprintf(mod_env, sizeof(mod_env), "MODPATH=%s", modpath_env ? modpath_env : "/data/paeoniaos/modules");
         char *envp[] = {
             "PATH=/bin:/sbin:/usr/bin",
             "LD_LIBRARY_PATH=/lib:/lib64:/lib64/platformsdk:/lib64/chipset-sdk-sp",
             "PAEONIA_RECOVERY=23",
-            "UNIOHOS_RECOVERY=23",
             mod_env,
             NULL
         };
@@ -5004,7 +6171,7 @@ int rec_storage_install_zip_package(const char *pkg_path,
 
         if (has_mod) {
             char sh_p[512], mod_dir[512];
-            snprintf(mod_dir, sizeof(mod_dir), "%s/uniohos-module", stage_base);
+            snprintf(mod_dir, sizeof(mod_dir), "%s/paeoniaos-module", stage_base);
             snprintf(sh_p, sizeof(sh_p), "%s/install.sh", mod_dir);
             (void)chmod(sh_p, 0755);
             if (run_installer_script(sh_p, pkg_path, NULL, NULL, mod_dir) != 0) {

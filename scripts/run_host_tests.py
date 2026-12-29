@@ -50,6 +50,8 @@ def collect_lvgl_sources(rec_root: Path) -> list[Path]:
     lv_src = rec_root / "third_party" / "lvgl" / "src"
     out: list[Path] = []
     for p in sorted(lv_src.rglob("*.c")):
+        if "simsun" in p.name.lower():
+            continue
         rel = p.relative_to(lv_src).as_posix()
         if any(rel.startswith(pref) for pref in LVGL_KEEP_PREFIXES):
             out.append(p)
@@ -126,9 +128,26 @@ def run_mode(
     if lr.returncode != 0:
         raise RuntimeError(f"Link failed ({mode}):\n{lr.stderr}")
 
-    rr = subprocess.run([str(out_bin)], env=run_env, capture_output=True, text=True)
-    sys.stdout.write(rr.stdout)
-    sys.stderr.write(rr.stderr)
+    out_log = mode_dir / "test_stdout.log"
+    err_log = mode_dir / "test_stderr.log"
+    with out_log.open("wb") as fo, err_log.open("wb") as fe:
+        try:
+            rr = subprocess.run(
+                [str(out_bin)],
+                env=run_env,
+                stdin=subprocess.DEVNULL,
+                stdout=fo,
+                stderr=fe,
+                timeout=120,
+            )
+        except subprocess.TimeoutExpired as exc:
+            sys.stdout.write(out_log.read_text(encoding="utf-8", errors="replace"))
+            sys.stderr.write(err_log.read_text(encoding="utf-8", errors="replace"))
+            raise RuntimeError(
+                f"Test run timed out ({mode}, {test_src.name}) after {exc.timeout}s"
+            ) from exc
+    sys.stdout.write(out_log.read_text(encoding="utf-8", errors="replace"))
+    sys.stderr.write(err_log.read_text(encoding="utf-8", errors="replace"))
     if rr.returncode != 0:
         raise RuntimeError(f"Test run failed ({mode}, {test_src.name}) exit={rr.returncode}")
     print(f"[PASS] suite={test_src.name} mode={mode}")

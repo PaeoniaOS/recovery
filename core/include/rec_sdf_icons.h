@@ -7,8 +7,8 @@
  *     via `rec_intro_get_icon_sdf_planes()` (#D62846 / #F38FA3 / #23644C, zero extra .rodata)
  *   - 10 rounded squircle colored-badge feature icons (botanical/jade palette) + UI icons
  */
-#ifndef UNIOHOS_REC_SDF_ICONS_H
-#define UNIOHOS_REC_SDF_ICONS_H
+#ifndef PAEONIAOS_REC_SDF_ICONS_H
+#define PAEONIAOS_REC_SDF_ICONS_H
 
 #include "lvgl.h"
 #include <stdint.h>

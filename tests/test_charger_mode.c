@@ -827,7 +827,7 @@ int main(void) {
     const char *tmp_base = getenv("TMPDIR");
     if (!tmp_base || !tmp_base[0] || strlen(tmp_base) > 900U) tmp_base = "/tmp";
     char tmpl[1024];
-    snprintf(tmpl, sizeof(tmpl), "%s/uniohos_charger_test_XXXXXX", tmp_base);
+    snprintf(tmpl, sizeof(tmpl), "%s/paeoniaos_charger_test_XXXXXX", tmp_base);
     char *td = mkdtemp(tmpl);
     if (!td) {
         fprintf(stderr, "mkdtemp failed\n");
