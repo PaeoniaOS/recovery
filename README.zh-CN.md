@@ -19,9 +19,9 @@
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/PaeoniaOS/.github/main/brand/diagrams/recovery-architecture-dark.svg" />
-    <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/PaeoniaOS/.github/main/brand/diagrams/recovery-architecture-light.svg" />
-    <img src="https://raw.githubusercontent.com/PaeoniaOS/.github/main/brand/diagrams/recovery-architecture-light.svg" width="860" alt="PaeoniaOS 图形恢复环境双层架构" />
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/PaeoniaOS/.github/main/brand/diagrams/recovery-architecture-zh-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/PaeoniaOS/.github/main/brand/diagrams/recovery-architecture-zh-light.svg" />
+    <img src="https://raw.githubusercontent.com/PaeoniaOS/.github/main/brand/diagrams/recovery-architecture-zh-light.svg" width="860" alt="PaeoniaOS 图形恢复环境双层架构" />
   </picture>
 </p>
 
