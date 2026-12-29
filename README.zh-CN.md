@@ -15,7 +15,7 @@
 </div>
 
 > [!NOTE]
-> PaeoniaOS 并非独立操作系统，只为在非原生硬件上移植 HarmonyOS 与 OpenHarmony 提供开源适配代码与工具。仓库不托管固件或预编译镜像，完整说明见 [`LEGAL.zh-CN.md`](https://github.com/PaeoniaOS/.github/blob/main/LEGAL.zh-CN.md)。
+> PaeoniaOS 并非独立操作系统，仅为 HarmonyOS 与 OpenHarmony 非原生硬件移植提供开源适配代码，不托管固件（[`LEGAL.zh-CN.md`](https://github.com/PaeoniaOS/.github/blob/main/LEGAL.zh-CN.md)）。
 
 <p align="center">
   <picture>
@@ -39,6 +39,8 @@
 ## 快速验证
 
 完整三模校验（`normal`、`asan_ubsan`、`tsan`）需安装 `clang`；默认 `make test` 亦兼容 `gcc`。
+
+CI 范围：自动校验仓库卫生与 20 个核心模块的宿主机三模测试；ARM64 交叉编译与真机联测在离线/真机流程另行完成。
 
 ```bash
 make CC=clang verify
@@ -83,4 +85,4 @@ bash scripts/fetch_f2fs_tools.sh
 ## 许可
 
 - 核心代码：[Apache-2.0](LICENSE)。`third_party/lvgl/`：[MIT](LICENSE-MIT)（裁剪记录见 `third_party/lvgl/README.md`）。`core/include/paeonia_recovery_sdf_data.h` 字标 SDF 由 `Noto Sans Medium (sha256:635d93d1131d791f) and Noto Sans Regular (sha256:478c558ea716033c) [SIL Open Font License 1.1]` 生成，仓库不含字体二进制。
-- 仅收录开源代码与配置，不含闭源二进制；提交请附带 `git commit -s`（DCO 1.1）。非官方社区项目，详见 [`LEGAL.zh-CN.md`](https://github.com/PaeoniaOS/.github/blob/main/LEGAL.zh-CN.md) 与 [`CONTRIBUTING.zh-CN.md`](https://github.com/PaeoniaOS/.github/blob/main/CONTRIBUTING.zh-CN.md)。
+合规与 DCO 1.1：[`LEGAL.zh-CN.md`](https://github.com/PaeoniaOS/.github/blob/main/LEGAL.zh-CN.md) | [`CONTRIBUTING.zh-CN.md`](https://github.com/PaeoniaOS/.github/blob/main/CONTRIBUTING.zh-CN.md)。

@@ -15,7 +15,7 @@ Hardware-independent graphical recovery environment (PaeoniaOS Recovery) in pure
 </div>
 
 > [!NOTE]
-> PaeoniaOS brings HarmonyOS and OpenHarmony to non-native hardware and is not a standalone operating system. Repositories hold only open-source code, configs, and documentation; no firmware or prebuilt images are hosted. See [`LEGAL.md`](https://github.com/PaeoniaOS/.github/blob/main/LEGAL.md).
+> PaeoniaOS is not a standalone operating system; it provides open-source porting code for HarmonyOS and OpenHarmony with zero hosted firmware ([`LEGAL.md`](https://github.com/PaeoniaOS/.github/blob/main/LEGAL.md)).
 
 <p align="center">
   <picture>
@@ -39,6 +39,8 @@ Board-specific display, touch, haptics, USB gadget, and Stage-1 routing live in 
 ## Quick Start
 
 Requires `clang` for the full three-mode sanitizer suite (`normal`, `asan_ubsan`, `tsan`). Default `make test` also builds cleanly with `gcc`.
+
+CI scope: runs hygiene and host C11 sanitizer suites across 20 core modules; ARM64 cross-builds and on-device checks are run out-of-band.
 
 ```bash
 make CC=clang verify
@@ -83,4 +85,4 @@ bash scripts/fetch_f2fs_tools.sh
 ## License
 
 - Core code: [Apache-2.0](LICENSE). `third_party/lvgl/`: [MIT](LICENSE-MIT) (pruned fonts noted in `third_party/lvgl/README.md`). Wordmark SDF header in `core/include/paeonia_recovery_sdf_data.h` is baked from `Noto Sans Medium (sha256:635d93d1131d791f) and Noto Sans Regular (sha256:478c558ea716033c) [SIL Open Font License 1.1]` with no font binaries committed.
-- Source code and configuration only; no proprietary binaries. Please sign commits with `git commit -s` (DCO 1.1). Unofficial community project; see [`LEGAL.md`](https://github.com/PaeoniaOS/.github/blob/main/LEGAL.md) and [`CONTRIBUTING.md`](https://github.com/PaeoniaOS/.github/blob/main/CONTRIBUTING.md).
+Legal & DCO 1.1: [`LEGAL.md`](https://github.com/PaeoniaOS/.github/blob/main/LEGAL.md) | [`CONTRIBUTING.md`](https://github.com/PaeoniaOS/.github/blob/main/CONTRIBUTING.md).
