@@ -9,8 +9,8 @@
  *   4. Independent `/bin/hdcd -t` with `librec_hdcd_tcp_shim.so` -> NEVER
  *      disconnects or disturbs wired USB `hdcd -u` / ACM rescue console.
  */
-#ifndef UNIOHOS_REC_WIFI_H
-#define UNIOHOS_REC_WIFI_H
+#ifndef PAEONIAOS_REC_WIFI_H
+#define PAEONIAOS_REC_WIFI_H
 
 #include <pthread.h>
 #include <stddef.h>

@@ -698,11 +698,16 @@ static int restore_misc_fd_verified(int fd,
     return err;
 }
 
-int rec_boot_ctrl_switch_slot(const char *misc_path, const char *target_slot_suffix,
-                              uint32_t nonce, char *err_buf, size_t err_cap) {
+int rec_boot_ctrl_switch_slot_tries(const char *misc_path, const char *target_slot_suffix,
+                                    uint8_t tries_remaining, uint32_t nonce,
+                                    char *err_buf, size_t err_cap) {
     if (!target_slot_suffix ||
         (strcmp(target_slot_suffix, "_a") != 0 && strcmp(target_slot_suffix, "_b") != 0)) {
         bc_set_err(err_buf, err_cap, "invalid target slot suffix");
+        return -1;
+    }
+    if (tries_remaining == 0U || tries_remaining > 7U) {
+        bc_set_err(err_buf, err_cap, "invalid BCAB tries_remaining (want 1..7)");
         return -1;
     }
     const char *path = (misc_path && misc_path[0]) ? misc_path : REC_MISC_DEFAULT_PATH;
@@ -751,9 +756,10 @@ int rec_boot_ctrl_switch_slot(const char *misc_path, const char *target_slot_suf
     memset(bcab, 0, 4U);
     memcpy(bcab, target_slot_suffix, 2U);
 
-    /* Newly switched target slot starts unverified (successful_boot=0, tries_remaining=7,
-     * priority=15, verity_corrupted=0); real OS boot marks successful_boot=1 once healthy. */
-    bcab[12 + tgt_idx * 2] = (uint8_t)(15U | (7U << 4));
+    /* Newly switched target slot starts unverified (successful_boot=0,
+     * tries_remaining=tries_remaining, priority=15, verity_corrupted=0);
+     * real OS boot marks successful_boot=1 once healthy. */
+    bcab[12 + tgt_idx * 2] = (uint8_t)(15U | ((uint8_t)(tries_remaining & 0x07U) << 4));
     bcab[12 + tgt_idx * 2 + 1] = 0U;
 
     uint32_t crc = rec_crc32_ieee(bcab, 28U);
@@ -843,6 +849,13 @@ int rec_boot_ctrl_switch_slot(const char *misc_path, const char *target_slot_suf
     }
     bc_set_err(err_buf, err_cap, "");
     return 0;
+}
+
+int rec_boot_ctrl_switch_slot(const char *misc_path, const char *target_slot_suffix,
+                              uint32_t nonce, char *err_buf, size_t err_cap) {
+    return rec_boot_ctrl_switch_slot_tries(misc_path, target_slot_suffix,
+                                           (uint8_t)REC_BCAB_DEFAULT_TRIES,
+                                           nonce, err_buf, err_cap);
 }
 
 static int check_part_magic8(const char *by_name_dir, const char *part_name, const char magic8[8]) {
@@ -1005,17 +1018,22 @@ static int rollback_misc_slot_snapshot(const char *misc_path,
     return err;
 }
 
-int rec_boot_ctrl_switch_slot_hw_ex(const char *misc_path,
-                                    const char *slot_bootable_dev,
-                                    const char *sys_root,
-                                    const char *target_slot_suffix,
-                                    uint32_t nonce,
-                                    rec_boot_ctrl_hw_step_hook_t step_hook,
-                                    void *hook_ctx,
-                                    char *err_buf, size_t err_cap) {
+int rec_boot_ctrl_switch_slot_hw_tries_ex(const char *misc_path,
+                                          const char *slot_bootable_dev,
+                                          const char *sys_root,
+                                          const char *target_slot_suffix,
+                                          uint8_t tries_remaining,
+                                          uint32_t nonce,
+                                          rec_boot_ctrl_hw_step_hook_t step_hook,
+                                          void *hook_ctx,
+                                          char *err_buf, size_t err_cap) {
     if (!target_slot_suffix ||
         (strcmp(target_slot_suffix, "_a") != 0 && strcmp(target_slot_suffix, "_b") != 0)) {
         bc_set_err(err_buf, err_cap, "invalid target slot suffix");
+        return -1;
+    }
+    if (tries_remaining == 0U || tries_remaining > 7U) {
+        bc_set_err(err_buf, err_cap, "invalid BCAB tries_remaining (want 1..7)");
         return -1;
     }
     unsigned int slot_idx = (target_slot_suffix[1] == 'b') ? 1U : 0U;
@@ -1093,7 +1111,8 @@ int rec_boot_ctrl_switch_slot_hw_ex(const char *misc_path,
     }
 
     /* 1. Update misc BCAB (0x0800) + DJBC (0x1000) -- zero physical GPT sector writes */
-    int rc = rec_boot_ctrl_switch_slot(misc_path, target_slot_suffix, nonce, err_buf, err_cap);
+    int rc = rec_boot_ctrl_switch_slot_tries(misc_path, target_slot_suffix,
+                                             tries_remaining, nonce, err_buf, err_cap);
     if (rc != 0) return rc;
     if (step_hook) step_hook(1, hook_ctx);
 
@@ -1230,6 +1249,33 @@ rollback_all: {
         bc_set_err(err_buf, err_cap, msg);
         return -14;
     }
+}
+
+int rec_boot_ctrl_switch_slot_hw_tries(const char *misc_path,
+                                       const char *slot_bootable_dev,
+                                       const char *sys_root,
+                                       const char *target_slot_suffix,
+                                       uint8_t tries_remaining,
+                                       uint32_t nonce,
+                                       char *err_buf, size_t err_cap) {
+    return rec_boot_ctrl_switch_slot_hw_tries_ex(misc_path, slot_bootable_dev, sys_root,
+                                                 target_slot_suffix, tries_remaining, nonce,
+                                                 NULL, NULL, err_buf, err_cap);
+}
+
+int rec_boot_ctrl_switch_slot_hw_ex(const char *misc_path,
+                                    const char *slot_bootable_dev,
+                                    const char *sys_root,
+                                    const char *target_slot_suffix,
+                                    uint32_t nonce,
+                                    rec_boot_ctrl_hw_step_hook_t step_hook,
+                                    void *hook_ctx,
+                                    char *err_buf, size_t err_cap) {
+    return rec_boot_ctrl_switch_slot_hw_tries_ex(misc_path, slot_bootable_dev, sys_root,
+                                                 target_slot_suffix,
+                                                 (uint8_t)REC_BCAB_DEFAULT_TRIES,
+                                                 nonce, step_hook, hook_ctx,
+                                                 err_buf, err_cap);
 }
 
 int rec_boot_ctrl_switch_slot_hw(const char *misc_path,

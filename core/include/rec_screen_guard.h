@@ -2,8 +2,8 @@
  * rec_screen_guard.h - Idle Auto-Blank (Default 30s) + Double-Tap to Wake (DT2W)
  * + Awake Slide-to-Unlock (`>= 75%` travel or `1.2s` Power Hold) Anti-Misfire FSM.
  */
-#ifndef UNIOHOS_REC_SCREEN_GUARD_H
-#define UNIOHOS_REC_SCREEN_GUARD_H
+#ifndef PAEONIAOS_REC_SCREEN_GUARD_H
+#define PAEONIAOS_REC_SCREEN_GUARD_H
 
 #include <stdint.h>
 

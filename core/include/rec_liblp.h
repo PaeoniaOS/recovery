@@ -8,8 +8,8 @@
  *   - Dual-Slot Partition Guard: permits legal `*_a` and `*_b` dynamic partitions
  *     while strictly blocking L2 bootchain, GPT, calibration, and `boot_logo`.
  */
-#ifndef UNIOHOS_REC_LIBLP_H
-#define UNIOHOS_REC_LIBLP_H
+#ifndef PAEONIAOS_REC_LIBLP_H
+#define PAEONIAOS_REC_LIBLP_H
 
 #include <stddef.h>
 #include <stdint.h>
@@ -230,8 +230,22 @@ int rec_lp_resize_partition_ex(rec_lp_metadata_t *meta, const char *part_name,
                                uint32_t peer_count,
                                char *err_buf, size_t err_cap);
 
+/* Flags for rec_lp_sync_dm_linear_ex():
+ * REC_LP_SYNC_PRESERVE_ZERO: skip DM_DEV_REMOVE/unlink for 0-extent placeholders so
+ * syncing both active and inactive A/B super slot tables preserves peer mappings. */
+#define REC_LP_SYNC_PRESERVE_ZERO 1U
+
 /* Map all non-empty safe logical partitions (`*_a` & `*_b`) to `/dev/block/mapper/<name>` via
  * `/dev/mapper/control` (or invoke `test_hook` when `dm_ctrl_path == NULL`). */
+int rec_lp_sync_dm_linear_ex(const rec_lp_metadata_t *meta,
+                             const char *super_block_path,
+                             const char *dm_ctrl_path,
+                             const char *dev_dir,
+                             const char *mapper_dir,
+                             rec_dm_map_hook_t test_hook,
+                             void *user_ctx,
+                             uint32_t sync_flags,
+                             uint32_t *out_mapped_count);
 int rec_lp_sync_dm_linear(const rec_lp_metadata_t *meta,
                           const char *super_block_path,
                           const char *dm_ctrl_path,

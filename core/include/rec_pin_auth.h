@@ -12,8 +12,8 @@
  *        Next-Boot SELinux Phase-1 Rescue Toggle, Type `"yes"` Factory Reset, Log Viewer)
  *        is PERMANENTLY UNLOCKED even before PIN entry, making self-brick impossible.
  */
-#ifndef UNIOHOS_REC_PIN_AUTH_H
-#define UNIOHOS_REC_PIN_AUTH_H
+#ifndef PAEONIAOS_REC_PIN_AUTH_H
+#define PAEONIAOS_REC_PIN_AUTH_H
 
 #include <stddef.h>
 #include <stdint.h>

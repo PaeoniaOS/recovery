@@ -2,8 +2,8 @@
  * rec_i18n.h - 100% Bilingual (Simplified Chinese / English) String Table
  * for PaeoniaOS Recovery. Concise natural labels, zero U+00B7 characters.
  */
-#ifndef UNIOHOS_REC_I18N_H
-#define UNIOHOS_REC_I18N_H
+#ifndef PAEONIAOS_REC_I18N_H
+#define PAEONIAOS_REC_I18N_H
 
 #include <stddef.h>
 

@@ -4,8 +4,8 @@
  *   - IEEE 802.3 CRC32 & Constant-Time Memory Comparison
  *   - Zero-Heap RSA-4096 PKCS#1 v1.5 & PSS (SHA-256 / MGF1) Verifier
  */
-#ifndef UNIOHOS_REC_CRYPTO_H
-#define UNIOHOS_REC_CRYPTO_H
+#ifndef PAEONIAOS_REC_CRYPTO_H
+#define PAEONIAOS_REC_CRYPTO_H
 
 #include <stddef.h>
 #include <stdint.h>

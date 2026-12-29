@@ -5,15 +5,16 @@
  * Guarantees:
  *   - Strict allowlist collection (pstore, dmesg, recovery *.log, read-only /data logs)
  *   - Explicit defense-in-depth denylist (never touches sms, contacts, photos,
- *     /data/app/el2, or raw calibration partitions nvdata/persist/fsg/efs)
+ *     /data/app/el2, location_keys*, private keys/credentials, or raw calibration
+ *     partitions nvdata/persist/fsg/efs)
  *   - Symlink-safe traversal (`openat(..., O_NOFOLLOW | O_DIRECTORY)` + `fstat` S_ISREG)
  *   - Bounded per-file and total byte budgets to prevent OOM or tmpfs exhaustion
  *   - Graceful `DATA_LOCKED_OR_UNMOUNTED` handling when /data is unmounted or fscrypt-locked
- *   - Deterministic 16-category pure-local redaction engine (zero external dependencies)
- *   - Self-contained POSIX ustar + RFC 1952 gzip (RFC 1951 DEFLATE) `.tar.gz` writer
+ *   - Deterministic 23-category pure-local redaction engine (zero external dependencies)
+ *   - Top-level readable `SUMMARY.txt` plus self-contained POSIX ustar + RFC 1952 gzip `.tar.gz` writer
  */
-#ifndef UNIOHOS_REC_LOG_EXPORT_H
-#define UNIOHOS_REC_LOG_EXPORT_H
+#ifndef PAEONIAOS_REC_LOG_EXPORT_H
+#define PAEONIAOS_REC_LOG_EXPORT_H
 
 #include <stddef.h>
 #include <stdint.h>
@@ -62,6 +63,14 @@ typedef struct {
     uint64_t auth_token;
     uint64_t private_key_block;
     uint64_t total;
+    /* Extended alignment categories appended after `total` for prefix ABI compatibility. */
+    uint64_t password;
+    uint64_t cookie;
+    uint64_t sno;
+    uint64_t cta_code;
+    uint64_t fingerprint_uid;
+    uint64_t camera_fuse_id;
+    uint64_t api_key;
 } rec_sanitize_stats_t;
 
 typedef void (*rec_log_export_progress_cb_t)(uint32_t pct,
@@ -108,16 +117,17 @@ typedef struct {
     rec_sanitize_stats_t sanitize;
 } rec_log_export_result_t;
 
-/* Recompute `st->total` from the 16 individual redaction category counters. */
+/* Recompute `st->total` from all 23 individual redaction category counters. */
 uint64_t rec_sanitize_stats_total(const rec_sanitize_stats_t *st);
 
 /* Accumulate `src` category counts into `dst` and update `dst->total`. */
 void rec_sanitize_stats_add(rec_sanitize_stats_t *dst, const rec_sanitize_stats_t *src);
 
-/* Returns 1 if path contains traversal, control bytes, or forbidden PII/calibration segments. */
+/* Returns 1 if path contains traversal, control bytes, or forbidden PII/calibration/credential segments. */
 int rec_log_export_is_forbidden_path(const char *path);
 
-/* Pure local 16-category log sanitizer. Caller must `free(*out_buf)` on return 0.
+/* Pure local 23-category log sanitizer (always enabled, linear-time, NUL-safe).
+ * Caller must `free(*out_buf)` on return 0.
  * If `stats` is non-NULL, counts are ACCUMULATED into `*stats` (zero beforehand for fresh count). */
 int rec_log_sanitize_buffer(const char *in, size_t in_len,
                             char **out_buf, size_t *out_len,

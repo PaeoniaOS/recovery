@@ -5,8 +5,8 @@
  * Avoidance, Safe `128px` Corner Margins, Dual-Slot Preflight, 3-State Native
  * `HDC Sideload`, Per-Partition `MS_REMOUNT`, File Manager & Humanized Terminal).
  */
-#ifndef UNIOHOS_REC_UI_H
-#define UNIOHOS_REC_UI_H
+#ifndef PAEONIAOS_REC_UI_H
+#define PAEONIAOS_REC_UI_H
 
 #include "rec_boot_ctrl.h"
 #include "rec_file_mgr.h"

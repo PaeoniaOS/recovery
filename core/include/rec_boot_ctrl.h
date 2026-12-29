@@ -7,8 +7,8 @@
  *      Strictly disjoint from BCB (0x0000..0x07FF), BCAB (0x0800..0x0FFF), and
  *      telemetry journals (>= 0x300000).
  */
-#ifndef UNIOHOS_REC_BOOT_CTRL_H
-#define UNIOHOS_REC_BOOT_CTRL_H
+#ifndef PAEONIAOS_REC_BOOT_CTRL_H
+#define PAEONIAOS_REC_BOOT_CTRL_H
 
 #include <stddef.h>
 #include <stdint.h>
@@ -79,6 +79,9 @@ int rec_bcb_parse(const rec_bcb_msg_t *msg, rec_bcb_parsed_t *out_parsed);
 #define REC_SLOT_RESOLVE_UNKNOWN  (-2)
 #define REC_SLOT_RESOLVE_CONFLICT (-3)
 
+#define REC_BCAB_DEFAULT_TRIES    7U
+#define REC_BCAB_AUTO_OTA_TRIES   3U
+
 /* DJBC (misc + 0x1000) & BCAB (misc + 0x0800) Safe Slot Control (Zero Physical GPT Writes) */
 int djbc_pack_block(const djbc_block_t *in, uint8_t out_raw[DJBC_BLOCK_SIZE]);
 int djbc_unpack_block(const uint8_t raw[DJBC_BLOCK_SIZE], djbc_block_t *out);
@@ -108,10 +111,29 @@ typedef struct {
 int rec_bcab_read_active_slot(const char *misc_path, char out_slot_suffix[4]);
 int rec_boot_ctrl_inspect_slot(const char *by_name_dir, const char *super_path,
                                char slot_char, rec_slot_health_t *out_health);
+int rec_boot_ctrl_switch_slot_tries(const char *misc_path, const char *target_slot_suffix,
+                                    uint8_t tries_remaining, uint32_t nonce,
+                                    char *err_buf, size_t err_cap);
 int rec_boot_ctrl_switch_slot(const char *misc_path, const char *target_slot_suffix,
                               uint32_t nonce, char *err_buf, size_t err_cap);
 typedef void (*rec_boot_ctrl_hw_step_hook_t)(int step, void *user_ctx);
 
+int rec_boot_ctrl_switch_slot_hw_tries_ex(const char *misc_path,
+                                          const char *slot_bootable_dev,
+                                          const char *sys_root,
+                                          const char *target_slot_suffix,
+                                          uint8_t tries_remaining,
+                                          uint32_t nonce,
+                                          rec_boot_ctrl_hw_step_hook_t step_hook,
+                                          void *hook_ctx,
+                                          char *err_buf, size_t err_cap);
+int rec_boot_ctrl_switch_slot_hw_tries(const char *misc_path,
+                                       const char *slot_bootable_dev,
+                                       const char *sys_root,
+                                       const char *target_slot_suffix,
+                                       uint8_t tries_remaining,
+                                       uint32_t nonce,
+                                       char *err_buf, size_t err_cap);
 int rec_boot_ctrl_switch_slot_hw_ex(const char *misc_path,
                                     const char *slot_bootable_dev,
                                     const char *sys_root,

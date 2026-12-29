@@ -3,8 +3,8 @@
  * (`Internal Storage` / `Root` / `Data` / `USB OTG`, Directory Navigation,
  * Copy, Move, Rename, Delete, `chmod`, and `.img`/`.zip`/`.sota` Jump-to-Flash).
  */
-#ifndef UNIOHOS_REC_FILE_MGR_H
-#define UNIOHOS_REC_FILE_MGR_H
+#ifndef PAEONIAOS_REC_FILE_MGR_H
+#define PAEONIAOS_REC_FILE_MGR_H
 
 #include "rec_storage_box.h"
 

@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0
  * test_recovery_core.c - Standalone chipset-agnostic 3-mode host unit test suite
- * (`Normal`, `ASan+UBSan+LSan`, `TSan`) for `uniohos-recovery` (`core/` + LVGL v9.2).
+ * (`Normal`, `ASan+UBSan+LSan`, `TSan`) for `paeoniaos-recovery` (`core/` + LVGL v9.2).
  *
  * Strictly zero XRING O1 / platform headers or source dependencies.
  * Verifies all 17 core modules with `failed == 0` and `fd_delta == 0`.
@@ -902,7 +902,7 @@ static void test_protocols_storage_and_ota(const char *td) {
     int fd = open(f1, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
     CHECK(fd >= 0, "create temp file for file manager test");
     if (fd >= 0) {
-        ssize_t wr = write(fd, "uniohos", 7U);
+        ssize_t wr = write(fd, "paeonia", 7U);
         (void)wr;
         close(fd);
     }
@@ -2405,7 +2405,7 @@ extern int rec_storage_extract_zip_fd_ex(int zfd, const char *dest_dir,
                                          uint64_t max_file_bytes,
                                          uint64_t max_total_bytes,
                                          uint32_t max_entries,
-                                         int *out_has_uniohos_mod,
+                                         int *out_has_paeoniaos_mod,
                                          int *out_has_update_binary,
                                          char *out_sota_entry, size_t sota_cap);
 extern void rec_term_exec_sh_or_exit(const char *sh_path, char *const argv[], char *const envp[]);
@@ -2821,14 +2821,14 @@ static void test_rfc1951_inflate_zip_and_term_fail(const char *td) {
         /* 3a. Deflated module ZIP (fixed + dynamic + stored + empty + benign foo..bar.txt + bit-3 descriptor) */
         const char *stored_txt = "hello-stored";
         const core_zip_item_t ok_items[] = {
-            { (const uint8_t *)"uniohos-module/", 15U, 0U, 0U, 0x0314U, 0x41ED0000U, 0U, NULL, 0U, 0U },
-            { (const uint8_t *)"uniohos-module/install.sh", 25U, 8U, 0x0008U, 0x0314U, 0x81ED0000U,
+            { (const uint8_t *)"paeoniaos-module/", 17U, 0U, 0U, 0x0314U, 0x41ED0000U, 0U, NULL, 0U, 0U },
+            { (const uint8_t *)"paeoniaos-module/install.sh", 27U, 8U, 0x0008U, 0x0314U, 0x81ED0000U,
               0xebbf5148U, kShFixed, (uint32_t)sizeof(kShFixed), 58U },
-            { (const uint8_t *)"uniohos-module/dyn.bin", 22U, 8U, 0U, 0x0314U, 0x81A40000U,
+            { (const uint8_t *)"paeoniaos-module/dyn.bin", 24U, 8U, 0U, 0x0314U, 0x81A40000U,
               0x58707804U, kDynLz, (uint32_t)sizeof(kDynLz), 235U },
-            { (const uint8_t *)"uniohos-module/foo..bar.txt", 27U, 0U, 0U, 0x0314U, 0x81A40000U,
+            { (const uint8_t *)"paeoniaos-module/foo..bar.txt", 29U, 0U, 0U, 0x0314U, 0x81A40000U,
               rec_crc32_ieee((const uint8_t *)stored_txt, 12U), (const uint8_t *)stored_txt, 12U, 12U },
-            { (const uint8_t *)"uniohos-module/empty.dat", 24U, 8U, 0U, 0x0314U, 0x81A40000U,
+            { (const uint8_t *)"paeoniaos-module/empty.dat", 26U, 8U, 0U, 0x0314U, 0x81A40000U,
               0U, kEmptyDef, 2U, 0U },
         };
         snprintf(zfile, sizeof(zfile), "%s/ok_deflate.zip", zroot);
@@ -2838,7 +2838,7 @@ static void test_rfc1951_inflate_zip_and_term_fail(const char *td) {
         CHECK(rec_storage_install_zip_package(zfile, NULL, 0, NULL, stage, st_msg, sizeof(st_msg)) == 0,
               "install deflated module zip succeeds in-process with O_CLOEXEC");
         char marker[1320];
-        snprintf(marker, sizeof(marker), "%s/uniohos-module/marker.txt", stage);
+        snprintf(marker, sizeof(marker), "%s/paeoniaos-module/marker.txt", stage);
         CHECK(access(marker, R_OK) == 0, "deflated install.sh executed and created marker");
 
         /* 3b. CRC32 1-bit tamper on deflated entry AND non-zero CRC on 0-byte entry */
@@ -2853,7 +2853,7 @@ static void test_rfc1951_inflate_zip_and_term_fail(const char *td) {
               "rejects 1-bit CRC32 tamper on deflated entry");
         if (zfd >= 0) close(zfd);
         char leaked[1320];
-        snprintf(leaked, sizeof(leaked), "%s/uniohos-module/dyn.bin", stage);
+        snprintf(leaked, sizeof(leaked), "%s/paeoniaos-module/dyn.bin", stage);
         CHECK(access(leaked, F_OK) != 0, "unlinks partial file after CRC32 failure");
 
         core_zip_item_t bad_empty_crc = ok_items[4];
@@ -3135,7 +3135,7 @@ static void test_rfc1951_inflate_zip_and_term_fail(const char *td) {
                   "fails with -5 when 2nd entry fails CRC32");
             if (zfd >= 0) close(zfd);
             char rb_f1[1340];
-            snprintf(rb_f1, sizeof(rb_f1), "%s/uniohos-module/foo..bar.txt", rstage);
+            snprintf(rb_f1, sizeof(rb_f1), "%s/paeoniaos-module/foo..bar.txt", rstage);
             CHECK(access(rb_f1, F_OK) != 0, "atomic rollback unlinks earlier entry after later CRC32 failure");
 
             /* DOS host_os special file S_IFIFO rejected unconditionally */
@@ -3322,9 +3322,9 @@ static void test_rfc1951_inflate_zip_and_term_fail(const char *td) {
             close(pfd[0]);
             (void)dup2(pfd[1], STDERR_FILENO);
             close(pfd[1]);
-            char *av[] = { "/nonexistent/uniohos_sh", "-c", "true", NULL };
+            char *av[] = { "/nonexistent/paeoniaos_sh", "-c", "true", NULL };
             char *ev[] = { "PATH=/bin", NULL };
-            rec_term_exec_sh_or_exit("/nonexistent/uniohos_sh", av, ev);
+            rec_term_exec_sh_or_exit("/nonexistent/paeoniaos_sh", av, ev);
         }
         close(pfd[1]);
         char ebuf[256];
@@ -4321,7 +4321,7 @@ static void test_codex_2p0_8p1_adversarial(const char *td) {
                 (void)mkdir(fb_stg, 0755);
                 snprintf(f1, sizeof(f1), "%s/boot_b.img", fb_stg); core_write_str(f1, "BOOTDATA", 0644);
                 snprintf(f2, sizeof(f2), "%s/SHA256SUMS", fb_stg); core_write_str(f2, "0000  boot_b.img\n", 0644);
-                snprintf(f3, sizeof(f3), "%s/manifest.txt", fb_stg); core_write_str(f3, "format=uniohos-backup-v1\n", 0644);
+                snprintf(f3, sizeof(f3), "%s/manifest.txt", fb_stg); core_write_str(f3, "format=paeoniaos-backup-v1\n", 0644);
 
                 /* (a) Pre-existing EMPTY dst_dir MUST NOT be replaced (inode preserved, rc == -2) */
                 CHECK(mkdir(fb_dst, 0700) == 0, "P1-02(fb): create pre-existing empty dst_dir");
@@ -4844,14 +4844,14 @@ static void test_paeonia_rebrand_and_wcag(const char *td) {
           strstr(sum_buf, "engine=paeoniaos-c-sanitizer-v1") != NULL,
           "log export sanitization summary carries PaeoniaOS header & engine tag");
 
-    /* Verify rec_storage_box passes BOTH PAEONIA_RECOVERY=23 and UNIOHOS_RECOVERY=23 */
+    /* Verify rec_storage_box passes PAEONIA_RECOVERY=23 (legacy UNIOHOS_RECOVERY removed) */
     {
         static const char kEnvScript[] =
             "#!/bin/sh\nprintf '%s|%s\\n' \"$PAEONIA_RECOVERY\" \"$UNIOHOS_RECOVERY\" > \"$0.env\"\n";
         size_t slen = strlen(kEnvScript);
         const core_zip_item_t env_items[] = {
-            { (const uint8_t *)"uniohos-module/", 15U, 0U, 0U, 0x0314U, 0x41ED0000U, 0U, NULL, 0U, 0U },
-            { (const uint8_t *)"uniohos-module/install.sh", 25U, 0U, 0U, 0x0314U, 0x81ED0000U,
+            { (const uint8_t *)"paeoniaos-module/", 17U, 0U, 0U, 0x0314U, 0x41ED0000U, 0U, NULL, 0U, 0U },
+            { (const uint8_t *)"paeoniaos-module/install.sh", 27U, 0U, 0U, 0x0314U, 0x81ED0000U,
               rec_crc32_ieee((const uint8_t *)kEnvScript, slen),
               (const uint8_t *)kEnvScript, (uint32_t)slen, (uint32_t)slen },
         };
@@ -4860,7 +4860,7 @@ static void test_paeonia_rebrand_and_wcag(const char *td) {
         (void)mkdir(zroot, 0755);
         snprintf(zfile, sizeof(zfile), "%s/env.zip", zroot);
         snprintf(stage, sizeof(stage), "%s/stage", zroot);
-        snprintf(envf, sizeof(envf), "%s/uniohos-module/install.sh.env", stage);
+        snprintf(envf, sizeof(envf), "%s/paeoniaos-module/install.sh.env", stage);
         int env_ok = 0;
         if (core_write_std_zip(zfile, env_items, 2U, NULL, NULL) == 0 &&
             rec_storage_install_zip_package(zfile, NULL, 0, NULL, stage, st_msg, sizeof(st_msg)) == 0) {
@@ -4869,15 +4869,15 @@ static void test_paeonia_rebrand_and_wcag(const char *td) {
                 char ebuf[32] = {0};
                 ssize_t nr = read(efd, ebuf, sizeof(ebuf) - 1U);
                 close(efd);
-                if (nr == 6 && strcmp(ebuf, "23|23\n") == 0) env_ok = 1;
+                if (nr == 4 && strcmp(ebuf, "23|\n") == 0) env_ok = 1;
             }
         }
-        CHECK(env_ok == 1, "module install.sh receives both PAEONIA_RECOVERY=23 and UNIOHOS_RECOVERY=23");
+        CHECK(env_ok == 1, "module install.sh receives PAEONIA_RECOVERY=23 and no legacy env");
         (void)unlink(envf);
         char sf[1320];
-        snprintf(sf, sizeof(sf), "%s/uniohos-module/install.sh", stage);
+        snprintf(sf, sizeof(sf), "%s/paeoniaos-module/install.sh", stage);
         (void)unlink(sf);
-        snprintf(sf, sizeof(sf), "%s/uniohos-module", stage);
+        snprintf(sf, sizeof(sf), "%s/paeoniaos-module", stage);
         (void)rmdir(sf);
         (void)rmdir(stage);
         (void)unlink(zfile);
@@ -4957,7 +4957,7 @@ int main(void) {
     const char *tmp_base = getenv("TMPDIR");
     if (!tmp_base || !tmp_base[0] || strlen(tmp_base) > 960U) tmp_base = "/tmp";
     char tmpl[1024];
-    snprintf(tmpl, sizeof(tmpl), "%s/uniohos_core_test_XXXXXX", tmp_base);
+    snprintf(tmpl, sizeof(tmpl), "%s/paeoniaos_core_test_XXXXXX", tmp_base);
     char *td = mkdtemp(tmpl);
     if (!td) {
         fprintf(stderr, "mkdtemp failed\n");

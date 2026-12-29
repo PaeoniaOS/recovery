@@ -175,9 +175,11 @@ uint64_t rec_sanitize_stats_total(const rec_sanitize_stats_t *st) {
     if (!st) return 0ULL;
     return st->imei + st->imsi + st->iccid + st->serial_sn +
            st->udid + st->phone + st->email + st->wifi_ssid +
-           st->wifi_bssid + st->wifi_psk_pass + st->mac_addr +
-           st->public_ipv4 + st->ipv6 + st->geo_coord +
-           st->auth_token + st->private_key_block;
+           st->wifi_bssid + st->wifi_psk_pass + st->password +
+           st->mac_addr + st->public_ipv4 + st->ipv6 + st->geo_coord +
+           st->auth_token + st->cookie + st->private_key_block +
+           st->sno + st->cta_code + st->fingerprint_uid +
+           st->camera_fuse_id + st->api_key;
 }
 
 void rec_sanitize_stats_add(rec_sanitize_stats_t *dst, const rec_sanitize_stats_t *src) {
@@ -192,12 +194,19 @@ void rec_sanitize_stats_add(rec_sanitize_stats_t *dst, const rec_sanitize_stats_
     dst->wifi_ssid         += src->wifi_ssid;
     dst->wifi_bssid        += src->wifi_bssid;
     dst->wifi_psk_pass     += src->wifi_psk_pass;
+    dst->password          += src->password;
     dst->mac_addr          += src->mac_addr;
     dst->public_ipv4       += src->public_ipv4;
     dst->ipv6              += src->ipv6;
     dst->geo_coord         += src->geo_coord;
     dst->auth_token        += src->auth_token;
+    dst->cookie            += src->cookie;
     dst->private_key_block += src->private_key_block;
+    dst->sno               += src->sno;
+    dst->cta_code          += src->cta_code;
+    dst->fingerprint_uid   += src->fingerprint_uid;
+    dst->camera_fuse_id    += src->camera_fuse_id;
+    dst->api_key           += src->api_key;
     dst->total              = rec_sanitize_stats_total(dst);
 }
 
@@ -219,9 +228,10 @@ int rec_log_format_sanitize_summary(const rec_sanitize_stats_t *stats,
         buf, cap,
         "=== PaeoniaOS Local Sanitization Summary ===\n"
         "engine=paeoniaos-c-sanitizer-v1\n"
+        "categories=23\n"
         "policy_ipv4_private=PRESERVED (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 127.0.0.0/8, 169.254.0.0/16)\n"
         "policy_ipv4_public=REDACTED\n"
-        "policy_excluded_sources=sms,contacts,photos,dcim,/data/app/el2,nvdata,nvcfg,persist,fsg,efs,recovery_pin.hash,binary_archives\n"
+        "policy_excluded_sources=sms,contacts,photos,dcim,/data/app/el2,nvdata,nvcfg,persist,fsg,efs,location_keys,recovery_pin.hash,private_keys,binary_archives\n"
         "imei=%llu\n"
         "imsi=%llu\n"
         "iccid=%llu\n"
@@ -232,12 +242,19 @@ int rec_log_format_sanitize_summary(const rec_sanitize_stats_t *stats,
         "wifi_ssid=%llu\n"
         "wifi_bssid=%llu\n"
         "wifi_psk_pass=%llu\n"
+        "password=%llu\n"
         "mac_addr=%llu\n"
         "public_ipv4=%llu\n"
         "ipv6=%llu\n"
         "geo_coord=%llu\n"
         "auth_token=%llu\n"
+        "cookie=%llu\n"
         "private_key_block=%llu\n"
+        "sno=%llu\n"
+        "cta_code=%llu\n"
+        "fingerprint_uid=%llu\n"
+        "camera_fuse_id=%llu\n"
+        "api_key=%llu\n"
         "total_redactions=%llu\n",
         (unsigned long long)stats->imei,
         (unsigned long long)stats->imsi,
@@ -249,12 +266,19 @@ int rec_log_format_sanitize_summary(const rec_sanitize_stats_t *stats,
         (unsigned long long)stats->wifi_ssid,
         (unsigned long long)stats->wifi_bssid,
         (unsigned long long)stats->wifi_psk_pass,
+        (unsigned long long)stats->password,
         (unsigned long long)stats->mac_addr,
         (unsigned long long)stats->public_ipv4,
         (unsigned long long)stats->ipv6,
         (unsigned long long)stats->geo_coord,
         (unsigned long long)stats->auth_token,
+        (unsigned long long)stats->cookie,
         (unsigned long long)stats->private_key_block,
+        (unsigned long long)stats->sno,
+        (unsigned long long)stats->cta_code,
+        (unsigned long long)stats->fingerprint_uid,
+        (unsigned long long)stats->camera_fuse_id,
+        (unsigned long long)stats->api_key,
         (unsigned long long)total);
     if (n < 0 || (size_t)n >= cap) return -1;
     return n;
@@ -335,6 +359,61 @@ static int ends_with_ci(const char *s, const char *suf) {
 
 /* ==================== Forbidden Path & Binary Filters ==================== */
 
+static int seg_contains_ci(const char *seg, size_t seg_len, const char *needle) {
+    size_t nlen = strlen(needle);
+    if (nlen == 0U || nlen > seg_len) return 0;
+    for (size_t i = 0U; i + nlen <= seg_len; ++i) {
+        if (ci_eq_n(seg + i, needle, nlen)) return 1;
+    }
+    return 0;
+}
+
+static int seg_starts_with_ci(const char *seg, size_t seg_len, const char *prefix) {
+    size_t plen = strlen(prefix);
+    if (plen > seg_len) return 0;
+    return ci_eq_n(seg, prefix, plen);
+}
+
+static int matches_key_ext(const char *seg, size_t eff_len) {
+    static const char *const kKeyExts[] = {
+        ".pem", ".key", ".p12", ".pfx", ".jks", ".der", ".cer", ".crt", ".hash",
+        ".keystore", ".ks", ".bks", ".kdb", ".kdbx", ".ovpn", ".ppk",
+        ".secret", ".token", ".cred", ".creds", ".gpg", ".pgp", ".asc",
+        ".pkcs8", ".pkcs12", ".csr"
+    };
+    for (size_t i = 0; i < sizeof(kKeyExts) / sizeof(kKeyExts[0]); ++i) {
+        size_t el = strlen(kKeyExts[i]);
+        if (eff_len > el && ci_eq_n(seg + eff_len - el, kKeyExts[i], el)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int has_forbidden_key_ext(const char *seg, size_t seg_len) {
+    static const char *const kWrapSufs[] = {
+        ".default", ".bak", ".old", ".orig", ".tmp", ".example", ".txt", ".log", ".json"
+    };
+
+    size_t eff_len = seg_len;
+    while (eff_len >= 4U) {
+        if (matches_key_ext(seg, eff_len)) {
+            return 1;
+        }
+        int stripped = 0;
+        for (size_t i = 0; i < sizeof(kWrapSufs) / sizeof(kWrapSufs[0]); ++i) {
+            size_t sl = strlen(kWrapSufs[i]);
+            if (eff_len > sl && ci_eq_n(seg + eff_len - sl, kWrapSufs[i], sl)) {
+                eff_len -= sl;
+                stripped = 1;
+                break;
+            }
+        }
+        if (!stripped) break;
+    }
+    return matches_key_ext(seg, eff_len);
+}
+
 int rec_log_export_is_forbidden_path(const char *path) {
     if (!path || !path[0]) return 1;
     for (const char *p = path; *p; ++p) {
@@ -344,12 +423,24 @@ int rec_log_export_is_forbidden_path(const char *path) {
 
     static const char *const kBadSegs[] = {
         "..", "el2", "el3", "el4",
-        "sms", "mms", "contacts", "contactsdata", "calllog",
+        "sms", "mms", "contacts", "contactsdata", "calllog", "call_log",
         "dcim", "pictures", "photos", "gallery", "camera", "screenshots",
         "nvdata", "nvcfg", "nvram", "persist", "fsg", "efs",
         "modemst1", "modemst2", "fsc", "proinfo", "protect1", "protect2",
+        "protect_f", "protect_s", "modem_nv", "calib_raw", "calibration",
+        "frp", "tee_rpmb", "log_agent_state",
         "recovery_pin.hash", "keystore", "huks", "huks_service",
-        "user_de", "appdata", "accounts", "wallets"
+        "user_de", "appdata", "accounts", "wallets",
+        "credentials", "credential", "secrets", "ssh", ".ssh", ".gnupg",
+        "location_keys", "location_keys.json", "location_keys.json.default",
+        "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa",
+        "authorized_keys", "known_hosts", "private_key", "private_keys",
+        "privkey", "keybox", "keybox.xml", "strongbox", "attestation_key",
+        "shadow", "gshadow", "netrc", ".netrc", "cookies", "cookies.sqlite"
+    };
+    static const char *const kBadPrefixes[] = {
+        "location_keys", "id_rsa.", "id_ed25519.", "id_ecdsa.", "id_dsa.",
+        "keybox.", "recovery_pin."
     };
 
     const char *p = path;
@@ -364,17 +455,19 @@ int rec_log_export_is_forbidden_path(const char *path) {
                 return 1;
             }
         }
-        /* Reject credential / key files by extension in any segment */
-        if (seg_len >= 4U) {
-            static const char *const kKeyExts[] = {
-                ".pem", ".key", ".p12", ".pfx", ".jks", ".der", ".cer", ".crt", ".hash"
-            };
-            for (size_t i = 0; i < sizeof(kKeyExts) / sizeof(kKeyExts[0]); ++i) {
-                size_t el = strlen(kKeyExts[i]);
-                if (seg_len > el && ci_eq_n(seg_start + seg_len - el, kKeyExts[i], el)) {
-                    return 1;
-                }
+        for (size_t i = 0; i < sizeof(kBadPrefixes) / sizeof(kBadPrefixes[0]); ++i) {
+            if (seg_starts_with_ci(seg_start, seg_len, kBadPrefixes[i])) {
+                return 1;
             }
+        }
+        if (seg_contains_ci(seg_start, seg_len, "location_keys") ||
+            seg_contains_ci(seg_start, seg_len, "private_key") ||
+            seg_contains_ci(seg_start, seg_len, "privkey")) {
+            return 1;
+        }
+        /* Reject credential / key files by extension (including wrapped variants like .pem.bak) */
+        if (seg_len >= 4U && has_forbidden_key_ext(seg_start, seg_len)) {
+            return 1;
         }
     }
     return 0;
@@ -425,7 +518,7 @@ static int is_binary_payload(const uint8_t *buf, size_t len) {
     return 0;
 }
 
-/* ==================== 16-Category Deterministic Sanitizer ==================== */
+/* ==================== 23-Category Deterministic Sanitizer ==================== */
 
 static int luhn_valid(const char *digits, size_t n) {
     if (n < 2U) return 0;
@@ -445,9 +538,32 @@ static int luhn_valid(const char *digits, size_t n) {
     return (sum % 10) == 0;
 }
 
+static int match_redacted_marker_at(const char *s, size_t lim, size_t pos, size_t *out_end) {
+    if (pos >= lim || lim - pos < 12U) return 0;
+    if (memcmp(s + pos, "[REDACTED:", 10U) != 0) return 0;
+    size_t m = pos + 10U;
+    while (m < lim &&
+           ((s[m] >= 'A' && s[m] <= 'Z') ||
+            (s[m] >= '0' && s[m] <= '9') ||
+            s[m] == '_')) {
+        m++;
+    }
+    if (m > pos + 10U && m < lim && s[m] == ']') {
+        *out_end = m + 1U;
+        return 1;
+    }
+    return 0;
+}
+
+static int is_exact_redacted_marker(const char *v, size_t vlen) {
+    /* Accept only a complete standalone `[REDACTED:<UPPER_TAG>]` marker with zero trailing bytes. */
+    size_t end = 0U;
+    return match_redacted_marker_at(v, vlen, 0U, &end) && end == vlen;
+}
+
 static int is_placeholder_val(const char *v, size_t vlen) {
     if (vlen == 0U) return 1;
-    if (vlen >= 10U && strncmp(v, "[REDACTED:", 10U) == 0) return 1;
+    if (is_exact_redacted_marker(v, vlen)) return 1;
     static const char *const kSkip[] = {
         "null", "(null)", "<null>", "none", "<none>", "true", "false",
         "empty", "<empty>", "unknown", "<unknown>", "<hidden>",
@@ -504,9 +620,51 @@ static int find_pem_priv_marker(const char *s, size_t len, size_t start,
 }
 
 static int is_unquoted_val_stop(char c) {
-    return c == ' ' || c == '\t' || c == '\r' || c == '\n' ||
+    return c == '\0' || c == ' ' || c == '\t' || c == '\r' || c == '\n' ||
            c == ',' || c == ';' || c == '&' || c == '}' ||
            c == ']' || c == ')' || c == '>' || c == '"' || c == '\'';
+}
+
+enum {
+    KV_FLAG_NONE            = 0U,
+    KV_FLAG_HEADER          = (1U << 0), /* Unquoted header key consumes to \r/\n/\0 (ignores inner quotes/braces) */
+    KV_FLAG_UNCLOSED_REDACT = (1U << 1), /* Missing closing quote redacts to scan_lim/\r/\n/\0 */
+    KV_FLAG_STOP_ID         = (1U << 2), /* Unquoted stops at non-[A-Za-z0-9_-] */
+    KV_FLAG_STOP_ID_COLON   = (1U << 3), /* Unquoted stops at non-[A-Za-z0-9_:-] */
+    KV_FLAG_STOP_VER        = (1U << 4), /* Unquoted stops at non-[0-9.] */
+    KV_FLAG_ALLOW_SPACE     = (1U << 5), /* Allow spaces in unquoted value (pair with bounded max_val_scan) */
+    KV_FLAG_SKIP_SLASH_LEAD = (1U << 6)  /* Fast-return empty value when starting with '/' (for Unix pwd paths) */
+};
+
+typedef struct {
+    size_t no_rbracket_start;
+    size_t no_rbracket_end;
+    size_t no_gt_start;
+    size_t no_gt_end;
+} line_scan_memo_t;
+
+static inline void memo_init(line_scan_memo_t *m) {
+    m->no_rbracket_start = SIZE_MAX;
+    m->no_rbracket_end = 0U;
+    m->no_gt_start = SIZE_MAX;
+    m->no_gt_end = 0U;
+}
+
+static inline int kv_stop_char(char c, unsigned flags) {
+    if (c == '\0' || c == '\r' || c == '\n') return 1;
+    if (flags & KV_FLAG_STOP_ID) {
+        return !(is_aln(c) || c == '-' || c == '_');
+    }
+    if (flags & KV_FLAG_STOP_ID_COLON) {
+        return !(is_aln(c) || c == '-' || c == '_' || c == ':');
+    }
+    if (flags & KV_FLAG_STOP_VER) {
+        return !(is_dig(c) || c == '.');
+    }
+    if (flags & KV_FLAG_ALLOW_SPACE) {
+        return c == '"' || c == '\'' || c == '}' || c == ']';
+    }
+    return is_unquoted_val_stop(c);
 }
 
 /* Match key (with optional surrounding JSON quotes or getprop `[key]: [val]`) + `=` or `:`. */
@@ -517,10 +675,11 @@ typedef struct {
     char quote;        /* '"', '\'', '[', or '\0' */
 } kv_match_t;
 
-static int match_kv_list(const char *s, size_t len, size_t pos,
-                         const char *const *keys, size_t nkeys,
-                         int allow_space_in_unquoted_hdr,
-                         kv_match_t *out) {
+static int match_kv_list_ex(const char *s, size_t len, size_t pos,
+                            const char *const *keys, size_t nkeys,
+                            unsigned flags, size_t max_val_scan,
+                            line_scan_memo_t *memo,
+                            kv_match_t *out) {
     size_t p = pos;
     char kwrap = '\0';
     if (p < len && (s[p] == '"' || s[p] == '\'' || s[p] == '[')) {
@@ -535,7 +694,7 @@ static int match_kv_list(const char *s, size_t len, size_t pos,
     size_t matched_klen = 0U;
     for (size_t k = 0; k < nkeys; ++k) {
         size_t kl = strlen(keys[k]);
-        if (p + kl <= len && ci_eq_n(s + p, keys[k], kl)) {
+        if (len - p >= kl && ci_eq_n(s + p, keys[k], kl)) {
             /* Ensure full key token */
             size_t after = p + kl;
             if (kwrap == '"') {
@@ -560,21 +719,62 @@ static int match_kv_list(const char *s, size_t len, size_t pos,
     if (p >= len || (s[p] != '=' && s[p] != ':')) return 0;
     p++; /* skip '=' or ':' */
     while (p < len && is_hspace(s[p])) p++;
-    if (p >= len || s[p] == '\r' || s[p] == '\n') return 0;
+    if (p >= len || s[p] == '\r' || s[p] == '\n' || s[p] == '\0') return 0;
+
+    int raw_header = ((flags & KV_FLAG_HEADER) != 0U && kwrap == '\0');
+
+    /* Unquoted HTTP headers (Authorization/Cookie/Set-Cookie): scan strictly until \r/\n/\0
+     * so embedded quotes/braces/angle brackets cannot prematurely truncate header redaction. */
+    if (raw_header) {
+        size_t vstart = p;
+        while (p < len && s[p] != '\r' && s[p] != '\n' && s[p] != '\0') p++;
+        while (p > vstart && is_hspace(s[p - 1U])) p--;
+        if (p <= vstart) return 0;
+        out->prefix_end = vstart;
+        out->val_end = p;
+        out->total_end = p;
+        out->quote = '\0';
+        return 1;
+    }
 
     char vq = '\0';
     if (s[p] == '"' || s[p] == '\'') {
         vq = s[p++];
         size_t vstart = p;
-        while (p < len && s[p] != '\r' && s[p] != '\n') {
-            if (s[p] == '\\' && p + 1U < len) {
-                p += 2U;
-                continue;
+        if ((flags & KV_FLAG_SKIP_SLASH_LEAD) && p < len && s[p] == '/') {
+            out->prefix_end = vstart;
+            out->val_end = vstart;
+            out->total_end = vstart;
+            out->quote = vq;
+            return 1;
+        }
+        size_t scan_lim = len;
+        if (max_val_scan > 0U && len - p > max_val_scan) {
+            scan_lim = p + max_val_scan;
+        }
+        while (p < scan_lim && s[p] != '\r' && s[p] != '\n' && s[p] != '\0') {
+            if (s[p] == '\\') {
+                if (p + 1U < scan_lim &&
+                    s[p + 1U] != '\r' && s[p + 1U] != '\n' && s[p + 1U] != '\0') {
+                    p += 2U;
+                    continue;
+                }
+                p++;
+                break;
             }
             if (s[p] == vq) break;
             p++;
         }
-        if (p >= len || s[p] != vq) return 0;
+        if (p >= scan_lim || s[p] != vq) {
+            if ((flags & KV_FLAG_UNCLOSED_REDACT) && p > vstart) {
+                out->prefix_end = vstart;
+                out->val_end = p;
+                out->total_end = p;
+                out->quote = vq;
+                return 1;
+            }
+            return 0;
+        }
         out->prefix_end = vstart;
         out->val_end = p;
         out->total_end = p + 1U;
@@ -583,8 +783,45 @@ static int match_kv_list(const char *s, size_t len, size_t pos,
     }
     if (kwrap == '[' && s[p] == '[') {
         size_t vstart = ++p;
-        while (p < len && s[p] != ']' && s[p] != '\r' && s[p] != '\n') p++;
-        if (p >= len || s[p] != ']') return 0;
+        if ((flags & KV_FLAG_SKIP_SLASH_LEAD) && p < len && s[p] == '/') {
+            out->prefix_end = vstart;
+            out->val_end = vstart;
+            out->total_end = vstart;
+            out->quote = '[';
+            return 1;
+        }
+        size_t scan_lim = len;
+        if (max_val_scan > 0U && len - p > max_val_scan) {
+            scan_lim = p + max_val_scan;
+        }
+        if (!(flags & KV_FLAG_UNCLOSED_REDACT) &&
+            memo && vstart >= memo->no_rbracket_start && vstart < memo->no_rbracket_end) {
+            return 0;
+        }
+        while (p < scan_lim && s[p] != ']' && s[p] != '\r' && s[p] != '\n' && s[p] != '\0') {
+            size_t mend = 0U;
+            if (s[p] == '[' && match_redacted_marker_at(s, scan_lim, p, &mend)) {
+                p = mend;
+                continue;
+            }
+            p++;
+        }
+        if (p >= scan_lim || s[p] != ']') {
+            if (memo && (p >= len || s[p] == '\r' || s[p] == '\n' || s[p] == '\0')) {
+                if (vstart < memo->no_rbracket_start || p > memo->no_rbracket_end) {
+                    memo->no_rbracket_start = vstart;
+                    memo->no_rbracket_end = p;
+                }
+            }
+            if ((flags & KV_FLAG_UNCLOSED_REDACT) && p > vstart) {
+                out->prefix_end = vstart;
+                out->val_end = p;
+                out->total_end = p;
+                out->quote = '[';
+                return 1;
+            }
+            return 0;
+        }
         out->prefix_end = vstart;
         out->val_end = p;
         out->total_end = p + 1U;
@@ -593,26 +830,65 @@ static int match_kv_list(const char *s, size_t len, size_t pos,
     }
     if (s[p] == '<') {
         size_t vstart = p++;
-        while (p < len && s[p] != '>' && !is_hspace(s[p]) && s[p] != '\r' && s[p] != '\n') p++;
-        if (p < len && s[p] == '>') {
-            out->prefix_end = vstart;
-            out->val_end = p + 1U;
-            out->total_end = p + 1U;
-            out->quote = '\0';
-            return 1;
+        size_t scan_lim = len;
+        if (max_val_scan > 0U && len - vstart > max_val_scan) {
+            scan_lim = vstart + max_val_scan;
+        }
+        if (!(memo && vstart >= memo->no_gt_start && vstart < memo->no_gt_end)) {
+            while (p < scan_lim && s[p] != '>' && !is_hspace(s[p]) &&
+                   s[p] != '\r' && s[p] != '\n' && s[p] != '\0') {
+                p++;
+            }
+            if (p < scan_lim && s[p] == '>') {
+                out->prefix_end = vstart;
+                out->val_end = p + 1U;
+                out->total_end = p + 1U;
+                out->quote = '\0';
+                return 1;
+            }
+            if (memo &&
+                (p >= len || is_hspace(s[p]) || s[p] == '\r' || s[p] == '\n' || s[p] == '\0')) {
+                if (vstart < memo->no_gt_start || p > memo->no_gt_end) {
+                    memo->no_gt_start = vstart;
+                    memo->no_gt_end = p;
+                }
+            }
         }
         p = vstart;
     }
 
     size_t vstart = p;
-    if (allow_space_in_unquoted_hdr) {
-        while (p < len && s[p] != '\r' && s[p] != '\n' &&
-               s[p] != '"' && s[p] != '\'' && s[p] != '}' && s[p] != ']') {
+    if ((flags & KV_FLAG_SKIP_SLASH_LEAD) && s[p] == '/') {
+        out->prefix_end = vstart;
+        out->val_end = vstart;
+        out->total_end = vstart;
+        out->quote = '\0';
+        return 1;
+    }
+    size_t scan_lim = len;
+    if (max_val_scan > 0U && len - p > max_val_scan) {
+        scan_lim = p + max_val_scan;
+    }
+    /* Consume any number of complete `[REDACTED:<UPPER_TAG>]` markers in general unquoted values
+     * (chained prefix or embedded) so Pass 2 stays strictly idempotent on `[REDACTED:TAG]` AND
+     * payloads like `password=[REDACTED:A][REDACTED:B]real_pw` never truncate or leak. */
+    int allow_marker_skip = !(flags & (KV_FLAG_ALLOW_SPACE | KV_FLAG_STOP_ID |
+                                       KV_FLAG_STOP_ID_COLON | KV_FLAG_STOP_VER));
+    if (allow_marker_skip) {
+        while (p < scan_lim) {
+            size_t mend = 0U;
+            if (s[p] == '[' && match_redacted_marker_at(s, scan_lim, p, &mend)) {
+                p = mend;
+                continue;
+            }
+            if (kv_stop_char(s[p], flags)) break;
             p++;
         }
-        while (p > vstart && is_hspace(s[p - 1U])) p--;
     } else {
-        while (p < len && !is_unquoted_val_stop(s[p])) p++;
+        while (p < scan_lim && !kv_stop_char(s[p], flags)) p++;
+    }
+    if (flags & KV_FLAG_ALLOW_SPACE) {
+        while (p > vstart && is_hspace(s[p - 1U])) p--;
     }
     if (p <= vstart) return 0;
     out->prefix_end = vstart;
@@ -929,22 +1205,143 @@ static int match_cn_phone_val(const char *s, size_t len, size_t pos,
     return 0;
 }
 
+static int val_has_digit(const char *v, size_t vlen) {
+    for (size_t k = 0U; k < vlen; ++k) {
+        if (is_dig(v[k])) return 1;
+    }
+    return 0;
+}
+
+static int is_valid_id_chars(const char *v, size_t vlen, int allow_colon) {
+    for (size_t k = 0U; k < vlen; ++k) {
+        char c = v[k];
+        if (!(is_aln(c) || c == '-' || c == '_' || (allow_colon && c == ':'))) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int is_valid_fuse_id_val(const char *v, size_t vlen) {
+    if (vlen < 6U || is_placeholder_val(v, vlen)) return 0;
+    if (!is_valid_id_chars(v, vlen, 1)) return 0;
+    if (val_has_digit(v, vlen)) return 1;
+    /* Also accept pure hex strings without digits (e.g. aabbccddeeff) */
+    size_t hex_cnt = 0U;
+    for (size_t k = 0U; k < vlen; ++k) {
+        char c = v[k];
+        if (c == ':' || c == '-' || c == '_') continue;
+        if (!is_hex(c)) return 0;
+        hex_cnt++;
+    }
+    return hex_cnt >= 6U;
+}
+
+static int match_standalone_api_key_at(const char *s, size_t len, size_t pos, size_t *out_end) {
+    if (pos > 0U && (is_aln(s[pos - 1U]) || s[pos - 1U] == '_' || s[pos - 1U] == '-')) {
+        return 0;
+    }
+    /* Google API key: AIza + 35 [A-Za-z0-9_-] */
+    if (pos + 39U <= len && memcmp(s + pos, "AIza", 4U) == 0) {
+        size_t p = pos + 4U;
+        while (p < len && (is_aln(s[p]) || s[p] == '_' || s[p] == '-')) p++;
+        if (p - pos == 39U && (p == len || (!is_aln(s[p]) && s[p] != '_' && s[p] != '-'))) {
+            *out_end = p;
+            return 1;
+        }
+        return 0;
+    }
+    /* AWS Access Key ID: AKIA/ASIA + 16 [A-Z0-9] */
+    if (pos + 20U <= len &&
+        (memcmp(s + pos, "AKIA", 4U) == 0 || memcmp(s + pos, "ASIA", 4U) == 0)) {
+        size_t p = pos + 4U;
+        while (p < pos + 20U && ((s[p] >= 'A' && s[p] <= 'Z') || is_dig(s[p]))) p++;
+        if (p == pos + 20U && (p == len || (!is_aln(s[p]) && s[p] != '_' && s[p] != '-'))) {
+            *out_end = p;
+            return 1;
+        }
+        return 0;
+    }
+    /* Alibaba Cloud Access Key ID: LTAI + 12..24 [A-Za-z0-9] */
+    if (pos + 16U <= len && memcmp(s + pos, "LTAI", 4U) == 0) {
+        size_t p = pos + 4U;
+        while (p < len && is_aln(s[p])) p++;
+        size_t tail = p - (pos + 4U);
+        if (tail >= 12U && tail <= 24U && (p == len || (!is_aln(s[p]) && s[p] != '_' && s[p] != '-'))) {
+            *out_end = p;
+            return 1;
+        }
+        return 0;
+    }
+    /* GitHub classic tokens: gh[pousr]_ + 36 [A-Za-z0-9] */
+    if (pos + 40U <= len && s[pos] == 'g' && s[pos + 1U] == 'h' &&
+        (s[pos + 2U] == 'p' || s[pos + 2U] == 'o' || s[pos + 2U] == 'u' ||
+         s[pos + 2U] == 's' || s[pos + 2U] == 'r') &&
+        s[pos + 3U] == '_') {
+        size_t p = pos + 4U;
+        while (p < len && is_aln(s[p])) p++;
+        if (p - (pos + 4U) == 36U && (p == len || (!is_aln(s[p]) && s[p] != '_' && s[p] != '-'))) {
+            *out_end = p;
+            return 1;
+        }
+        return 0;
+    }
+    return 0;
+}
+
 static int sanitize_line_body(const char *s, size_t len, dynbuf_t *out,
                               rec_sanitize_stats_t *st) {
     static const char *const kAuthHdrs[] = {
-        "authorization", "set-cookie", "cookie",
+        "proxy-authorization", "authorization",
         "x-auth-token", "x-api-token", "x-access-token"
+    };
+    static const char *const kCookieHdrs[] = {
+        "set-cookie", "cookie"
+    };
+    static const char *const kApiKeyKeys[] = {
+        "x-api-key", "x_api_key",
+        "google_maps_api_key", "google_maps_key", "google_api_key", "gmaps_key",
+        "mapbox_access_token", "mapbox_token", "mapbox_key",
+        "amap_api_key", "amap_web_key", "amap_js_key", "amap_key",
+        "gaode_api_key", "gaode_key",
+        "baidu_map_key", "baidu_api_key", "baidu_key", "baidu_ak", "bmap_key", "bmap_ak",
+        "tencent_map_key", "tencent_key", "qq_map_key", "qqmap_key", "lbs_qq_key",
+        "tianditu_tk", "tianditu_key", "tdt_tk", "tdt_key",
+        "here_api_key", "here_key", "bing_maps_key", "azure_maps_key",
+        "opencellid_token", "opencellid_key", "unwiredlabs_token",
+        "unwired_token", "unwired_key", "locationiq_token", "locationiq_key",
+        "mylnikov_key", "beacon_api_key", "mozilla_mls_key",
+        "azure_openai_api_key", "anthropic_api_key", "openai_api_key", "gemini_api_key",
+        "aliyun_access_key_secret", "aliyun_access_key_id",
+        "oss_access_key_secret", "oss_access_key_id",
+        "aws_secret_access_key", "aws_access_key_id", "aws_session_token",
+        "tencent_secret_key", "tencent_secret_id", "cos_secret_key", "cos_secret_id",
+        "hw_access_key", "hw_secret_key", "huawei_ak", "huawei_sk", "obs_ak", "obs_sk",
+        "access_key_secret", "secret_access_key", "access_key_id",
+        "accesskeysecret", "accesskeyid",
+        "cloud_api_key", "cloud_key", "maps_api_key", "map_api_key",
+        "maps_key", "map_key", "lbs_api_key", "lbs_key", "geo_api_key",
+        "geocoder_key", "nlp_api_key", "nlp_key",
+        "secret_key", "api_key", "api-key", "apikey", "app_key", "appkey",
+        "github_token", "gitlab_token", "gh_token", "hf_token"
     };
     static const char *const kAuthKeys[] = {
         "access_token", "refresh_token", "id_token", "auth_token",
-        "session_token", "csrf_token", "session_id", "sessionid",
-        "jsessionid", "token"
+        "oauth_token", "session_token", "csrf_token", "session_id",
+        "sessionid", "jsessionid", "token"
     };
-    static const char *const kSecretKeys[] = {
-        "passphrase", "password", "passwd", "wifi_psk", "wpa_psk",
-        "pre_shared_key", "presharedkey", "psk", "client_secret",
-        "app_secret", "secret_key", "secret", "api_key", "apikey",
-        "private_key", "privkey", "pwd"
+    static const char *const kWifiSecretKeys[] = {
+        "pre_shared_key", "presharedkey", "wifi_password", "wifi_psk",
+        "wpa_psk", "wep_key0", "wep_key1", "wep_key2", "wep_key3",
+        "passphrase", "psk"
+    };
+    static const char *const kPasswordKeys[] = {
+        "client_secret", "app_secret", "appsecret", "api_secret",
+        "private_key", "privkey", "pin_code", "lock_pin",
+        "password", "passwd", "secret"
+    };
+    static const char *const kPwdKeys[] = {
+        "pwd"
     };
     static const char *const kSsidKeys[] = {
         "wifi_ssid", "sta_ssid", "ap_ssid", "essid", "ssid"
@@ -954,26 +1351,53 @@ static int sanitize_line_body(const char *s, size_t len, dynbuf_t *out,
     };
     static const char *const kUdidKeys[] = {
         "const.product.udid", "ohos.boot.udid", "ro.udid",
-        "device_udid", "dev_udid", "udid"
+        "device_udid", "dev_udid", "ohos_udid", "android_id",
+        "udid", "oaid", "gaid"
+    };
+    static const char *const kSnoKeys[] = {
+        "const.product.sno", "persist.vendor.sno", "persist.sys.sno",
+        "androidboot.sno", "ohos.boot.sno", "ro.boot.sno",
+        "product_sno", "factory_sno", "device_sno", "board_sno",
+        "dev_sno", "chip_sno", "sno"
     };
     static const char *const kSerialKeys[] = {
         "androidboot.serialno", "ro.boot.serialno", "ro.serialno",
         "ohos.boot.serialno", "ohos.boot.sn",
         "const.product.serialno", "const.product.serial",
         "persist.sys.serialno", "persist.vendor.serialno",
-        "serial_number", "serialnumber", "serialno",
-        "dev_sn", "device_sn", "board_sn", "sn"
+        "serial_number", "serialnumber", "serial_no", "serialno",
+        "hwid_sn", "chip_sn", "dev_sn", "device_sn", "board_sn", "sn"
+    };
+    static const char *const kCtaKeys[] = {
+        "network_access_license", "persist.vendor.cta", "ro.vendor.cta",
+        "ro.boot.cta", "ro.cta",
+        "cta_license", "cta_number", "cta_code", "cta_cert",
+        "cta_num", "cta_no", "cta_id", "nal_code", "cta"
+    };
+    static const char *const kFpUidLongKeys[] = {
+        "biometric_template_id", "fingerprint_uid", "fingerprint_id",
+        "fp_template_id", "fp_template", "biometric_uid",
+        "finger_uid", "face_uid", "fp_uid"
+    };
+    static const char *const kFpUidShortKeys[] = {
+        "finger_id", "fp_fid", "fp_id", "template_id"
+    };
+    static const char *const kFuseIdKeys[] = {
+        "camera_fuse_id", "sensor_fuse_id", "module_fuse_id",
+        "eeprom_fuse_id", "otp_fuse_id", "lens_fuse_id", "vcm_fuse_id",
+        "cam_fuse_id", "camera_fuseid", "sensor_fuseid", "module_fuseid",
+        "cam_fuseid", "fuse_id", "fuseid", "fuse id"
     };
     static const char *const kImeiKeys[] = {
         "ro.ril.oem.imei1", "ro.ril.oem.imei2", "ro.ril.oem.imei",
         "ro.ril.miui.imei0", "ro.ril.miui.imei1", "ro.ril.miui.imei",
-        "persist.radio.imei", "imeisv", "imei1", "imei2", "imei", "meid"
+        "persist.radio.imei", "imeisv", "imei0", "imei1", "imei2", "imei", "meid"
     };
     static const char *const kImsiKeys[] = {
-        "imsi1", "imsi2", "imsi"
+        "imsi0", "imsi1", "imsi2", "imsi"
     };
     static const char *const kIccidKeys[] = {
-        "iccid1", "iccid2", "iccid"
+        "iccid0", "iccid1", "iccid2", "iccid"
     };
     static const char *const kGeoLongKeys[] = {
         "latitude", "longitude", "gps_lat", "gps_lon", "gps_lng", "geo_lat", "geo_lon"
@@ -998,20 +1422,29 @@ static int sanitize_line_body(const char *s, size_t len, dynbuf_t *out,
         "version", "release", "build", "ver"
     };
 
+    line_scan_memo_t memo;
+    memo_init(&memo);
     size_t i = 0U;
     while (i < len) {
         kv_match_t km;
         size_t mend = 0U;
 
-        /* 1. HTTP Auth / Cookie headers */
-        if (match_kv_list(s, len, i, kAuthHdrs, sizeof(kAuthHdrs) / sizeof(kAuthHdrs[0]), 1, &km)) {
+        /* 1. HTTP Auth headers (separate from Cookie) */
+        if (match_kv_list_ex(s, len, i, kAuthHdrs, sizeof(kAuthHdrs) / sizeof(kAuthHdrs[0]),
+                             KV_FLAG_HEADER | KV_FLAG_UNCLOSED_REDACT, 0U, &memo, &km)) {
             const char *val = s + km.prefix_end;
             size_t vlen = km.val_end - km.prefix_end;
-            /* Preserve scheme word (Bearer/Basic/Token/OAuth) inside Authorization,
+            /* Preserve scheme word (Bearer/Basic/Token/OAuth) inside Authorization/Proxy-Authorization,
              * and check idempotency AFTER skipping scheme so Pass 2 never double-redacts. */
             size_t keep_end = km.prefix_end;
-            if (ci_eq_n(s + i, "authorization", 13U) ||
-                ((s[i] == '"' || s[i] == '\'') && i + 14U < len && ci_eq_n(s + i + 1U, "authorization", 13U))) {
+            const char *kp = s + i;
+            size_t kavail = len - i;
+            if (*kp == '"' || *kp == '\'') {
+                kp++;
+                kavail = (kavail > 0U) ? (kavail - 1U) : 0U;
+            }
+            if ((kavail >= 13U && ci_eq_n(kp, "authorization", 13U)) ||
+                (kavail >= 19U && ci_eq_n(kp, "proxy-authorization", 19U))) {
                 static const char *const kSchemes[] = { "bearer ", "basic ", "token ", "oauth " };
                 for (size_t sc = 0; sc < sizeof(kSchemes) / sizeof(kSchemes[0]); ++sc) {
                     size_t sl = strlen(kSchemes[sc]);
@@ -1023,14 +1456,33 @@ static int sanitize_line_body(const char *s, size_t len, dynbuf_t *out,
                 }
             }
             size_t rem_len = km.val_end - keep_end;
-            if (!is_placeholder_val(val, vlen) && !is_placeholder_val(s + keep_end, rem_len)) {
+            if (is_placeholder_val(val, vlen) || is_placeholder_val(s + keep_end, rem_len)) {
+                if (db_append(out, s + i, km.total_end - i) != 0) return -ENOMEM;
+            } else {
                 if (db_append(out, s + i, keep_end - i) != 0) return -ENOMEM;
                 if (db_append_cstr(out, "[REDACTED:AUTH_TOKEN]") != 0) return -ENOMEM;
                 if (db_append(out, s + km.val_end, km.total_end - km.val_end) != 0) return -ENOMEM;
                 st->auth_token++;
-                i = km.total_end;
-                continue;
             }
+            i = km.total_end;
+            continue;
+        }
+
+        /* 1b. HTTP Cookie / Set-Cookie headers */
+        if (match_kv_list_ex(s, len, i, kCookieHdrs, sizeof(kCookieHdrs) / sizeof(kCookieHdrs[0]),
+                             KV_FLAG_HEADER | KV_FLAG_UNCLOSED_REDACT, 0U, &memo, &km)) {
+            const char *val = s + km.prefix_end;
+            size_t vlen = km.val_end - km.prefix_end;
+            if (vlen >= 3U && !is_placeholder_val(val, vlen)) {
+                if (db_append(out, s + i, km.prefix_end - i) != 0) return -ENOMEM;
+                if (db_append_cstr(out, "[REDACTED:COOKIE]") != 0) return -ENOMEM;
+                if (db_append(out, s + km.val_end, km.total_end - km.val_end) != 0) return -ENOMEM;
+                st->cookie++;
+            } else {
+                if (db_append(out, s + i, km.total_end - i) != 0) return -ENOMEM;
+            }
+            i = km.total_end;
+            continue;
         }
 
         /* 2. Standalone "Bearer <token>" */
@@ -1053,8 +1505,23 @@ static int sanitize_line_body(const char *s, size_t len, dynbuf_t *out,
             }
         }
 
+        /* 2b. Map / Cloud API Key KV pairs */
+        if (match_kv_list_ex(s, len, i, kApiKeyKeys, sizeof(kApiKeyKeys) / sizeof(kApiKeyKeys[0]),
+                             KV_FLAG_UNCLOSED_REDACT, 0U, &memo, &km)) {
+            size_t vlen = km.val_end - km.prefix_end;
+            if (vlen >= 4U && !is_placeholder_val(s + km.prefix_end, vlen)) {
+                if (db_append(out, s + i, km.prefix_end - i) != 0) return -ENOMEM;
+                if (db_append_cstr(out, "[REDACTED:API_KEY]") != 0) return -ENOMEM;
+                if (db_append(out, s + km.val_end, km.total_end - km.val_end) != 0) return -ENOMEM;
+                st->api_key++;
+                i = km.total_end;
+                continue;
+            }
+        }
+
         /* 3. KV auth token keys */
-        if (match_kv_list(s, len, i, kAuthKeys, sizeof(kAuthKeys) / sizeof(kAuthKeys[0]), 0, &km)) {
+        if (match_kv_list_ex(s, len, i, kAuthKeys, sizeof(kAuthKeys) / sizeof(kAuthKeys[0]),
+                             KV_FLAG_UNCLOSED_REDACT, 0U, &memo, &km)) {
             size_t vlen = km.val_end - km.prefix_end;
             if (vlen >= 4U && !is_placeholder_val(s + km.prefix_end, vlen)) {
                 if (db_append(out, s + i, km.prefix_end - i) != 0) return -ENOMEM;
@@ -1074,18 +1541,23 @@ static int sanitize_line_body(const char *s, size_t len, dynbuf_t *out,
             continue;
         }
 
-        /* 5. KV Wi-Fi PSK / password / secret */
-        if (match_kv_list(s, len, i, kSecretKeys, sizeof(kSecretKeys) / sizeof(kSecretKeys[0]), 0, &km)) {
+        /* 4b. Standalone well-known Map / Cloud API Key prefixes */
+        if ((s[i] == 'A' || s[i] == 'L' || s[i] == 'g') &&
+            match_standalone_api_key_at(s, len, i, &mend)) {
+            if (db_append_cstr(out, "[REDACTED:API_KEY]") != 0) return -ENOMEM;
+            st->api_key++;
+            i = mend;
+            continue;
+        }
+
+        /* 5. KV Wi-Fi PSK / passphrase / WEP / wifi_password */
+        if (match_kv_list_ex(s, len, i, kWifiSecretKeys, sizeof(kWifiSecretKeys) / sizeof(kWifiSecretKeys[0]),
+                             KV_FLAG_UNCLOSED_REDACT, 0U, &memo, &km)) {
             const char *val = s + km.prefix_end;
             size_t vlen = km.val_end - km.prefix_end;
-            int is_pwd_path = 0;
-            if ((ci_eq_n(s + i, "pwd", 3U) || ((s[i] == '"' || s[i] == '\'') && i + 4U <= len && ci_eq_n(s + i + 1U, "pwd", 3U))) &&
-                vlen > 0U && val[0] == '/') {
-                is_pwd_path = 1;
-            }
-            if (!is_pwd_path && vlen >= 1U && !is_placeholder_val(val, vlen)) {
+            if (vlen >= 1U && !is_placeholder_val(val, vlen)) {
                 if (db_append(out, s + i, km.prefix_end - i) != 0) return -ENOMEM;
-                if (db_append_cstr(out, "[REDACTED:SECRET]") != 0) return -ENOMEM;
+                if (db_append_cstr(out, "[REDACTED:WIFI_PSK]") != 0) return -ENOMEM;
                 if (db_append(out, s + km.val_end, km.total_end - km.val_end) != 0) return -ENOMEM;
                 st->wifi_psk_pass++;
                 i = km.total_end;
@@ -1093,8 +1565,43 @@ static int sanitize_line_body(const char *s, size_t len, dynbuf_t *out,
             }
         }
 
+        /* 5b. Independent KV password / secret / PIN */
+        if (match_kv_list_ex(s, len, i, kPasswordKeys, sizeof(kPasswordKeys) / sizeof(kPasswordKeys[0]),
+                             KV_FLAG_UNCLOSED_REDACT, 0U, &memo, &km)) {
+            const char *val = s + km.prefix_end;
+            size_t vlen = km.val_end - km.prefix_end;
+            if (vlen >= 1U && !is_placeholder_val(val, vlen)) {
+                if (db_append(out, s + i, km.prefix_end - i) != 0) return -ENOMEM;
+                if (db_append_cstr(out, "[REDACTED:PASSWORD]") != 0) return -ENOMEM;
+                if (db_append(out, s + km.val_end, km.total_end - km.val_end) != 0) return -ENOMEM;
+                st->password++;
+                i = km.total_end;
+                continue;
+            }
+        }
+        /* 5c. Independent KV pwd (preserves Unix paths starting with '/' in O(1)) */
+        if (match_kv_list_ex(s, len, i, kPwdKeys, 1U,
+                             KV_FLAG_UNCLOSED_REDACT | KV_FLAG_SKIP_SLASH_LEAD, 0U, &memo, &km)) {
+            const char *val = s + km.prefix_end;
+            size_t vlen = km.val_end - km.prefix_end;
+            if (vlen == 0U && km.prefix_end < len && val[0] == '/') {
+                if (db_append(out, s + i, km.prefix_end - i) != 0) return -ENOMEM;
+                i = km.prefix_end;
+                continue;
+            }
+            if (vlen >= 3U && !is_placeholder_val(val, vlen)) {
+                if (db_append(out, s + i, km.prefix_end - i) != 0) return -ENOMEM;
+                if (db_append_cstr(out, "[REDACTED:PASSWORD]") != 0) return -ENOMEM;
+                if (db_append(out, s + km.val_end, km.total_end - km.val_end) != 0) return -ENOMEM;
+                st->password++;
+                i = km.total_end;
+                continue;
+            }
+        }
+
         /* 6. Wi-Fi SSID */
-        if (match_kv_list(s, len, i, kSsidKeys, sizeof(kSsidKeys) / sizeof(kSsidKeys[0]), 0, &km)) {
+        if (match_kv_list_ex(s, len, i, kSsidKeys, sizeof(kSsidKeys) / sizeof(kSsidKeys[0]),
+                             KV_FLAG_UNCLOSED_REDACT, 0U, &memo, &km)) {
             size_t vlen = km.val_end - km.prefix_end;
             if (vlen >= 1U && !is_placeholder_val(s + km.prefix_end, vlen)) {
                 if (db_append(out, s + i, km.prefix_end - i) != 0) return -ENOMEM;
@@ -1107,7 +1614,8 @@ static int sanitize_line_body(const char *s, size_t len, dynbuf_t *out,
         }
 
         /* 7. Wi-Fi BSSID */
-        if (match_kv_list(s, len, i, kBssidKeys, sizeof(kBssidKeys) / sizeof(kBssidKeys[0]), 0, &km)) {
+        if (match_kv_list_ex(s, len, i, kBssidKeys, sizeof(kBssidKeys) / sizeof(kBssidKeys[0]),
+                             KV_FLAG_UNCLOSED_REDACT | KV_FLAG_STOP_ID_COLON, 32U, &memo, &km)) {
             const char *val = s + km.prefix_end;
             size_t vlen = km.val_end - km.prefix_end;
             int is_special = 0;
@@ -1128,14 +1636,12 @@ static int sanitize_line_body(const char *s, size_t len, dynbuf_t *out,
             }
         }
 
-        /* 8. UDID */
-        if (match_kv_list(s, len, i, kUdidKeys, sizeof(kUdidKeys) / sizeof(kUdidKeys[0]), 0, &km)) {
+        /* 8. UDID / OAID / GAID / android_id */
+        if (match_kv_list_ex(s, len, i, kUdidKeys, sizeof(kUdidKeys) / sizeof(kUdidKeys[0]),
+                             KV_FLAG_UNCLOSED_REDACT | KV_FLAG_STOP_ID, 256U, &memo, &km)) {
             const char *val = s + km.prefix_end;
             size_t vlen = km.val_end - km.prefix_end;
-            int ok = (vlen >= 8U && !is_placeholder_val(val, vlen));
-            for (size_t k = 0; ok && k < vlen; ++k) {
-                if (!(is_aln(val[k]) || val[k] == '-' || val[k] == '_')) ok = 0;
-            }
+            int ok = (vlen >= 8U && !is_placeholder_val(val, vlen) && is_valid_id_chars(val, vlen, 0));
             if (ok) {
                 if (db_append(out, s + i, km.prefix_end - i) != 0) return -ENOMEM;
                 if (db_append_cstr(out, "[REDACTED:UDID]") != 0) return -ENOMEM;
@@ -1146,17 +1652,29 @@ static int sanitize_line_body(const char *s, size_t len, dynbuf_t *out,
             }
         }
 
-        /* 9. Serial / SN */
-        if (match_kv_list(s, len, i, kSerialKeys, sizeof(kSerialKeys) / sizeof(kSerialKeys[0]), 0, &km)) {
+        /* 8b. SNO */
+        if (match_kv_list_ex(s, len, i, kSnoKeys, sizeof(kSnoKeys) / sizeof(kSnoKeys[0]),
+                             KV_FLAG_UNCLOSED_REDACT | KV_FLAG_STOP_ID, 256U, &memo, &km)) {
             const char *val = s + km.prefix_end;
             size_t vlen = km.val_end - km.prefix_end;
-            int ok = (vlen >= 6U && !is_placeholder_val(val, vlen));
-            int has_digit = 0;
-            for (size_t k = 0; ok && k < vlen; ++k) {
-                if (!(is_aln(val[k]) || val[k] == '-' || val[k] == '_')) ok = 0;
-                if (is_dig(val[k])) has_digit = 1;
+            if (vlen >= 4U && !is_placeholder_val(val, vlen) &&
+                is_valid_id_chars(val, vlen, 0) && val_has_digit(val, vlen)) {
+                if (db_append(out, s + i, km.prefix_end - i) != 0) return -ENOMEM;
+                if (db_append_cstr(out, "[REDACTED:SNO]") != 0) return -ENOMEM;
+                if (db_append(out, s + km.val_end, km.total_end - km.val_end) != 0) return -ENOMEM;
+                st->sno++;
+                i = km.total_end;
+                continue;
             }
-            if (ok && has_digit) {
+        }
+
+        /* 9. Serial / SN */
+        if (match_kv_list_ex(s, len, i, kSerialKeys, sizeof(kSerialKeys) / sizeof(kSerialKeys[0]),
+                             KV_FLAG_UNCLOSED_REDACT | KV_FLAG_STOP_ID, 256U, &memo, &km)) {
+            const char *val = s + km.prefix_end;
+            size_t vlen = km.val_end - km.prefix_end;
+            if (vlen >= 6U && !is_placeholder_val(val, vlen) &&
+                is_valid_id_chars(val, vlen, 0) && val_has_digit(val, vlen)) {
                 if (db_append(out, s + i, km.prefix_end - i) != 0) return -ENOMEM;
                 if (db_append_cstr(out, "[REDACTED:SERIAL]") != 0) return -ENOMEM;
                 if (db_append(out, s + km.val_end, km.total_end - km.val_end) != 0) return -ENOMEM;
@@ -1166,8 +1684,70 @@ static int sanitize_line_body(const char *s, size_t len, dynbuf_t *out,
             }
         }
 
+        /* 9b. CTA network access license code */
+        if (match_kv_list_ex(s, len, i, kCtaKeys, sizeof(kCtaKeys) / sizeof(kCtaKeys[0]),
+                             KV_FLAG_UNCLOSED_REDACT | KV_FLAG_STOP_ID, 256U, &memo, &km)) {
+            const char *val = s + km.prefix_end;
+            size_t vlen = km.val_end - km.prefix_end;
+            if (vlen >= 6U && !is_placeholder_val(val, vlen) &&
+                is_valid_id_chars(val, vlen, 0) && val_has_digit(val, vlen)) {
+                if (db_append(out, s + i, km.prefix_end - i) != 0) return -ENOMEM;
+                if (db_append_cstr(out, "[REDACTED:CTA]") != 0) return -ENOMEM;
+                if (db_append(out, s + km.val_end, km.total_end - km.val_end) != 0) return -ENOMEM;
+                st->cta_code++;
+                i = km.total_end;
+                continue;
+            }
+        }
+
+        /* 9c. Fingerprint / Biometric UID & template ID */
+        if (match_kv_list_ex(s, len, i, kFpUidLongKeys, sizeof(kFpUidLongKeys) / sizeof(kFpUidLongKeys[0]),
+                             KV_FLAG_UNCLOSED_REDACT | KV_FLAG_STOP_ID_COLON, 256U, &memo, &km)) {
+            const char *val = s + km.prefix_end;
+            size_t vlen = km.val_end - km.prefix_end;
+            if (vlen >= 2U && !is_placeholder_val(val, vlen) &&
+                is_valid_id_chars(val, vlen, 1) && val_has_digit(val, vlen)) {
+                if (db_append(out, s + i, km.prefix_end - i) != 0) return -ENOMEM;
+                if (db_append_cstr(out, "[REDACTED:FP_UID]") != 0) return -ENOMEM;
+                if (db_append(out, s + km.val_end, km.total_end - km.val_end) != 0) return -ENOMEM;
+                st->fingerprint_uid++;
+                i = km.total_end;
+                continue;
+            }
+        }
+        if (match_kv_list_ex(s, len, i, kFpUidShortKeys, sizeof(kFpUidShortKeys) / sizeof(kFpUidShortKeys[0]),
+                             KV_FLAG_UNCLOSED_REDACT | KV_FLAG_STOP_ID_COLON, 256U, &memo, &km)) {
+            const char *val = s + km.prefix_end;
+            size_t vlen = km.val_end - km.prefix_end;
+            if (vlen >= 4U && !is_placeholder_val(val, vlen) &&
+                is_valid_id_chars(val, vlen, 1) && val_has_digit(val, vlen)) {
+                if (db_append(out, s + i, km.prefix_end - i) != 0) return -ENOMEM;
+                if (db_append_cstr(out, "[REDACTED:FP_UID]") != 0) return -ENOMEM;
+                if (db_append(out, s + km.val_end, km.total_end - km.val_end) != 0) return -ENOMEM;
+                st->fingerprint_uid++;
+                i = km.total_end;
+                continue;
+            }
+        }
+
+        /* 9d. Camera module FuseID */
+        if (match_kv_list_ex(s, len, i, kFuseIdKeys, sizeof(kFuseIdKeys) / sizeof(kFuseIdKeys[0]),
+                             KV_FLAG_UNCLOSED_REDACT | KV_FLAG_STOP_ID_COLON, 256U, &memo, &km)) {
+            const char *val = s + km.prefix_end;
+            size_t vlen = km.val_end - km.prefix_end;
+            if (is_valid_fuse_id_val(val, vlen)) {
+                if (db_append(out, s + i, km.prefix_end - i) != 0) return -ENOMEM;
+                if (db_append_cstr(out, "[REDACTED:FUSE_ID]") != 0) return -ENOMEM;
+                if (db_append(out, s + km.val_end, km.total_end - km.val_end) != 0) return -ENOMEM;
+                st->camera_fuse_id++;
+                i = km.total_end;
+                continue;
+            }
+        }
+
         /* 10. Labeled IMEI / IMSI / ICCID */
-        if (match_kv_list(s, len, i, kImeiKeys, sizeof(kImeiKeys) / sizeof(kImeiKeys[0]), 0, &km)) {
+        if (match_kv_list_ex(s, len, i, kImeiKeys, sizeof(kImeiKeys) / sizeof(kImeiKeys[0]),
+                             KV_FLAG_UNCLOSED_REDACT | KV_FLAG_STOP_ID, 32U, &memo, &km)) {
             const char *val = s + km.prefix_end;
             size_t vlen = km.val_end - km.prefix_end;
             int ok = (vlen >= 13U && vlen <= 17U);
@@ -1183,7 +1763,8 @@ static int sanitize_line_body(const char *s, size_t len, dynbuf_t *out,
                 continue;
             }
         }
-        if (match_kv_list(s, len, i, kImsiKeys, sizeof(kImsiKeys) / sizeof(kImsiKeys[0]), 0, &km)) {
+        if (match_kv_list_ex(s, len, i, kImsiKeys, sizeof(kImsiKeys) / sizeof(kImsiKeys[0]),
+                             KV_FLAG_UNCLOSED_REDACT | KV_FLAG_STOP_ID, 32U, &memo, &km)) {
             const char *val = s + km.prefix_end;
             size_t vlen = km.val_end - km.prefix_end;
             int ok = (vlen >= 14U && vlen <= 16U);
@@ -1199,7 +1780,8 @@ static int sanitize_line_body(const char *s, size_t len, dynbuf_t *out,
                 continue;
             }
         }
-        if (match_kv_list(s, len, i, kIccidKeys, sizeof(kIccidKeys) / sizeof(kIccidKeys[0]), 0, &km)) {
+        if (match_kv_list_ex(s, len, i, kIccidKeys, sizeof(kIccidKeys) / sizeof(kIccidKeys[0]),
+                             KV_FLAG_UNCLOSED_REDACT | KV_FLAG_STOP_ID, 32U, &memo, &km)) {
             const char *val = s + km.prefix_end;
             size_t vlen = km.val_end - km.prefix_end;
             int ok = (vlen >= 18U && vlen <= 22U);
@@ -1217,7 +1799,8 @@ static int sanitize_line_body(const char *s, size_t len, dynbuf_t *out,
         }
 
         /* 11. Labeled geo coordinates */
-        if (match_kv_list(s, len, i, kGeoLongKeys, sizeof(kGeoLongKeys) / sizeof(kGeoLongKeys[0]), 0, &km)) {
+        if (match_kv_list_ex(s, len, i, kGeoLongKeys, sizeof(kGeoLongKeys) / sizeof(kGeoLongKeys[0]),
+                             KV_FLAG_NONE, 32U, &memo, &km)) {
             double gv = 0.0;
             size_t ge = 0U;
             if (parse_signed_decimal(s, km.val_end, km.prefix_end, 3U, &gv, &ge) &&
@@ -1230,7 +1813,8 @@ static int sanitize_line_body(const char *s, size_t len, dynbuf_t *out,
                 continue;
             }
         }
-        if (match_kv_list(s, len, i, kGeoShortKeys, sizeof(kGeoShortKeys) / sizeof(kGeoShortKeys[0]), 0, &km)) {
+        if (match_kv_list_ex(s, len, i, kGeoShortKeys, sizeof(kGeoShortKeys) / sizeof(kGeoShortKeys[0]),
+                             KV_FLAG_NONE, 32U, &memo, &km)) {
             double gv = 0.0;
             size_t ge = 0U;
             if (parse_signed_decimal(s, km.val_end, km.prefix_end, 4U, &gv, &ge) &&
@@ -1243,7 +1827,8 @@ static int sanitize_line_body(const char *s, size_t len, dynbuf_t *out,
                 continue;
             }
         }
-        if (match_kv_list(s, len, i, kGeoPairKeys, sizeof(kGeoPairKeys) / sizeof(kGeoPairKeys[0]), 1, &km)) {
+        if (match_kv_list_ex(s, len, i, kGeoPairKeys, sizeof(kGeoPairKeys) / sizeof(kGeoPairKeys[0]),
+                             KV_FLAG_ALLOW_SPACE, 48U, &memo, &km)) {
             double la = 0.0, lo = 0.0;
             size_t e1 = 0U, e2 = 0U;
             size_t p = km.prefix_end;
@@ -1269,7 +1854,8 @@ static int sanitize_line_body(const char *s, size_t len, dynbuf_t *out,
         }
 
         /* 12. Labeled phone number (supports grouped 138-1234-5678 & +86) */
-        if (match_kv_list(s, len, i, kPhoneKeys, sizeof(kPhoneKeys) / sizeof(kPhoneKeys[0]), 1, &km)) {
+        if (match_kv_list_ex(s, len, i, kPhoneKeys, sizeof(kPhoneKeys) / sizeof(kPhoneKeys[0]),
+                             KV_FLAG_ALLOW_SPACE, 24U, &memo, &km)) {
             size_t pe = 0U;
             if (match_cn_phone_val(s, len, km.prefix_end, 0, &pe)) {
                 if (db_append(out, s + i, km.prefix_end - i) != 0) return -ENOMEM;
@@ -1285,7 +1871,8 @@ static int sanitize_line_body(const char *s, size_t len, dynbuf_t *out,
         }
 
         /* 13. Version guard so e.g. `version=4.0.5.0`, `ro.build.display.id=4.0.5.0`, or `HarmonyOS 7.0.0.107` is not treated as IPv4 */
-        if (match_kv_list(s, len, i, kVersionKeys, sizeof(kVersionKeys) / sizeof(kVersionKeys[0]), 0, &km)) {
+        if (match_kv_list_ex(s, len, i, kVersionKeys, sizeof(kVersionKeys) / sizeof(kVersionKeys[0]),
+                             KV_FLAG_STOP_VER, 32U, &memo, &km)) {
             size_t v4e = 0U;
             int oct[4];
             if (parse_ipv4_at(s, len, km.prefix_end, &v4e, oct) && v4e == km.val_end) {
@@ -1967,6 +2554,10 @@ typedef struct {
     uint32_t data_files_collected;
     uint32_t data_locked_dirs;
     uint32_t data_locked_files;
+    int in_pstore;
+    int pstore_open_rc;
+    uint32_t pstore_files_collected;
+    uint32_t pstore_ramoops_files;
     char skip_leaf_a[256];
     char skip_leaf_b[256];
 } export_ctx_t;
@@ -2123,6 +2714,12 @@ static int add_sanitized_member(export_ctx_t *ec, const char *rel_under_root,
     ec->res->files_collected++;
     ec->res->raw_collected_bytes += (uint64_t)final_len;
     if (was_truncated) ec->res->files_truncated++;
+    if (ec->in_pstore) {
+        ec->pstore_files_collected++;
+        if (seg_contains_ci(leaf, leaf_len, "ramoops")) {
+            ec->pstore_ramoops_files++;
+        }
+    }
 
     char sline[384];
     int sn = snprintf(sline, sizeof(sline), "%s  %s\n", hex, eff_rel);
@@ -2445,6 +3042,7 @@ static int collect_dir_root(export_ctx_t *ec, const char *dir_path,
     int dfd = open(dir_path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (dfd < 0) {
         int e = errno;
+        if (ec->in_pstore) ec->pstore_open_rc = -e;
         if (e == ELOOP) {
             ec->res->files_skipped++;
             ec->res->symlinks_blocked++;
@@ -2462,6 +3060,9 @@ static int collect_dir_root(export_ctx_t *ec, const char *dir_path,
     }
     if (is_data_source) {
         ec->data_ok_dirs++;
+    }
+    if (ec->in_pstore) {
+        ec->pstore_open_rc = 0;
     }
     uint32_t cnt = 0U;
     return collect_dir_fd_rec(ec, dfd, arc_prefix, filter_mode, 0U, is_data_source, &cnt);
@@ -2774,6 +3375,104 @@ static void report_progress(const rec_log_export_cfg_t *cfg, uint32_t pct,
     }
 }
 
+static const char *pstore_state_str(const export_ctx_t *ec) {
+    if (ec->pstore_files_collected > 0U) return "CAPTURED";
+    if (ec->pstore_open_rc == 0) return "EMPTY";
+    if (ec->pstore_open_rc == -ENOENT) return "MISSING";
+    if (ec->pstore_open_rc == -ELOOP) return "SYMLINK_BLOCKED";
+    return "UNAVAILABLE";
+}
+
+static int format_bundle_summary(const export_ctx_t *ec, char *buf, size_t cap) {
+    if (!ec || !ec->res || !buf || cap < 128U) return -1;
+    const rec_log_export_result_t *r = ec->res;
+    const rec_sanitize_stats_t *st = &r->sanitize;
+    uint64_t total = rec_sanitize_stats_total(st);
+    int n = snprintf(
+        buf, cap,
+        "=== PaeoniaOS Recovery Fault Bundle Summary ===\n"
+        "brand=PaeoniaOS\n"
+        "mode=PaeoniaOS Recovery\n"
+        "bundle_root=dijun_fault_bundle\n"
+        "pstore_status=%s\n"
+        "pstore_files_collected=%u\n"
+        "pstore_ramoops_files=%u\n"
+        "dmesg_status=%s\n"
+        "dmesg_collected=%d\n"
+        "data_state=%s\n"
+        "files_collected=%u\n"
+        "files_truncated=%u\n"
+        "files_skipped=%u\n"
+        "symlinks_blocked=%u\n"
+        "forbidden_blocked=%u\n"
+        "binary_skipped=%u\n"
+        "raw_collected_bytes=%llu\n"
+        "[Sanitization Breakdown]\n"
+        "imei=%llu\n"
+        "imsi=%llu\n"
+        "iccid=%llu\n"
+        "serial_sn=%llu\n"
+        "udid=%llu\n"
+        "phone=%llu\n"
+        "email=%llu\n"
+        "wifi_ssid=%llu\n"
+        "wifi_bssid=%llu\n"
+        "wifi_psk_pass=%llu\n"
+        "password=%llu\n"
+        "mac_addr=%llu\n"
+        "public_ipv4=%llu\n"
+        "ipv6=%llu\n"
+        "geo_coord=%llu\n"
+        "auth_token=%llu\n"
+        "cookie=%llu\n"
+        "private_key_block=%llu\n"
+        "sno=%llu\n"
+        "cta_code=%llu\n"
+        "fingerprint_uid=%llu\n"
+        "camera_fuse_id=%llu\n"
+        "api_key=%llu\n"
+        "total_redactions=%llu\n",
+        pstore_state_str(ec),
+        ec->pstore_files_collected,
+        ec->pstore_ramoops_files,
+        r->dmesg_collected ? "CAPTURED" : "UNAVAILABLE",
+        r->dmesg_collected ? 1 : 0,
+        rec_log_data_state_str(r->data_state),
+        r->files_collected,
+        r->files_truncated,
+        r->files_skipped,
+        r->symlinks_blocked,
+        r->forbidden_blocked,
+        r->binary_skipped,
+        (unsigned long long)r->raw_collected_bytes,
+        (unsigned long long)st->imei,
+        (unsigned long long)st->imsi,
+        (unsigned long long)st->iccid,
+        (unsigned long long)st->serial_sn,
+        (unsigned long long)st->udid,
+        (unsigned long long)st->phone,
+        (unsigned long long)st->email,
+        (unsigned long long)st->wifi_ssid,
+        (unsigned long long)st->wifi_bssid,
+        (unsigned long long)st->wifi_psk_pass,
+        (unsigned long long)st->password,
+        (unsigned long long)st->mac_addr,
+        (unsigned long long)st->public_ipv4,
+        (unsigned long long)st->ipv6,
+        (unsigned long long)st->geo_coord,
+        (unsigned long long)st->auth_token,
+        (unsigned long long)st->cookie,
+        (unsigned long long)st->private_key_block,
+        (unsigned long long)st->sno,
+        (unsigned long long)st->cta_code,
+        (unsigned long long)st->fingerprint_uid,
+        (unsigned long long)st->camera_fuse_id,
+        (unsigned long long)st->api_key,
+        (unsigned long long)total);
+    if (n < 0 || (size_t)n >= cap) return -1;
+    return n;
+}
+
 int rec_log_export_fault_bundle(const rec_log_export_cfg_t *cfg,
                                 rec_log_export_result_t *out_res) {
     rec_log_export_result_t local;
@@ -2879,7 +3578,10 @@ int rec_log_export_fault_bundle(const rec_log_export_cfg_t *cfg,
 
     /* 1. /sys/fs/pstore entries */
     report_progress(cfg, 18U, REC_LOG_STAGE_PSTORE);
+    ec.in_pstore = 1;
+    ec.pstore_open_rc = -ENOENT;
     rc = collect_dir_root(&ec, pstore_dir, "pstore", "all", 0);
+    ec.in_pstore = 0;
 
     /* 2. Kernel dmesg */
     if (rc == 0) {
@@ -2944,7 +3646,7 @@ int rec_log_export_fault_bundle(const rec_log_export_cfg_t *cfg,
         }
     }
 
-    /* 5. Write SANITIZE-SUMMARY.txt, FEEDBACK-TEMPLATE.txt, MANIFEST.txt, SHA256SUMS */
+    /* 5. Write SUMMARY.txt, SANITIZE-SUMMARY.txt, FEEDBACK-TEMPLATE.txt, MANIFEST.txt, SHA256SUMS */
     if (rc == 0) {
         report_progress(cfg, 86U, REC_LOG_STAGE_PACK);
         local.sanitize.total = rec_sanitize_stats_total(&local.sanitize);
@@ -2960,9 +3662,16 @@ int rec_log_export_fault_bundle(const rec_log_export_cfg_t *cfg,
                  (unsigned long long)local.sanitize.total);
         (void)db_append_cstr(&ec.manifest, foot);
 
-        char ssum[1536];
+        char top_sum[2048];
+        int tsn = format_bundle_summary(&ec, top_sum, sizeof(top_sum));
+        if (tsn > 0) {
+            rc = gz_tar_add_file(&tw, "dijun_fault_bundle/SUMMARY.txt",
+                                 top_sum, (size_t)tsn, 0644U);
+        }
+
+        char ssum[2048];
         int sn = rec_log_format_sanitize_summary(&local.sanitize, ssum, sizeof(ssum));
-        if (sn > 0) {
+        if (rc == 0 && sn > 0) {
             rc = gz_tar_add_file(&tw, "dijun_fault_bundle/SANITIZE-SUMMARY.txt", ssum, (size_t)sn, 0644U);
         }
 

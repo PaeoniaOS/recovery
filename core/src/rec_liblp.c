@@ -2512,14 +2512,15 @@ static void dm_init_hdr(struct dm_ioctl *d, size_t buf_sz, const char *name) {
     if (name) snprintf(d->name, sizeof(d->name), "%s", name);
 }
 
-int rec_lp_sync_dm_linear(const rec_lp_metadata_t *meta,
-                          const char *super_block_path,
-                          const char *dm_ctrl_path,
-                          const char *dev_dir,
-                          const char *mapper_dir,
-                          rec_dm_map_hook_t test_hook,
-                          void *user_ctx,
-                          uint32_t *out_mapped_count) {
+int rec_lp_sync_dm_linear_ex(const rec_lp_metadata_t *meta,
+                             const char *super_block_path,
+                             const char *dm_ctrl_path,
+                             const char *dev_dir,
+                             const char *mapper_dir,
+                             rec_dm_map_hook_t test_hook,
+                             void *user_ctx,
+                             uint32_t sync_flags,
+                             uint32_t *out_mapped_count) {
     if (out_mapped_count) *out_mapped_count = 0U;
     if (!meta || !super_block_path || !mapper_dir) return -1;
 
@@ -2554,6 +2555,10 @@ int rec_lp_sync_dm_linear(const rec_lp_metadata_t *meta,
         /* Permit legal *_a & *_b logical volumes while blocking blacklisted/malformed names */
         if (!is_safe_lp_name(pt->name)) continue;
         if (pt->num_extents == 0U || pt->total_bytes == 0ULL) {
+            if ((sync_flags & REC_LP_SYNC_PRESERVE_ZERO) != 0U) {
+                /* Dual-slot merge mode: keep opposite slot's active dm-linear mapping alive */
+                continue;
+            }
             /* Tear down any stale mapping left before a resize-to-0 so freed sectors cannot be overwritten */
             int stale_rm_ok = 1;
             if (dm_fd >= 0 && io_buf) {
@@ -2718,6 +2723,19 @@ int rec_lp_sync_dm_linear(const rec_lp_metadata_t *meta,
     if (dm_fd >= 0) close(dm_fd);
     if (out_mapped_count) *out_mapped_count = mapped;
     return had_error ? -5 : 0;
+}
+
+int rec_lp_sync_dm_linear(const rec_lp_metadata_t *meta,
+                          const char *super_block_path,
+                          const char *dm_ctrl_path,
+                          const char *dev_dir,
+                          const char *mapper_dir,
+                          rec_dm_map_hook_t test_hook,
+                          void *user_ctx,
+                          uint32_t *out_mapped_count) {
+    return rec_lp_sync_dm_linear_ex(meta, super_block_path, dm_ctrl_path,
+                                    dev_dir, mapper_dir, test_hook, user_ctx,
+                                    0U, out_mapped_count);
 }
 
 static int dm_default_open_ctrl(const char *dm_ctrl_path, int flags, void *ctx) {
