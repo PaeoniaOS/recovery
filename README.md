@@ -40,7 +40,7 @@ Board-specific display, touch, haptics, USB gadget, and Stage-1 routing live in 
 
 Requires `clang` for the full three-mode sanitizer suite (`normal`, `asan_ubsan`, `tsan`). Default `make test` also builds cleanly with `gcc`.
 
-CI scope: runs hygiene and host C11 sanitizer suites across 20 core modules; ARM64 cross-builds and on-device checks are run out-of-band.
+CI scope: runs hygiene and host C11 sanitizer suites (normal, ASan/UBSan/LSan, TSan) across 20 core modules; ARM64 cross-builds, external `f2fs-tools` image packing, and on-device display/touch/USB checks are run out-of-band.
 
 ```bash
 make CC=clang verify

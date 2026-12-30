@@ -40,7 +40,7 @@
 
 完整三模校验（`normal`、`asan_ubsan`、`tsan`）需安装 `clang`；默认 `make test` 亦兼容 `gcc`。
 
-CI 范围：自动校验仓库卫生与 20 个核心模块的宿主机三模测试；ARM64 交叉编译与真机联测在离线/真机流程另行完成。
+CI 范围：自动校验仓库卫生与 20 个核心模块的宿主机三模测试（normal、ASan/UBSan/LSan、TSan）；ARM64 交叉编译、外部 `f2fs-tools` 镜像打包与真机显示/触控/USB 联测在 CI 外另行完成。
 
 ```bash
 make CC=clang verify

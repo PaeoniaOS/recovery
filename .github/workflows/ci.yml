@@ -1,3 +1,6 @@
+# CI Scope — Verifies: hygiene and host C11 sanitizer suites (normal, ASan/UBSan/LSan, TSan) across 20 core modules.
+# CI Scope — Does NOT verify: ARM64 cross-builds, external f2fs-tools image packing, or on-device display/touch/USB checks.
+
 name: PaeoniaOS Recovery Hygiene & Sanitizer Gate
 
 on:
