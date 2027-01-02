@@ -31,10 +31,10 @@ Board-specific display, touch, haptics, USB gadget, and Stage-1 routing live in 
 
 | Directory | License | Role |
 | :--- | :--- | :--- |
-| [`core/`](core/) | `Apache-2.0` | Pure C11 recovery UI, intro renderer, boot control, sideload, `Fastbootd`, storage, and PIN security. |
+| [`core/`](core/) | `Apache-2.0` | Pure C11 UI, intro renderer, boot control, sideload, `Fastbootd`, PIN lock. |
 | [`third_party/lvgl/`](third_party/lvgl/) | `MIT` | Trimmed LVGL v9.2.2 C subset with unused `lv_font_simsun_{14,16}_cjk.c` removed. |
-| [`scripts/`](scripts/) | `Apache-2.0` | Host test runner, wordmark SDF generator, external `f2fs-tools` fetcher, and hygiene check. |
-| [`tests/`](tests/) | `Apache-2.0` | Host test suites covering 20 core modules across Normal, ASan/UBSan/LSan, and TSan builds. |
+| [`scripts/`](scripts/) | `Apache-2.0` | Host test runner, wordmark SDF generator, and `f2fs-tools` fetch helper. |
+| [`tests/`](tests/) | `Apache-2.0` | Host tests for 20 core modules (Normal, ASan/UBSan/LSan, and TSan). |
 
 ## Quick Start
 
