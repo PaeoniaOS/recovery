@@ -9,11 +9,12 @@
 - `core/`: 20 pure-C11 modules (`rec_ui`, `rec_charger`, `paeonia_vec_raster.c`, `rec_boot_ctrl`, `rec_fastbootd`, `rec_pin_auth`).
 - `third_party/lvgl/`: trimmed LVGL v9.2.2 C subset.
 - `tests/`: `test_recovery_core.c`, `test_rec_log_export.c`, `test_charger_mode.c`.
-- `scripts/`: `run_host_tests.py`, `gen_wordmark_header.py`, `fetch_f2fs_tools.sh`, `check_hygiene.py`.
+- `scripts/`: `run_host_tests.py`, `gen_wordmark_header.py`, `fetch_f2fs_tools.sh`.
+- `.paeonia-hygiene.json`: declares `profile: recovery` for the unified `PaeoniaOS/.github` hygiene gate (`make hygiene` thin wrapper).
 
 ## 3. Clean-Container Verified Commands & CI Boundary
 ```bash
-python3 -B scripts/check_hygiene.py
+make hygiene
 make CC=clang verify
 ```
 - **CI Verifies**: hygiene and host C11 sanitizer suites (normal, ASan/UBSan/LSan, TSan) across 20 core modules.
